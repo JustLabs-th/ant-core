@@ -36,6 +36,16 @@ impl Message {
     }
 }
 
+/// Appends `msg`, merging it into the last message if the role is the same.
+/// The API requires alternating roles, e.g. tool results followed by a new
+/// user prompt after a failed turn must become one user message.
+pub(crate) fn push_merged(messages: &mut Vec<Message>, msg: Message) {
+    match messages.last_mut() {
+        Some(last) if last.role == msg.role => last.content.extend(msg.content),
+        _ => messages.push(msg),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
@@ -52,6 +62,15 @@ pub enum ContentBlock {
         content: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
+    },
+    /// Model reasoning. Must be sent back unchanged in later requests.
+    Thinking {
+        thinking: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        signature: String,
+    },
+    RedactedThinking {
+        data: String,
     },
 }
 

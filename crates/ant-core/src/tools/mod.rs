@@ -1,7 +1,10 @@
 //! Tool trait, registry and shared helpers.
 
 mod edit_file;
+mod glob;
+mod grep;
 mod read_file;
+mod search;
 mod shell;
 mod write_file;
 
@@ -16,6 +19,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 pub use edit_file::EditFile;
+pub use glob::Glob;
+pub use grep::Grep;
 pub use read_file::ReadFile;
 pub use shell::{SHELL_NAME, Shell};
 pub use write_file::WriteFile;
@@ -78,13 +83,15 @@ impl ToolRegistry {
         Self::default()
     }
 
-    /// The built-in tools: read_file, write_file, edit_file, shell.
+    /// The built-in tools: read_file, write_file, edit_file, shell, glob, grep.
     pub fn with_defaults() -> Self {
         let mut r = Self::new();
         r.register(ReadFile);
         r.register(WriteFile);
         r.register(EditFile);
         r.register(Shell);
+        r.register(Glob);
+        r.register(Grep);
         r
     }
 
@@ -168,7 +175,7 @@ mod tests {
     fn registry_lists_tools_in_name_order() {
         let r = ToolRegistry::with_defaults();
         let names: Vec<_> = r.names().collect();
-        assert_eq!(names, ["edit_file", "read_file", "shell", "write_file"]);
+        assert_eq!(names, ["edit_file", "glob", "grep", "read_file", "shell", "write_file"]);
         for spec in r.specs() {
             assert_eq!(spec.input_schema["type"], "object", "{}", spec.name);
             assert!(spec.input_schema.get("$schema").is_none());

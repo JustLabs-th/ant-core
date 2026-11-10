@@ -11,7 +11,7 @@ use serde_json::Value;
 use tracing::{debug, info, instrument, warn};
 
 use super::sse::SseParser;
-use super::{ModelClient, ModelRequest, TextSink};
+use super::{DeltaSink, ModelClient, ModelRequest, StreamDelta};
 use crate::error::LlmError;
 use crate::types::{ContentBlock, Message, ModelResponse, StopReason, ToolSpec, Usage};
 
@@ -134,7 +134,7 @@ impl ModelClient for AnthropicClient {
     async fn send(
         &self,
         request: &ModelRequest<'_>,
-        on_text: TextSink<'_>,
+        on_delta: DeltaSink<'_>,
     ) -> Result<ModelResponse, LlmError> {
         let body = RequestBody {
             model: request.model,
@@ -164,11 +164,11 @@ impl ModelClient for AnthropicClient {
                 source,
             })?;
             for event in parser.push(&chunk) {
-                acc.apply(&event.data, on_text)?;
+                acc.apply(&event.data, on_delta)?;
             }
         }
         if let Some(event) = parser.finish() {
-            acc.apply(&event.data, on_text)?;
+            acc.apply(&event.data, on_delta)?;
         }
 
         let response = acc.finish()?;
@@ -302,6 +302,15 @@ enum StartBlock {
         id: String,
         name: String,
     },
+    Thinking {
+        #[serde(default)]
+        thinking: String,
+        #[serde(default)]
+        signature: String,
+    },
+    RedactedThinking {
+        data: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -313,6 +322,10 @@ enum Delta {
     Text { text: String },
     #[serde(rename = "input_json_delta")]
     InputJson { partial_json: String },
+    #[serde(rename = "thinking_delta")]
+    Thinking { thinking: String },
+    #[serde(rename = "signature_delta")]
+    Signature { signature: String },
     #[serde(other)]
     Other,
 }
@@ -336,6 +349,11 @@ enum PartialBlock {
         name: String,
         json: String,
     },
+    Thinking {
+        thinking: String,
+        signature: String,
+    },
+    RedactedThinking(String),
     Ignored,
 }
 
@@ -349,7 +367,7 @@ struct Accumulator {
 }
 
 impl Accumulator {
-    fn apply(&mut self, data: &str, on_text: TextSink<'_>) -> Result<(), LlmError> {
+    fn apply(&mut self, data: &str, on_delta: DeltaSink<'_>) -> Result<(), LlmError> {
         let event: StreamEvent = serde_json::from_str(data).map_err(|source| LlmError::Decode {
             what: "stream event",
             source,
@@ -363,7 +381,7 @@ impl Accumulator {
                 let block = match content_block {
                     StartBlock::Text { text } => {
                         if !text.is_empty() {
-                            on_text(&text);
+                            on_delta(StreamDelta::Text(&text));
                         }
                         PartialBlock::Text(text)
                     }
@@ -372,6 +390,19 @@ impl Accumulator {
                         name,
                         json: String::new(),
                     },
+                    StartBlock::Thinking {
+                        thinking,
+                        signature,
+                    } => {
+                        if !thinking.is_empty() {
+                            on_delta(StreamDelta::Thinking(&thinking));
+                        }
+                        PartialBlock::Thinking {
+                            thinking,
+                            signature,
+                        }
+                    }
+                    StartBlock::RedactedThinking { data } => PartialBlock::RedactedThinking(data),
                     StartBlock::Other => PartialBlock::Ignored,
                 };
                 self.blocks.insert(index, block);
@@ -379,11 +410,18 @@ impl Accumulator {
             StreamEvent::ContentBlockDelta { index, delta } => {
                 match (self.blocks.get_mut(&index), delta) {
                     (Some(PartialBlock::Text(buf)), Delta::Text { text }) => {
-                        on_text(&text);
+                        on_delta(StreamDelta::Text(&text));
                         buf.push_str(&text);
                     }
                     (Some(PartialBlock::ToolUse { json, .. }), Delta::InputJson { partial_json }) => {
                         json.push_str(&partial_json);
+                    }
+                    (Some(PartialBlock::Thinking { thinking: buf, .. }), Delta::Thinking { thinking }) => {
+                        on_delta(StreamDelta::Thinking(&thinking));
+                        buf.push_str(&thinking);
+                    }
+                    (Some(PartialBlock::Thinking { signature: buf, .. }), Delta::Signature { signature }) => {
+                        buf.push_str(&signature);
                     }
                     (None, _) => warn!(index, "delta for a content block that never started"),
                     _ => {}
@@ -430,6 +468,17 @@ impl Accumulator {
                     };
                     content.push(ContentBlock::ToolUse { id, name, input });
                 }
+                // Thinking must be sent back unchanged on later requests.
+                PartialBlock::Thinking {
+                    thinking,
+                    signature,
+                } => content.push(ContentBlock::Thinking {
+                    thinking,
+                    signature,
+                }),
+                PartialBlock::RedactedThinking(data) => {
+                    content.push(ContentBlock::RedactedThinking { data });
+                }
                 PartialBlock::Text(_) | PartialBlock::Ignored => {}
             }
         }
@@ -449,7 +498,11 @@ mod tests {
 
     fn run(events: &[Value]) -> (Result<ModelResponse, LlmError>, String) {
         let streamed = Mutex::new(String::new());
-        let sink = |t: &str| streamed.lock().unwrap().push_str(t);
+        let sink = |d: StreamDelta<'_>| {
+            if let StreamDelta::Text(t) = d {
+                streamed.lock().unwrap().push_str(t);
+            }
+        };
         let mut acc = Accumulator::default();
         for e in events {
             if let Err(err) = acc.apply(&e.to_string(), &sink) {
@@ -506,8 +559,8 @@ mod tests {
     #[test]
     fn unknown_events_and_blocks_are_ignored() {
         let (resp, _) = run(&[
-            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
-            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"future_block"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"future_delta","x":1}}),
             json!({"type":"some_future_event"}),
             json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
             json!({"type":"message_stop"}),
@@ -523,6 +576,26 @@ mod tests {
         let err = resp.unwrap_err();
         assert!(matches!(err, LlmError::StreamApi { ref kind, .. } if kind == "overloaded_error"));
         assert!(err.is_retryable());
+    }
+
+    #[test]
+    fn keeps_thinking_blocks_with_signature() {
+        let (resp, _) = run(&[
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"let me "}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"think"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig123"}}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"abc"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_stop"}),
+        ]);
+        assert_eq!(
+            resp.unwrap().content,
+            vec![
+                ContentBlock::Thinking { thinking: "let me think".into(), signature: "sig123".into() },
+                ContentBlock::RedactedThinking { data: "abc".into() },
+            ]
+        );
     }
 
     #[test]

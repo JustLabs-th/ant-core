@@ -11,6 +11,8 @@ use crate::types::Usage;
 pub enum AgentEvent {
     /// A chunk of streamed assistant text.
     TextDelta { text: String },
+    /// A chunk of streamed model reasoning.
+    ThinkingDelta { text: String },
     /// A tool call is about to run (permission may still be requested).
     ToolCallStarted {
         id: String,
@@ -30,6 +32,15 @@ pub enum AgentEvent {
     ToolCallDenied { id: String, name: String },
     /// Token usage of one model request.
     StepUsage { usage: Usage },
+    /// Old tool results were removed to keep the conversation within the
+    /// context window.
+    ContextPruned {
+        results: usize,
+        tokens_before: u64,
+        tokens_after: u64,
+    },
+    /// Something the user should know about that did not stop the turn.
+    Warning { message: String },
 }
 
 pub type EventSender = UnboundedSender<AgentEvent>;

@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::{ModelClient, ModelRequest, TextSink};
+use super::{DeltaSink, ModelClient, ModelRequest, StreamDelta};
 use crate::error::LlmError;
 use crate::types::{ContentBlock, Message, ModelResponse, StopReason, Usage};
 
@@ -39,7 +39,7 @@ impl ModelClient for ScriptedClient {
     async fn send(
         &self,
         request: &ModelRequest<'_>,
-        on_text: TextSink<'_>,
+        on_delta: DeltaSink<'_>,
     ) -> Result<ModelResponse, LlmError> {
         self.requests
             .lock()
@@ -53,7 +53,7 @@ impl ModelClient for ScriptedClient {
             .ok_or(LlmError::StreamIncomplete)?;
         for block in &response.content {
             if let ContentBlock::Text { text } = block {
-                on_text(text);
+                on_delta(StreamDelta::Text(text));
             }
         }
         Ok(response)

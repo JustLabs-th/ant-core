@@ -7,8 +7,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use ant_core::permission::AllowAll;
 use ant_core::{
-    Agent, AgentConfig, AgentError, AnthropicClient, PermissionDecision, PermissionHandler,
-    PermissionRequest, ToolContext, ToolRegistry, TurnOutcome,
+    Agent, AgentConfig, AgentError, AnthropicClient, ContextLimits, PROJECT_FILE,
+    PermissionDecision, PermissionHandler, PermissionRequest, SessionStore, ToolContext,
+    ToolRegistry, TurnOutcome, error_chain, load_context_files,
 };
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
@@ -19,6 +20,14 @@ use crate::ui::{self, Renderer};
 
 type StdinLines = Lines<BufReader<Stdin>>;
 
+const HELP: &str = "\
+/clear          start a new conversation (and a new session file)
+/sessions       list saved sessions
+/resume <id>    switch to a saved session
+/context        show how full the context window is
+/exit           quit
+Ctrl+C          stop the current turn";
+
 pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     let cwd = match &args.cwd {
         Some(p) => std::path::absolute(p)
@@ -28,6 +37,8 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     if !cwd.is_dir() {
         bail!("working directory {} does not exist or is not a folder", cwd.display());
     }
+    let home = crate::paths::ant_home()?;
+    let store = SessionStore::new(home.join("sessions"));
 
     let client = AnthropicClient::from_env()?;
 
@@ -39,10 +50,21 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         Arc::new(CliPermissions { tx: prompt_tx })
     };
 
-    let mut config = AgentConfig::new(args.model.clone(), &cwd);
+    let context_files = load_context_files(&cwd, Some(&home.join(PROJECT_FILE)));
+    let mut config = AgentConfig::new(args.model.clone(), &cwd).with_project_context(&context_files);
     config.max_steps = args.max_steps;
     config.max_tokens = args.max_tokens;
-    tracing::info!(model = %config.model, cwd = %cwd.display(), auto_approve = args.yes, "session started");
+    config.context = ContextLimits {
+        window: args.context_window,
+        ..ContextLimits::default()
+    };
+    tracing::info!(
+        model = %config.model,
+        cwd = %cwd.display(),
+        auto_approve = args.yes,
+        instruction_files = context_files.len(),
+        "session started"
+    );
 
     let mut agent = Agent::new(
         Arc::new(client),
@@ -51,17 +73,39 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         ToolContext::new(&cwd),
         config,
     );
+
+    let resume_id = match (&args.resume, args.continue_last) {
+        (Some(id), _) => Some(id.clone()),
+        (None, true) => match store.latest_for(&cwd)? {
+            Some(s) => Some(s.id),
+            None => {
+                println!("no earlier session in this folder; starting a new one");
+                None
+            }
+        },
+        (None, false) => None,
+    };
+    match resume_id {
+        Some(id) => resume(&mut agent, &store, &id)?,
+        None => start_session(&mut agent, &store, &cwd, &args.model),
+    }
+
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
 
     if let Some(prompt) = &args.prompt {
-        let outcome = drive_turn(&mut agent, prompt, &mut prompt_rx, &mut stdin).await?;
-        if let Some(outcome) = outcome {
+        if let Some(outcome) = drive_turn(&mut agent, prompt, &mut prompt_rx, &mut stdin).await? {
             ui::print_outcome(&outcome);
         }
         return Ok(());
     }
 
     println!("Ant Code · {} · {}", args.model, cwd.display());
+    for f in &context_files {
+        println!("instructions: {}", f.path.display());
+    }
+    if let Some(id) = agent.session_id() {
+        println!("session: {id}");
+    }
     if args.yes {
         println!("warning: --yes is on; tool calls run without asking");
     }
@@ -73,33 +117,88 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         let Some(line) = stdin.next_line().await.context("could not read from stdin")? else {
             break; // EOF (Ctrl+D / Ctrl+Z)
         };
-        let input = line.trim();
-        match input {
+        // Piped input from PowerShell can start with a UTF-8 BOM.
+        let input = line.trim_start_matches('\u{feff}').trim();
+        let (command, arg) = input.split_once(' ').map_or((input, ""), |(c, a)| (c, a.trim()));
+        match command {
             "" => continue,
             "/exit" | "/quit" => break,
+            "/help" => println!("{HELP}"),
             "/clear" => {
                 agent.clear();
+                start_session(&mut agent, &store, &cwd, &args.model);
                 println!("conversation cleared");
-                continue;
             }
-            "/help" => {
-                println!("/clear  start a new conversation\n/exit   quit\nCtrl+C  stop the current turn");
-                continue;
+            "/context" => ui::print_context(agent.context_usage()),
+            "/sessions" => match store.list() {
+                Ok(list) => ui::print_sessions(&list, agent.session_id()),
+                Err(err) => ui::print_error(&err.into(), log_dir),
+            },
+            "/resume" if arg.is_empty() => println!("usage: /resume <id>  (ids are listed by /sessions)"),
+            "/resume" => {
+                if let Err(err) = resume(&mut agent, &store, arg) {
+                    ui::print_error(&err, log_dir);
+                }
             }
-            _ => {}
+            c if c.starts_with('/') => println!("unknown command {c}; type /help"),
+            _ => {
+                match drive_turn(&mut agent, input, &mut prompt_rx, &mut stdin).await {
+                    Ok(Some(outcome)) => ui::print_outcome(&outcome),
+                    Ok(None) => println!("(interrupted; the unfinished step was discarded)"),
+                    Err(err) => {
+                        tracing::error!(error = %error_chain(&err), "turn failed");
+                        ui::print_error(&err.into(), log_dir);
+                    }
+                }
+                println!();
+            }
         }
-
-        match drive_turn(&mut agent, input, &mut prompt_rx, &mut stdin).await {
-            Ok(Some(outcome)) => ui::print_outcome(&outcome),
-            Ok(None) => println!("(interrupted; the unfinished step was discarded)"),
-            Err(err) => {
-                tracing::error!(error = %ant_core::error_chain(&err), "turn failed");
-                ui::print_error(&err.into(), log_dir);
-            }
-        }
-        println!();
     }
     Ok(())
+}
+
+/// Starts saving to a new session file. Failure is reported but not fatal.
+fn start_session(agent: &mut Agent, store: &SessionStore, cwd: &Path, model: &str) {
+    match store.create(cwd, model) {
+        Ok(writer) => agent.attach_session(writer),
+        Err(err) => {
+            tracing::warn!(error = %error_chain(&err), "could not create a session file");
+            eprintln!("warning: this conversation will not be saved: {}", error_chain(&err));
+        }
+    }
+}
+
+fn resume(agent: &mut Agent, store: &SessionStore, id: &str) -> Result<()> {
+    let loaded = store
+        .load(id)
+        .with_context(|| format!("could not resume session {id}"))?;
+    let writer = store
+        .append_to(id)
+        .with_context(|| format!("could not open session {id} for writing"))?;
+    let count = loaded.messages.len();
+    agent.set_history(loaded.messages);
+    agent.attach_session(writer);
+    tracing::info!(id, messages = count, skipped = loaded.skipped_lines, "session resumed");
+    println!("resumed session {id} ({count} messages)");
+    if loaded.skipped_lines > 0 {
+        println!(
+            "warning: {} damaged line(s) in the session file were skipped",
+            loaded.skipped_lines
+        );
+    }
+    if loaded.meta.cwd != agent_cwd(agent) {
+        println!(
+            "note: this session was started in {}, tools now run in {}",
+            loaded.meta.cwd.display(),
+            agent_cwd(agent).display()
+        );
+    }
+    Ok(())
+}
+
+fn agent_cwd(agent: &Agent) -> &Path {
+    // The system prompt was built for this directory; keep one source of truth.
+    agent.tool_context().cwd.as_path()
 }
 
 /// Runs one turn while rendering events and answering permission prompts.

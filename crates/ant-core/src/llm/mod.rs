@@ -21,16 +21,23 @@ pub struct ModelRequest<'a> {
     pub tools: &'a [ToolSpec],
 }
 
-/// Callback receiving streamed text as it arrives.
-pub type TextSink<'a> = &'a (dyn Fn(&str) + Send + Sync);
+/// A piece of streamed output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDelta<'a> {
+    Text(&'a str),
+    Thinking(&'a str),
+}
 
-/// A model backend. Implementations stream text through `on_text` and return
-/// the complete response once the stream ends.
+/// Callback receiving streamed output as it arrives.
+pub type DeltaSink<'a> = &'a (dyn Fn(StreamDelta<'_>) + Send + Sync);
+
+/// A model backend. Implementations stream output through `on_delta` and
+/// return the complete response once the stream ends.
 #[async_trait]
 pub trait ModelClient: Send + Sync {
     async fn send(
         &self,
         request: &ModelRequest<'_>,
-        on_text: TextSink<'_>,
+        on_delta: DeltaSink<'_>,
     ) -> Result<ModelResponse, LlmError>;
 }

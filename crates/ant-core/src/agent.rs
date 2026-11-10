@@ -8,12 +8,18 @@ use std::time::Instant;
 use serde_json::Value;
 use tracing::{debug, info, instrument, warn};
 
-use crate::error::{AgentError, ToolError};
+use crate::context::{
+    ContextLimits, ContextTracker, ContextUsage, estimate_messages, estimate_text,
+    prune_tool_results,
+};
+use crate::error::{AgentError, ToolError, error_chain};
 use crate::event::{AgentEvent, EventSender, emit};
-use crate::llm::{ModelClient, ModelRequest};
+use crate::llm::{ModelClient, ModelRequest, StreamDelta};
 use crate::permission::{PermissionDecision, PermissionHandler, PermissionRequest};
+use crate::project::{ContextFile, render_context};
+use crate::session::SessionWriter;
 use crate::tools::{SHELL_NAME, ToolContext, ToolRegistry, truncate_chars, truncate_output};
-use crate::types::{ContentBlock, Message, Role, StopReason, Usage};
+use crate::types::{ContentBlock, Message, Role, StopReason, ToolSpec, Usage, push_merged};
 
 /// Tool output sent back to the model is capped to protect the context window.
 const MAX_TOOL_OUTPUT_CHARS: usize = 30_000;
@@ -26,6 +32,7 @@ pub struct AgentConfig {
     /// Maximum model requests in one turn, to stop runaway loops.
     pub max_steps: usize,
     pub system_prompt: String,
+    pub context: ContextLimits,
 }
 
 impl AgentConfig {
@@ -35,7 +42,14 @@ impl AgentConfig {
             max_tokens: 8192,
             max_steps: 50,
             system_prompt: default_system_prompt(cwd),
+            context: ContextLimits::default(),
         }
+    }
+
+    /// Appends ANT.md instructions to the system prompt.
+    pub fn with_project_context(mut self, files: &[ContextFile]) -> Self {
+        self.system_prompt.push_str(&render_context(files));
+        self
     }
 }
 
@@ -50,6 +64,7 @@ pub fn default_system_prompt(cwd: &Path) -> String {
          - The shell tool runs {shell}\n\
          \n\
          Guidelines:\n\
+         - Use glob to find files by name and grep to search contents; prefer them over the shell.\n\
          - Read a file before editing it. Use edit_file for targeted changes and write_file for new \
            files or full rewrites.\n\
          - Keep changes focused on what the user asked for.\n\
@@ -69,6 +84,7 @@ pub struct TurnOutcome {
     pub stop_reason: StopReason,
     pub steps: usize,
     pub usage: Usage,
+    pub context: ContextUsage,
 }
 
 pub struct Agent {
@@ -79,6 +95,8 @@ pub struct Agent {
     config: AgentConfig,
     history: Vec<Message>,
     always_allowed: HashSet<String>,
+    tracker: ContextTracker,
+    session: Option<SessionWriter>,
 }
 
 impl std::fmt::Debug for Agent {
@@ -88,6 +106,7 @@ impl std::fmt::Debug for Agent {
             .field("tools", &self.tools)
             .field("ctx", &self.ctx)
             .field("history_len", &self.history.len())
+            .field("session", &self.session.as_ref().map(SessionWriter::id))
             .finish_non_exhaustive()
     }
 }
@@ -108,6 +127,8 @@ impl Agent {
             config,
             history: Vec::new(),
             always_allowed: HashSet::new(),
+            tracker: ContextTracker::default(),
+            session: None,
         }
     }
 
@@ -119,9 +140,56 @@ impl Agent {
         &self.history
     }
 
+    pub fn tool_context(&self) -> &ToolContext {
+        &self.ctx
+    }
+
+    /// Persist committed messages to this session from now on.
+    pub fn attach_session(&mut self, writer: SessionWriter) {
+        self.session = Some(writer);
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session.as_ref().map(SessionWriter::id)
+    }
+
+    /// Replaces the conversation, e.g. when resuming a saved session.
+    pub fn set_history(&mut self, messages: Vec<Message>) {
+        self.history = messages;
+        self.tracker.reset();
+    }
+
+    /// Starts a new conversation. The attached session is detached; attach a
+    /// new one to keep saving.
     pub fn clear(&mut self) {
         self.history.clear();
         self.always_allowed.clear();
+        self.tracker.reset();
+        self.session = None;
+    }
+
+    /// Estimated size of the next request.
+    pub fn context_usage(&self) -> ContextUsage {
+        self.usage_with(&[], &self.tools.specs())
+    }
+
+    /// Uncalibrated estimate of system prompt, tools, history and `pending`.
+    fn raw_estimate(&self, pending: &[Message], specs: &[ToolSpec]) -> u64 {
+        estimate_text(&self.config.system_prompt)
+            + specs
+                .iter()
+                .map(|s| estimate_text(&s.description) + estimate_text(&s.input_schema.to_string()))
+                .sum::<u64>()
+            + estimate_messages(&self.history)
+            + estimate_messages(pending)
+    }
+
+    /// Estimate calibrated against the last real token count from the API.
+    fn usage_with(&self, pending: &[Message], specs: &[ToolSpec]) -> ContextUsage {
+        ContextUsage {
+            tokens: self.tracker.current(self.raw_estimate(pending, specs)),
+            window: self.config.context.window,
+        }
     }
 
     /// Runs one user turn to completion.
@@ -141,6 +209,8 @@ impl Agent {
         info!(input_chars = input.chars().count(), "turn started");
 
         for step in 1..=self.config.max_steps {
+            self.fit_context(&pending, &specs, events);
+
             let messages = self.request_messages(&pending);
             let request = ModelRequest {
                 model: &self.config.model,
@@ -149,15 +219,14 @@ impl Agent {
                 messages: &messages,
                 tools: &specs,
             };
-            let on_text = |t: &str| {
-                emit(
-                    events,
-                    AgentEvent::TextDelta {
-                        text: t.to_owned(),
-                    },
-                );
+            let on_delta = |d: StreamDelta<'_>| {
+                let event = match d {
+                    StreamDelta::Text(t) => AgentEvent::TextDelta { text: t.to_owned() },
+                    StreamDelta::Thinking(t) => AgentEvent::ThinkingDelta { text: t.to_owned() },
+                };
+                emit(events, event);
             };
-            let response = self.client.send(&request, &on_text).await?;
+            let response = self.client.send(&request, &on_delta).await?;
             usage.add(&response.usage);
             emit(events, AgentEvent::StepUsage { usage: response.usage });
 
@@ -177,14 +246,19 @@ impl Agent {
                     content: response.content,
                 });
             }
+            let raw = self.raw_estimate(&pending, &specs);
+            self.tracker.record(&response.usage, raw);
+            debug!(step, context_tokens = self.tracker.current(raw), "context after response");
 
             if calls.is_empty() {
-                self.commit(pending);
-                info!(step, stop_reason = ?response.stop_reason, "turn finished");
+                self.commit(pending, events);
+                let context = self.usage_with(&[], &specs);
+                info!(step, stop_reason = ?response.stop_reason, context_tokens = context.tokens, "turn finished");
                 return Ok(TurnOutcome {
                     stop_reason: response.stop_reason,
                     steps: step,
                     usage,
+                    context,
                 });
             }
 
@@ -197,13 +271,49 @@ impl Agent {
                 role: Role::User,
                 content: results,
             });
-            self.commit(std::mem::take(&mut pending));
+            self.commit(std::mem::take(&mut pending), events);
         }
 
         warn!(limit = self.config.max_steps, "turn hit the step limit");
         Err(AgentError::MaxStepsExceeded {
             limit: self.config.max_steps,
         })
+    }
+
+    /// Prunes old tool results when the next request would be too large.
+    fn fit_context(&mut self, pending: &[Message], specs: &[ToolSpec], events: &EventSender) {
+        let limits = self.config.context;
+        let before = self.usage_with(pending, specs).tokens;
+        if before > limits.tokens_at(limits.prune_at) {
+            let to_free = before.saturating_sub(limits.tokens_at(limits.prune_to));
+            let (results, freed) =
+                prune_tool_results(&mut self.history, limits.keep_recent_results, to_free);
+            if results > 0 {
+                let after = before.saturating_sub(freed);
+                info!(results, tokens_before = before, tokens_after = after, "pruned old tool results");
+                emit(
+                    events,
+                    AgentEvent::ContextPruned {
+                        results,
+                        tokens_before: before,
+                        tokens_after: after,
+                    },
+                );
+            }
+        }
+        let now = self.usage_with(pending, specs);
+        if now.tokens > limits.tokens_at(limits.warn_at) {
+            warn!(tokens = now.tokens, window = now.window, "context nearly full");
+            emit(
+                events,
+                AgentEvent::Warning {
+                    message: format!(
+                        "the conversation uses about {}% of the context window; use /clear soon to avoid errors",
+                        now.percent()
+                    ),
+                },
+            );
+        }
     }
 
     async fn execute_tool(
@@ -307,19 +417,26 @@ impl Agent {
         messages
     }
 
-    fn commit(&mut self, messages: Vec<Message>) {
+    /// Adds a completed step to history and the session file. A failing
+    /// session write never stops the conversation: it is reported once and
+    /// saving is turned off.
+    fn commit(&mut self, messages: Vec<Message>, events: &EventSender) {
+        if let Some(writer) = self.session.as_mut()
+            && let Err(err) = writer.append(&messages)
+        {
+            let msg = error_chain(&err);
+            warn!(error = %msg, "session saving disabled after a write error");
+            emit(
+                events,
+                AgentEvent::Warning {
+                    message: format!("could not save the session, saving is now off: {msg}"),
+                },
+            );
+            self.session = None;
+        }
         for msg in messages {
             push_merged(&mut self.history, msg);
         }
-    }
-}
-
-/// The API requires alternating roles; merge consecutive messages of the same
-/// role (e.g. tool results followed by a new user prompt after an error).
-fn push_merged(messages: &mut Vec<Message>, msg: Message) {
-    match messages.last_mut() {
-        Some(last) if last.role == msg.role => last.content.extend(msg.content),
-        _ => messages.push(msg),
     }
 }
 
@@ -334,8 +451,10 @@ fn tool_result(tool_use_id: String, content: String, is_error: bool) -> ContentB
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::PRUNED_PLACEHOLDER;
     use crate::llm::mock::{ScriptedClient, text_response, tool_response};
     use crate::permission::{AllowAll, DenyAll};
+    use crate::session::SessionStore;
     use serde_json::json;
     use tokio::sync::mpsc;
 
@@ -371,12 +490,12 @@ mod tests {
 
         assert_eq!(outcome.steps, 2);
         assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+        assert!(outcome.context.tokens > 0);
         assert_eq!(std::fs::read_to_string(dir.path().join("hi.txt")).unwrap(), "hi");
 
         let roles: Vec<_> = agent.history().iter().map(|m| m.role).collect();
         assert_eq!(roles, [Role::User, Role::Assistant, Role::User, Role::Assistant]);
 
-        // Second request carries the tool result back to the model.
         let second = &client.requests()[1];
         assert!(matches!(
             second.last().unwrap().content[0],
@@ -442,21 +561,78 @@ mod tests {
 
         let err = agent.run_turn("loop", &tx).await.unwrap_err();
         assert!(matches!(err, AgentError::MaxStepsExceeded { limit: 2 }));
-        // Every tool_use in history has its result.
         assert_eq!(agent.history().last().unwrap().role, Role::User);
     }
 
     #[tokio::test]
     async fn failed_request_keeps_history_valid_for_next_turn() {
         let dir = tempfile::tempdir().unwrap();
-        // Only one response: the second turn's request fails.
         let client = Arc::new(ScriptedClient::new([text_response("first")]));
         let mut agent = agent(dir.path(), client, Arc::new(AllowAll));
         let (tx, _rx) = mpsc::unbounded_channel();
 
         agent.run_turn("one", &tx).await.unwrap();
         assert!(agent.run_turn("two", &tx).await.is_err());
-        // The failed turn's prompt is not committed.
         assert_eq!(agent.history().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn prunes_old_tool_results_when_context_is_large() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("big.txt"), "word\n".repeat(2000)).unwrap();
+        let read = || json!({"path": "big.txt"});
+        let client = Arc::new(ScriptedClient::new([
+            tool_response("t1", "read_file", read()),
+            tool_response("t2", "read_file", read()),
+            tool_response("t3", "read_file", read()),
+            text_response("done"),
+        ]));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        agent.config.context = ContextLimits {
+            window: 12_000,
+            keep_recent_results: 1,
+            ..ContextLimits::default()
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("read it three times", &tx).await.unwrap();
+
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::ContextPruned { .. })));
+        let last_request = client.requests().pop().unwrap();
+        let pruned = last_request
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| matches!(b, ContentBlock::ToolResult { content, .. } if content == PRUNED_PLACEHOLDER))
+            .count();
+        assert!(pruned >= 1);
+    }
+
+    #[tokio::test]
+    async fn saves_and_resumes_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let client = Arc::new(ScriptedClient::new([
+            tool_response("t1", "glob", json!({"pattern": "*.txt"})),
+            text_response("found nothing"),
+            text_response("second answer"),
+        ]));
+        let mut first = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        let writer = store.create(dir.path(), "test-model").unwrap();
+        let id = writer.id().to_owned();
+        first.attach_session(writer);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        first.run_turn("find txt files", &tx).await.unwrap();
+
+        let loaded = store.load(&id).unwrap();
+        assert_eq!(loaded.messages, first.history());
+
+        let mut resumed = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        resumed.set_history(loaded.messages);
+        resumed.attach_session(store.append_to(&id).unwrap());
+        resumed.run_turn("and now?", &tx).await.unwrap();
+
+        // The resumed request carries the earlier conversation.
+        assert_eq!(client.requests().last().unwrap().len(), 5);
+        assert_eq!(store.load(&id).unwrap().messages.len(), 6);
     }
 }

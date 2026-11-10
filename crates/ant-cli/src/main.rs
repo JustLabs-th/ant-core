@@ -1,6 +1,7 @@
 //! `ant` — terminal front-end for Ant Code.
 
 mod logging;
+mod paths;
 mod repl;
 mod ui;
 
@@ -27,6 +28,18 @@ pub struct Args {
     /// Maximum output tokens per model request.
     #[arg(long, default_value_t = 8192)]
     pub max_tokens: u32,
+
+    /// Model context window in tokens; old tool output is pruned near this size.
+    #[arg(long, env = "ANT_CONTEXT_WINDOW", default_value_t = 200_000)]
+    pub context_window: u64,
+
+    /// Resume a saved session by id (see /sessions).
+    #[arg(long, value_name = "ID", conflicts_with = "continue_last")]
+    pub resume: Option<String>,
+
+    /// Resume the most recent session started in this directory.
+    #[arg(short = 'c', long = "continue")]
+    pub continue_last: bool,
 
     /// Approve every tool call without asking. Dangerous.
     #[arg(long)]

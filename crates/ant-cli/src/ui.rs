@@ -2,8 +2,11 @@
 
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use ant_core::{AgentError, AgentEvent, LlmError, StopReason, TurnOutcome};
+use ant_core::{
+    AgentError, AgentEvent, ContextUsage, LlmError, SessionSummary, StopReason, TurnOutcome,
+};
 
 struct Style {
     dim: &'static str,
@@ -44,13 +47,27 @@ fn style() -> &'static Style {
 #[derive(Debug, Default)]
 pub struct Renderer {
     mid_line: bool,
+    in_thinking: bool,
 }
 
 impl Renderer {
     pub fn render(&mut self, event: AgentEvent) {
         let s = style();
         let mut out = io::stdout().lock();
+        if let AgentEvent::ThinkingDelta { text } = &event {
+            if !self.in_thinking {
+                self.break_line(&mut out);
+                let _ = write!(out, "{}✻ ", s.dim);
+                self.in_thinking = true;
+            }
+            let _ = out.write_all(text.as_bytes());
+            self.mid_line = !text.ends_with('\n');
+            let _ = out.flush();
+            return;
+        }
+        self.end_thinking(&mut out);
         let _ = match event {
+            AgentEvent::ThinkingDelta { .. } => Ok(()),
             AgentEvent::TextDelta { text } => {
                 self.mid_line = !text.ends_with('\n');
                 out.write_all(text.as_bytes())
@@ -76,14 +93,43 @@ impl Renderer {
                 writeln!(out, "  {}└ denied{}", s.yellow, s.reset)
             }
             AgentEvent::StepUsage { .. } => Ok(()),
+            AgentEvent::ContextPruned {
+                results,
+                tokens_before,
+                tokens_after,
+            } => {
+                self.break_line(&mut out);
+                writeln!(
+                    out,
+                    "{}(removed {results} old tool output{} to save context: ~{} → ~{} tokens){}",
+                    s.dim,
+                    if results == 1 { "" } else { "s" },
+                    tokens_before,
+                    tokens_after,
+                    s.reset
+                )
+            }
+            AgentEvent::Warning { message } => {
+                self.break_line(&mut out);
+                writeln!(out, "{}warning:{} {message}", s.yellow, s.reset)
+            }
         };
         let _ = out.flush();
     }
 
     pub fn finish(&mut self) {
         let mut out = io::stdout().lock();
+        self.end_thinking(&mut out);
         self.break_line(&mut out);
         let _ = out.flush();
+    }
+
+    fn end_thinking(&mut self, out: &mut impl Write) {
+        if self.in_thinking {
+            let _ = write!(out, "{}", style().reset);
+            self.in_thinking = false;
+            self.break_line(out);
+        }
     }
 
     fn break_line(&mut self, out: &mut impl Write) {
@@ -98,12 +144,13 @@ pub fn print_outcome(outcome: &TurnOutcome) {
     let s = style();
     let u = &outcome.usage;
     println!(
-        "{}[{} step{} · {} in / {} out tokens]{}",
+        "{}[{} step{} · {} in / {} out tokens · context {}%]{}",
         s.dim,
         outcome.steps,
         if outcome.steps == 1 { "" } else { "s" },
         u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens,
         u.output_tokens,
+        outcome.context.percent(),
         s.reset
     );
     match outcome.stop_reason {
@@ -113,6 +160,53 @@ pub fn print_outcome(outcome: &TurnOutcome) {
         ),
         StopReason::Refusal => println!("{}note: the model declined this request{}", s.yellow, s.reset),
         _ => {}
+    }
+}
+
+pub fn print_context(usage: ContextUsage) {
+    println!(
+        "context: ~{} of {} tokens ({}%)",
+        usage.tokens,
+        usage.window,
+        usage.percent()
+    );
+}
+
+pub fn print_sessions(sessions: &[SessionSummary], current: Option<&str>) {
+    if sessions.is_empty() {
+        println!("no saved sessions yet");
+        return;
+    }
+    let s = style();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    for summary in sessions.iter().take(15) {
+        let marker = if Some(summary.id.as_str()) == current { "*" } else { " " };
+        let title = if summary.title.is_empty() { "(empty)" } else { &summary.title };
+        println!(
+            "{marker} {}{}{}  {}{:>8} · {:>3} msgs{}  {title}",
+            s.bold,
+            summary.id,
+            s.reset,
+            s.dim,
+            ago(now.saturating_sub(summary.updated_at)),
+            summary.message_count,
+            s.reset
+        );
+    }
+    if sessions.len() > 15 {
+        println!("{}… and {} older{}", s.dim, sessions.len() - 15, s.reset);
+    }
+    println!("{}resume with /resume <id>{}", s.dim, s.reset);
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => "just now".to_owned(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86_400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
     }
 }
 

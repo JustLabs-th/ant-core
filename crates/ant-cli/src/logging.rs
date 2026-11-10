@@ -43,13 +43,10 @@ pub fn init() -> Result<LogHandle> {
 }
 
 fn log_dir() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("ANT_LOG_DIR") {
+    if let Some(dir) = std::env::var_os("ANT_LOG_DIR").filter(|d| !d.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .context("neither USERPROFILE nor HOME is set; set ANT_LOG_DIR to choose a log folder")?;
-    Ok(PathBuf::from(home).join(".ant").join("logs"))
+    Ok(crate::paths::ant_home()?.join("logs"))
 }
 
 /// Records panics in the log file as well as on stderr.
