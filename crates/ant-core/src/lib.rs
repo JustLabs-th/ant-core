@@ -20,7 +20,7 @@ pub mod workspace;
 pub use agent::{Agent, AgentConfig, TurnOutcome, default_system_prompt};
 pub use context::{ContextLimits, ContextUsage};
 pub use error::{AgentError, LlmError, ToolError, error_chain};
-pub use event::{AgentEvent, EventSender};
+pub use event::{AgentEvent, EventSender, TodoItem, TodoStatus};
 pub use llm::{AnthropicClient, ModelClient};
 pub use permission::{PermissionDecision, PermissionHandler, PermissionRequest};
 pub use policy::{PermissionRules, SettingsError, load_permission_rules};

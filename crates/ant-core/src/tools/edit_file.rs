@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -48,66 +50,76 @@ impl Tool for EditFile {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {
         let input: Input = parse_input(self.name(), input)?;
-        if input.old_string.is_empty() {
-            return Err(ToolError::InvalidInput {
-                tool: self.name(),
-                message: "old_string must not be empty; use write_file to create a file".into(),
-            });
-        }
-        if input.old_string == input.new_string {
-            return Err(ToolError::InvalidInput {
-                tool: self.name(),
-                message: "old_string and new_string are identical; nothing to change".into(),
-            });
-        }
-
         let path = ctx.resolve(&input.path);
         let text = tokio::fs::read_to_string(&path)
             .await
             .map_err(|e| ToolError::io("read", &path, e))?;
 
-        let (mut old, mut new) = (input.old_string, input.new_string);
-        let mut count = text.matches(old.as_str()).count();
-        // Models usually write `\n`; fall back to CRLF for Windows files.
-        if count == 0 && text.contains("\r\n") && !old.contains('\r') {
-            old = old.replace('\n', "\r\n");
-            new = new.replace('\n', "\r\n");
-            count = text.matches(old.as_str()).count();
-        }
-
-        match count {
-            0 => {
-                return Err(ToolError::Failed(format!(
-                    "old_string was not found in `{}`. Read the file again and copy the exact text, \
-                     including whitespace and indentation.",
-                    path.display()
-                )));
-            }
-            n if n > 1 && !input.replace_all => {
-                return Err(ToolError::Failed(format!(
-                    "old_string appears {n} times in `{}`. Include more surrounding lines so it is \
-                     unique, or set replace_all to true.",
-                    path.display()
-                )));
-            }
-            _ => {}
-        }
-
-        let updated = if input.replace_all {
-            text.replace(&old, &new)
-        } else {
-            text.replacen(&old, &new, 1)
-        };
+        let (updated, replaced) = apply_edit(
+            self.name(),
+            &text,
+            &input.old_string,
+            &input.new_string,
+            input.replace_all,
+            &path,
+        )?;
         tokio::fs::write(&path, updated)
             .await
             .map_err(|e| ToolError::io("write", &path, e))?;
 
-        let replaced = if input.replace_all { count } else { 1 };
         Ok(format!(
             "Edited `{}`: replaced {replaced} occurrence{}",
             path.display(),
             if replaced == 1 { "" } else { "s" }
         ))
+    }
+}
+
+/// Applies one exact-text replacement in memory. Returns the new text and the
+/// number of occurrences replaced. Shared by `edit_file` and `multi_edit`.
+pub(super) fn apply_edit(
+    tool: &'static str,
+    text: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+    path: &Path,
+) -> Result<(String, usize), ToolError> {
+    if old.is_empty() {
+        return Err(ToolError::InvalidInput {
+            tool,
+            message: "old_string must not be empty; use write_file to create a file".into(),
+        });
+    }
+    if old == new {
+        return Err(ToolError::InvalidInput {
+            tool,
+            message: "old_string and new_string are identical; nothing to change".into(),
+        });
+    }
+
+    let (mut old, mut new) = (old.to_owned(), new.to_owned());
+    let mut count = text.matches(old.as_str()).count();
+    // Models usually write `\n`; fall back to CRLF for Windows files.
+    if count == 0 && text.contains("\r\n") && !old.contains('\r') {
+        old = old.replace('\n', "\r\n");
+        new = new.replace('\n', "\r\n");
+        count = text.matches(old.as_str()).count();
+    }
+
+    match count {
+        0 => Err(ToolError::Failed(format!(
+            "old_string was not found in `{}`. Read the file again and copy the exact text, \
+             including whitespace and indentation.",
+            path.display()
+        ))),
+        n if n > 1 && !replace_all => Err(ToolError::Failed(format!(
+            "old_string appears {n} times in `{}`. Include more surrounding lines so it is \
+             unique, or set replace_all to true.",
+            path.display()
+        ))),
+        n if replace_all => Ok((text.replace(&old, &new), n)),
+        _ => Ok((text.replacen(&old, &new, 1), 1)),
     }
 }
 

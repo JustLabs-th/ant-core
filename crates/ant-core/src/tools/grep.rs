@@ -73,6 +73,10 @@ impl Tool for Grep {
         search_op(input, ctx)
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn summarize(&self, input: &Value) -> String {
         let include = str_field(input, "include");
         if include.is_empty() {

@@ -3,9 +3,11 @@
 mod edit_file;
 mod glob;
 mod grep;
+mod multi_edit;
 mod read_file;
 mod search;
 mod shell;
+mod todo;
 mod write_file;
 
 use std::collections::BTreeMap;
@@ -21,8 +23,10 @@ use serde_json::Value;
 pub use edit_file::EditFile;
 pub use glob::Glob;
 pub use grep::Grep;
+pub use multi_edit::MultiEdit;
 pub use read_file::ReadFile;
 pub use shell::{SHELL_NAME, Shell};
+pub use todo::TodoWrite;
 pub use write_file::WriteFile;
 
 use crate::error::ToolError;
@@ -82,6 +86,14 @@ pub trait Tool: Send + Sync {
     /// checks these before `call` runs. Return nothing only for calls with
     /// no side effects; invalid input may return nothing (`call` rejects it).
     fn operations(&self, input: &Value, ctx: &ToolContext) -> Vec<Operation>;
+    /// Read-only calls may run in parallel with each other.
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    /// An event to emit after a successful call (e.g. an updated todo list).
+    fn success_event(&self, _input: &Value) -> Option<crate::event::AgentEvent> {
+        None
+    }
     /// One-line description of a call, shown in logs and permission prompts.
     fn summarize(&self, input: &Value) -> String;
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError>;
@@ -105,7 +117,7 @@ impl ToolRegistry {
         Self::default()
     }
 
-    /// The built-in tools: read_file, write_file, edit_file, shell, glob, grep.
+    /// The built-in tools.
     pub fn with_defaults() -> Self {
         let mut r = Self::new();
         r.register(ReadFile);
@@ -114,6 +126,8 @@ impl ToolRegistry {
         r.register(Shell);
         r.register(Glob);
         r.register(Grep);
+        r.register(MultiEdit);
+        r.register(TodoWrite);
         r
     }
 
@@ -197,7 +211,7 @@ mod tests {
     fn registry_lists_tools_in_name_order() {
         let r = ToolRegistry::with_defaults();
         let names: Vec<_> = r.names().collect();
-        assert_eq!(names, ["edit_file", "glob", "grep", "read_file", "shell", "write_file"]);
+        assert_eq!(names, ["edit_file", "glob", "grep", "multi_edit", "read_file", "shell", "todo_write", "write_file"]);
         for spec in r.specs() {
             assert_eq!(spec.input_schema["type"], "object", "{}", spec.name);
             assert!(spec.input_schema.get("$schema").is_none());

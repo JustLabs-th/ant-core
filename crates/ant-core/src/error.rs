@@ -164,6 +164,9 @@ pub enum AgentError {
 
     #[error("the turn was cancelled")]
     Cancelled,
+
+    #[error("stopped because `{tool}` failed {attempts} times in a row with the same input")]
+    RepeatedToolFailure { tool: String, attempts: usize },
 }
 
 impl AgentError {
@@ -173,6 +176,9 @@ impl AgentError {
             Self::MaxStepsExceeded { .. } => {
                 Some("raise the limit with --max-steps, or split the task into smaller requests")
             }
+            Self::RepeatedToolFailure { .. } => {
+                Some("the model got stuck; rephrase the request or give it more specific guidance")
+            }
             Self::Cancelled => None,
         }
     }
@@ -180,7 +186,7 @@ impl AgentError {
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::Llm(e) => e.request_id(),
-            Self::MaxStepsExceeded { .. } | Self::Cancelled => None,
+            Self::MaxStepsExceeded { .. } | Self::Cancelled | Self::RepeatedToolFailure { .. } => None,
         }
     }
 }

@@ -5,7 +5,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ant_core::{
-    AgentError, AgentEvent, ContextUsage, LlmError, SessionSummary, StopReason, TurnOutcome,
+    AgentError, AgentEvent, ContextUsage, LlmError, SessionSummary, StopReason, TodoStatus,
+    TurnOutcome,
 };
 
 struct Style {
@@ -48,6 +49,9 @@ fn style() -> &'static Style {
 pub struct Renderer {
     mid_line: bool,
     in_thinking: bool,
+    /// Id of the tool call whose `●` line was printed last. Parallel calls
+    /// can finish in any order; a result for another call names its tool.
+    last_started: Option<String>,
 }
 
 impl Renderer {
@@ -72,22 +76,43 @@ impl Renderer {
                 self.mid_line = !text.ends_with('\n');
                 out.write_all(text.as_bytes())
             }
-            AgentEvent::ToolCallStarted { name, summary, .. } => {
+            AgentEvent::ToolCallStarted { id, name, summary } => {
                 self.break_line(&mut out);
+                self.last_started = Some(id);
                 writeln!(out, "{}● {}{}{} {summary}", s.cyan, s.bold, name, s.reset)
             }
             AgentEvent::ToolCallFinished {
+                id,
+                name,
                 is_error,
                 preview,
                 duration_ms,
-                ..
             } => {
                 let (color, label) = if is_error { (s.red, "error") } else { (s.dim, "ok") };
+                let who = if self.last_started.as_deref() == Some(id.as_str()) {
+                    String::new()
+                } else {
+                    format!("{name} ")
+                };
+                self.last_started = None;
                 writeln!(
                     out,
-                    "  {color}└ {label}{} {}({duration_ms} ms) {preview}{}",
+                    "  {color}└ {who}{label}{} {}({duration_ms} ms) {preview}{}",
                     s.reset, s.dim, s.reset
                 )
+            }
+            AgentEvent::TodosUpdated { items } => {
+                self.break_line(&mut out);
+                let mut text = String::new();
+                for item in &items {
+                    let (mark, color) = match item.status {
+                        TodoStatus::Completed => ("☑", s.dim),
+                        TodoStatus::InProgress => ("◐", s.bold),
+                        TodoStatus::Pending => ("☐", ""),
+                    };
+                    text.push_str(&format!("  {color}{mark} {}{}\n", item.content, s.reset));
+                }
+                out.write_all(text.as_bytes())
             }
             AgentEvent::ToolCallDenied { reason, .. } => {
                 writeln!(out, "  {}└ not run: {reason}{}", s.yellow, s.reset)

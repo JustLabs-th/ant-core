@@ -47,6 +47,10 @@ impl Tool for ReadFile {
         path_op(input, ctx, "path", Operation::Read)
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn summarize(&self, input: &Value) -> String {
         str_field(input, "path").to_owned()
     }

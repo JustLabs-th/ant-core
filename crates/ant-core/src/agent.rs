@@ -1,10 +1,12 @@
 //! The agent loop: ask the model, run the tools it requests, repeat.
 
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures_util::future::join_all;
 use serde_json::Value;
 use tracing::{debug, info, instrument, warn};
 
@@ -21,7 +23,7 @@ use crate::workspace::Workspace;
 use tokio_util::sync::CancellationToken;
 use crate::project::{ContextFile, render_context};
 use crate::session::SessionWriter;
-use crate::tools::{SHELL_NAME, ToolContext, ToolRegistry, truncate_chars, truncate_output};
+use crate::tools::{SHELL_NAME, Tool, ToolContext, ToolRegistry, truncate_chars, truncate_output};
 use crate::types::{ContentBlock, Message, Role, StopReason, ToolSpec, Usage, push_merged};
 
 /// Tool output sent back to the model is capped to protect the context window.
@@ -68,8 +70,11 @@ pub fn default_system_prompt(cwd: &Path) -> String {
          \n\
          Guidelines:\n\
          - Use glob to find files by name and grep to search contents; prefer them over the shell.\n\
-         - Read a file before editing it. Use edit_file for targeted changes and write_file for new \
-           files or full rewrites.\n\
+         - For tasks with 3 or more steps, plan with todo_write and keep it updated as you go.\n\
+         - Read a file before editing it. Use edit_file for one change, multi_edit for several \
+           changes to one file, and write_file for new files or full rewrites.\n\
+         - Independent read-only calls (read_file, grep, glob) in one reply run in parallel; \
+           batch them when you need several.\n\
          - Keep changes focused on what the user asked for.\n\
          - After changing code, verify it (build, run tests) when practical.\n\
          - If a tool call fails, read the error, fix the cause, and try again rather than repeating \
@@ -242,6 +247,8 @@ impl Agent {
         let specs = self.tools.specs();
         let mut pending = vec![Message::user_text(input)];
         let mut usage = Usage::default();
+        let mut continuations = 0;
+        let mut failures: HashMap<String, usize> = HashMap::new();
         info!(input_chars = input.chars().count(), "turn started");
 
         for step in 1..=self.config.max_steps {
@@ -266,13 +273,15 @@ impl Agent {
             usage.add(&response.usage);
             emit(events, AgentEvent::StepUsage { usage: response.usage });
 
-            let calls: Vec<(String, String, Value)> = response
+            let calls: Vec<ToolCall> = response
                 .content
                 .iter()
                 .filter_map(|b| match b {
-                    ContentBlock::ToolUse { id, name, input } => {
-                        Some((id.clone(), name.clone(), input.clone()))
-                    }
+                    ContentBlock::ToolUse { id, name, input } => Some(ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                    }),
                     _ => None,
                 })
                 .collect();
@@ -287,6 +296,19 @@ impl Agent {
             debug!(step, context_tokens = self.tracker.current(raw), "context after response");
 
             if calls.is_empty() {
+                if response.stop_reason == StopReason::MaxTokens && continuations < MAX_CONTINUATIONS {
+                    continuations += 1;
+                    info!(step, continuations, "reply hit max_tokens; asking the model to continue");
+                    emit(
+                        events,
+                        AgentEvent::Warning {
+                            message: "the reply hit the output token limit; asking the model to continue".to_owned(),
+                        },
+                    );
+                    pending.push(Message::user_text(CONTINUE_PROMPT));
+                    self.commit(std::mem::take(&mut pending), events);
+                    continue;
+                }
                 self.commit(pending, events);
                 let context = self.usage_with(&[], &specs);
                 info!(step, stop_reason = ?response.stop_reason, context_tokens = context.tokens, "turn finished");
@@ -299,15 +321,40 @@ impl Agent {
             }
 
             debug!(step, tool_calls = calls.len(), "running tool calls");
-            let mut results = Vec::with_capacity(calls.len());
-            for (id, name, input) in calls {
-                results.push(self.execute_tool(id, &name, input, events).await);
+            let keys: Vec<String> = calls.iter().map(ToolCall::key).collect();
+            let names: Vec<String> = calls.iter().map(|c| c.name.clone()).collect();
+            let mut results = self.execute_calls(calls, events).await;
+
+            // Loop guard: the same call failing over and over means the model
+            // is stuck. Warn it first, then end the turn.
+            let mut stuck = None;
+            for ((key, name), block) in keys.iter().zip(&names).zip(results.iter_mut()) {
+                let ContentBlock::ToolResult { content, is_error, .. } = block else { continue };
+                if !*is_error {
+                    failures.remove(key);
+                    continue;
+                }
+                let n = failures.entry(key.clone()).or_insert(0);
+                *n += 1;
+                if *n >= REPEAT_WARN_AT {
+                    warn!(tool = %name, attempts = *n, "same tool call keeps failing");
+                    content.push_str(&format!(
+                        "\n\n[ant] This exact call has now failed {n} times in a row. Do not repeat \
+                         it; try a different approach or ask the user for help."
+                    ));
+                }
+                if *n >= REPEAT_STOP_AT {
+                    stuck = Some((name.clone(), *n));
+                }
             }
             pending.push(Message {
                 role: Role::User,
                 content: results,
             });
             self.commit(std::mem::take(&mut pending), events);
+            if let Some((tool, attempts)) = stuck {
+                return Err(AgentError::RepeatedToolFailure { tool, attempts });
+            }
         }
 
         warn!(limit = self.config.max_steps, "turn hit the step limit");
@@ -352,13 +399,62 @@ impl Agent {
         }
     }
 
-    async fn execute_tool(
+    /// Runs a step's tool calls and returns their results in call order.
+    ///
+    /// Consecutive read-only calls form a batch: permission is settled for
+    /// each one in order (prompts are never shown concurrently), then the
+    /// approved ones run in parallel. Any other call runs on its own, so a
+    /// write is never reordered with the reads around it.
+    async fn execute_calls(&mut self, calls: Vec<ToolCall>, events: &EventSender) -> Vec<ContentBlock> {
+        let mut results = Vec::with_capacity(calls.len());
+        let mut start = 0;
+        while start < calls.len() {
+            let mut end = start + 1;
+            if self.is_read_only(&calls[start].name) {
+                while end < calls.len() && self.is_read_only(&calls[end].name) {
+                    end += 1;
+                }
+            }
+            let batch = &calls[start..end];
+
+            let mut slots: Vec<Option<ContentBlock>> = vec![None; batch.len()];
+            let mut approved = Vec::new();
+            for (i, call) in batch.iter().enumerate() {
+                match self.authorize(call, events).await {
+                    Ok(tool) => approved.push((i, tool)),
+                    Err(block) => slots[i] = Some(block),
+                }
+            }
+            if approved.len() > 1 {
+                debug!(calls = approved.len(), "running read-only tool calls in parallel");
+            }
+            let outputs = join_all(
+                approved
+                    .iter()
+                    .map(|(i, tool)| self.run_tool(tool.as_ref(), &batch[*i], events)),
+            )
+            .await;
+            for ((i, _), out) in approved.iter().zip(outputs) {
+                slots[*i] = Some(out);
+            }
+            results.extend(slots.into_iter().flatten());
+            start = end;
+        }
+        results
+    }
+
+    fn is_read_only(&self, name: &str) -> bool {
+        self.tools.get(name).is_some_and(|t| t.is_read_only())
+    }
+
+    /// Looks up the tool and settles permission. `Err` is the tool result to
+    /// send back instead of running it.
+    async fn authorize(
         &mut self,
-        id: String,
-        name: &str,
-        input: Value,
+        call: &ToolCall,
         events: &EventSender,
-    ) -> ContentBlock {
+    ) -> Result<Arc<dyn Tool>, ContentBlock> {
+        let (id, name, input) = (&call.id, call.name.as_str(), &call.input);
         let Some(tool) = self.tools.get(name) else {
             warn!(tool = name, "model called an unknown tool");
             let known: Vec<_> = self.tools.names().collect();
@@ -367,10 +463,10 @@ impl Agent {
                 ToolError::UnknownTool(name.to_owned()),
                 known.join(", ")
             );
-            return tool_result(id, msg, true);
+            return Err(tool_result(id.clone(), msg, true));
         };
 
-        let summary = tool.summarize(&input);
+        let summary = tool.summarize(input);
         emit(
             events,
             AgentEvent::ToolCallStarted {
@@ -380,21 +476,21 @@ impl Agent {
             },
         );
 
-        let operations = tool.operations(&input, &self.ctx);
+        let operations = tool.operations(input, &self.ctx);
         match self.policy.check_all(&operations) {
-            Verdict::Allow => {}
+            Verdict::Allow => Ok(tool),
             Verdict::Deny(reason) => {
                 info!(tool = name, %summary, %reason, "tool call blocked by policy");
-                return denied(
+                Err(denied(
                     events,
-                    id,
+                    id.clone(),
                     name,
                     &reason,
                     format!(
                         "This tool call was blocked: {reason}. Do not retry it or work around \
                          the rule; tell the user what you were trying to do."
                     ),
-                );
+                ))
             }
             Verdict::Ask(ask) => {
                 let request = PermissionRequest {
@@ -406,32 +502,42 @@ impl Agent {
                     input: input.clone(),
                 };
                 match self.permissions.decide(&request).await {
-                    PermissionDecision::Allow => {}
+                    PermissionDecision::Allow => Ok(tool),
                     PermissionDecision::AllowAlways => {
                         if let Some(grant) = ask.remember {
                             info!(tool = name, grant = %grant.describe(), "permission remembered for this session");
                             self.policy.grant(grant);
                         }
+                        Ok(tool)
                     }
                     PermissionDecision::Deny => {
                         info!(tool = name, %summary, "tool call denied by user");
-                        return denied(
+                        Err(denied(
                             events,
-                            id,
+                            id.clone(),
                             name,
                             "denied by the user",
                             "The user denied permission for this tool call. Do not retry it; ask \
                              the user how they would like to proceed."
                                 .to_owned(),
-                        );
+                        ))
                     }
                 }
             }
         }
+    }
 
-        info!(tool = name, %summary, "running tool");
+    /// Runs an authorized call. Takes `&self` so a batch can run in parallel.
+    async fn run_tool(&self, tool: &dyn Tool, call: &ToolCall, events: &EventSender) -> ContentBlock {
+        let (id, name) = (call.id.clone(), call.name.as_str());
+        info!(tool = name, summary = %tool.summarize(&call.input), "running tool");
         let started = Instant::now();
-        let result = tool.call(input, &self.ctx).await;
+        let result = tool.call(call.input.clone(), &self.ctx).await;
+        if result.is_ok()
+            && let Some(event) = tool.success_event(&call.input)
+        {
+            emit(events, event);
+        }
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let (content, is_error) = match result {
@@ -489,6 +595,26 @@ impl Agent {
         for msg in messages {
             push_merged(&mut self.history, msg);
         }
+    }
+}
+
+const MAX_CONTINUATIONS: usize = 3;
+const REPEAT_WARN_AT: usize = 3;
+const REPEAT_STOP_AT: usize = 5;
+const CONTINUE_PROMPT: &str = "[ant] Your previous reply was cut off by the output token limit. \
+    Continue exactly where you stopped. If you were writing a large tool call, split it into \
+    smaller calls.";
+
+struct ToolCall {
+    id: String,
+    name: String,
+    input: Value,
+}
+
+impl ToolCall {
+    /// Identifies "the same call" for the loop guard.
+    fn key(&self) -> String {
+        format!("{}:{}", self.name, self.input)
     }
 }
 
@@ -761,5 +887,81 @@ mod tests {
         let sent = serde_json::to_string(&client.requests()[1]).unwrap();
         assert!(!sent.contains("KEY=secret"));
         assert!(sent.contains("denied permission"));
+    }
+
+    /// A read-only tool that sleeps, to observe parallelism.
+    struct Slow;
+
+    #[async_trait::async_trait]
+    impl Tool for Slow {
+        fn name(&self) -> &'static str { "slow" }
+        fn description(&self) -> &'static str { "sleeps" }
+        fn input_schema(&self) -> Value { json!({"type": "object"}) }
+        fn operations(&self, _: &Value, _: &ToolContext) -> Vec<crate::policy::Operation> { Vec::new() }
+        fn is_read_only(&self) -> bool { true }
+        fn summarize(&self, _: &Value) -> String { String::new() }
+        async fn call(&self, input: Value, _: &ToolContext) -> Result<String, ToolError> {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            Ok(input["tag"].as_str().unwrap_or_default().to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_calls_run_in_parallel_and_keep_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = |id: &str, tag: &str| ContentBlock::ToolUse { id: id.into(), name: "slow".into(), input: json!({"tag": tag}) };
+        let client = Arc::new(ScriptedClient::new([
+            crate::types::ModelResponse {
+                content: vec![call("a", "first"), call("b", "second"), call("c", "third")],
+                stop_reason: StopReason::ToolUse,
+                usage: Usage::default(),
+            },
+            text_response("done"),
+        ]));
+        let mut tools = ToolRegistry::new();
+        tools.register(Slow);
+        let mut agent = Agent::new(client.clone(), tools, Arc::new(AllowAll), ToolContext::new(dir.path()), AgentConfig::new("m", dir.path()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let started = Instant::now();
+        agent.run_turn("go", &tx, &CancellationToken::new()).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(800), "took {:?}", started.elapsed());
+
+        let results: Vec<_> = client.requests()[1].last().unwrap().content.iter().map(|b| match b {
+            ContentBlock::ToolResult { tool_use_id, content, .. } => (tool_use_id.clone(), content.clone()),
+            other => panic!("{other:?}"),
+        }).collect();
+        assert_eq!(results, [("a".into(), "first".into()), ("b".into(), "second".into()), ("c".into(), "third".into())]);
+    }
+
+    #[tokio::test]
+    async fn repeated_failing_call_warns_then_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = || tool_response("t", "read_file", json!({"path": "nope.txt"}));
+        let client = Arc::new(ScriptedClient::new([bad(), bad(), bad(), bad(), bad(), text_response("never")]));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let err = agent.run_turn("go", &tx, &CancellationToken::new()).await.unwrap_err();
+        assert!(matches!(err, AgentError::RepeatedToolFailure { attempts: 5, .. }), "{err:?}");
+        let third = serde_json::to_string(&client.requests()[3]).unwrap();
+        assert!(third.contains("failed 3 times in a row"));
+        assert_eq!(agent.history().last().unwrap().role, Role::User);
+    }
+
+    #[tokio::test]
+    async fn continues_after_max_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cut = text_response("part one");
+        cut.stop_reason = StopReason::MaxTokens;
+        let client = Arc::new(ScriptedClient::new([cut, text_response("part two")]));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let outcome = agent.run_turn("write a lot", &tx, &CancellationToken::new()).await.unwrap();
+        assert_eq!(outcome.steps, 2);
+        assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+        let second = client.requests()[1].clone();
+        assert!(second.last().unwrap().text().contains("cut off"));
     }
 }

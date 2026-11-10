@@ -451,6 +451,7 @@ impl Accumulator {
         if !self.finished {
             return Err(LlmError::StreamIncomplete);
         }
+        let truncated = self.stop_reason == Some(StopReason::MaxTokens);
         let mut content = Vec::with_capacity(self.blocks.len());
         for block in self.blocks.into_values() {
             match block {
@@ -461,10 +462,21 @@ impl Accumulator {
                     let input = if json.trim().is_empty() {
                         Value::Object(serde_json::Map::new())
                     } else {
-                        serde_json::from_str(&json).map_err(|source| LlmError::Decode {
-                            what: "tool input JSON",
-                            source,
-                        })?
+                        match serde_json::from_str(&json) {
+                            Ok(v) => v,
+                            // Cut off by max_tokens: drop the half-written call;
+                            // the agent asks the model to continue.
+                            Err(e) if truncated => {
+                                warn!(tool = %name, error = %e, "dropping tool call truncated by max_tokens");
+                                continue;
+                            }
+                            Err(source) => {
+                                return Err(LlmError::Decode {
+                                    what: "tool input JSON",
+                                    source,
+                                });
+                            }
+                        }
                     };
                     content.push(ContentBlock::ToolUse { id, name, input });
                 }

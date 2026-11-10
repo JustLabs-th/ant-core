@@ -46,6 +46,10 @@ impl Tool for Glob {
         search_op(input, ctx)
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn summarize(&self, input: &Value) -> String {
         str_field(input, "pattern").to_owned()
     }

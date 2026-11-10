@@ -1,7 +1,8 @@
 //! Events the agent emits while a turn runs. Front-ends (CLI, Tauri) render
 //! these; they are `Serialize` so they can cross the Tauri IPC boundary as-is.
 
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::types::Usage;
@@ -45,6 +46,23 @@ pub enum AgentEvent {
     },
     /// Something the user should know about that did not stop the turn.
     Warning { message: String },
+    /// The model replaced its task list.
+    TodosUpdated { items: Vec<TodoItem> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TodoItem {
+    /// What to do, in the imperative ("Add tests for the parser").
+    pub content: String,
+    pub status: TodoStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
 }
 
 pub type EventSender = UnboundedSender<AgentEvent>;
