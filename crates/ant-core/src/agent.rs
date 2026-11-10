@@ -27,7 +27,8 @@ use crate::workspace::Workspace;
 use tokio_util::sync::CancellationToken;
 use crate::project::{ContextFile, render_context};
 use crate::session::SessionWriter;
-use crate::tools::{SHELL_NAME, Tool, ToolContext, ToolRegistry, truncate_chars, truncate_output};
+use crate::skills::{SkillLibrary, render_skills};
+use crate::tools::{CreateSkill, LoadSkill, SHELL_NAME, Tool, ToolContext, ToolRegistry, truncate_chars, truncate_output};
 use crate::types::{ContentBlock, Message, Role, StopReason, ToolSpec, Usage, push_merged};
 
 /// Tool output sent back to the model is capped to protect the context window.
@@ -61,12 +62,6 @@ impl AgentConfig {
         self
     }
 
-    /// Lists skills (names and descriptions) in the system prompt. Register
-    /// [`crate::tools::LoadSkill`] too, so the model can load them.
-    pub fn with_skills(mut self, skills: &crate::skills::SkillSet) -> Self {
-        self.system_prompt.push_str(&crate::skills::render_skills(skills));
-        self
-    }
 }
 
 pub fn default_system_prompt(cwd: &Path) -> String {
@@ -116,6 +111,7 @@ pub struct Agent {
     policy: Policy,
     tracker: ContextTracker,
     session: Option<SessionWriter>,
+    skills: Option<Arc<SkillLibrary>>,
 }
 
 impl std::fmt::Debug for Agent {
@@ -149,6 +145,7 @@ impl Agent {
             policy,
             tracker: ContextTracker::default(),
             session: None,
+            skills: None,
         }
     }
 
@@ -203,6 +200,23 @@ impl Agent {
         self.session = None;
     }
 
+    /// Enables skills: lists them in the system prompt (re-read every
+    /// request, so new or reloaded skills show up) and registers the
+    /// `skill` and `create_skill` tools.
+    pub fn set_skills(&mut self, library: Arc<SkillLibrary>) {
+        self.tools.register(LoadSkill::new(library.clone()));
+        self.tools.register(CreateSkill::new(library.clone()));
+        self.skills = Some(library);
+    }
+
+    /// The system prompt the next request will use.
+    pub fn system_prompt(&self) -> String {
+        match &self.skills {
+            Some(lib) => format!("{}{}", self.config.system_prompt, render_skills(&lib.snapshot())),
+            None => self.config.system_prompt.clone(),
+        }
+    }
+
     /// Estimated size of the next request.
     pub fn context_usage(&self) -> ContextUsage {
         self.usage_with(&[], &self.tools.specs())
@@ -210,7 +224,7 @@ impl Agent {
 
     /// Uncalibrated estimate of system prompt, tools, history and `pending`.
     fn raw_estimate(&self, pending: &[Message], specs: &[ToolSpec]) -> u64 {
-        estimate_text(&self.config.system_prompt)
+        estimate_text(&self.system_prompt())
             + specs
                 .iter()
                 .map(|s| estimate_text(&s.description) + estimate_text(&s.input_schema.to_string()))
@@ -266,10 +280,11 @@ impl Agent {
             self.fit_context(&pending, &specs, events);
 
             let messages = self.request_messages(&pending);
+            let system = self.system_prompt();
             let request = ModelRequest {
                 model: &self.config.model,
                 max_tokens: self.config.max_tokens,
-                system: &self.config.system_prompt,
+                system: &system,
                 messages: &messages,
                 tools: &specs,
             };

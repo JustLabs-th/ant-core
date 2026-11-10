@@ -26,10 +26,12 @@ pub use event::{AgentEvent, EventSender, TodoItem, TodoStatus};
 pub use llm::{AnthropicClient, CredentialSource, Credentials, ModelClient, resolve_credentials};
 pub use permission::{PermissionDecision, PermissionHandler, PermissionRequest};
 pub use policy::PermissionRules;
-pub use skills::{SKILL_FILE, Skill, SkillProblem, SkillSet, SkillSource, load_skills, skill_prompt};
+pub use skills::{
+    SKILL_FILE, Skill, SkillLibrary, SkillProblem, SkillSet, SkillSource, load_skills, skill_prompt,
+};
 pub use settings::{ApiSettings, Settings, SettingsError, load_permission_rules, load_settings};
 pub use tokio_util::sync::CancellationToken;
 pub use project::{ContextFile, PROJECT_FILE, load_context_files};
 pub use session::{SessionError, SessionStore, SessionSummary};
-pub use tools::{LoadSkill, Tool, ToolContext, ToolRegistry};
+pub use tools::{CreateSkill, LoadSkill, Tool, ToolContext, ToolRegistry};
 pub use types::{ContentBlock, Message, Role, StopReason, Usage};

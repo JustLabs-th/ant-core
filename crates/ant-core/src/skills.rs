@@ -15,12 +15,16 @@
 //! `<project>/.ant/skills/`; a project skill replaces a user skill with the
 //! same name.
 //!
+//! Ant ships built-in skills too (`create-skill`); a user or project skill
+//! with the same name replaces it.
+//!
 //! Only names and descriptions go into the system prompt. The model calls
 //! the `skill` tool to load a skill's full instructions when a task matches,
 //! so unused skills cost a line each.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde::Serialize;
 
@@ -33,6 +37,7 @@ pub(crate) const MAX_BODY_CHARS: usize = 40_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillSource {
+    Builtin,
     User,
     Project,
 }
@@ -40,6 +45,7 @@ pub enum SkillSource {
 impl fmt::Display for SkillSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Builtin => "built-in",
             Self::User => "user",
             Self::Project => "project",
         })
@@ -51,17 +57,32 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     /// The skill's folder.
+    /// The skill's folder (empty for built-in skills).
     pub dir: PathBuf,
     pub source: SkillSource,
+    #[serde(skip)]
+    builtin_body: Option<&'static str>,
 }
 
 impl Skill {
+    /// Where the skill lives, for messages.
+    pub fn location(&self) -> String {
+        if self.source == SkillSource::Builtin {
+            "built into ant".to_owned()
+        } else {
+            crate::workspace::display_path(&self.dir)
+        }
+    }
+
     pub fn file(&self) -> PathBuf {
         self.dir.join(SKILL_FILE)
     }
 
     /// Reads the instructions (the text after the frontmatter).
     pub fn read_body(&self) -> std::io::Result<String> {
+        if let Some(body) = self.builtin_body {
+            return Ok(body.trim().to_owned());
+        }
         let text = std::fs::read_to_string(self.file())?;
         Ok(split_frontmatter(&text).map_or(text.as_str(), |(_, body)| body).trim().to_owned())
     }
@@ -98,10 +119,24 @@ impl SkillSet {
     }
 }
 
-/// Loads skills from the user folder, then the project folder. Missing
-/// folders are fine.
+/// Skills compiled into ant.
+fn builtin_skills() -> Vec<Skill> {
+    vec![Skill {
+        name: "create-skill".into(),
+        description: "Create or update a skill (reusable instructions for a kind of task). Use when \
+                      the user asks to make, save, or change a skill, or to remember a workflow \
+                      for next time."
+            .into(),
+        dir: PathBuf::new(),
+        source: SkillSource::Builtin,
+        builtin_body: Some(include_str!("skills/create-skill.md")),
+    }]
+}
+
+/// Loads built-in skills, then the user folder, then the project folder.
+/// Missing folders are fine.
 pub fn load_skills(user_dir: Option<&Path>, project_dir: Option<&Path>) -> SkillSet {
-    let mut set = SkillSet::default();
+    let mut set = SkillSet { skills: builtin_skills(), problems: Vec::new() };
     for (dir, source) in [(user_dir, SkillSource::User), (project_dir, SkillSource::Project)] {
         let Some(dir) = dir else { continue };
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
@@ -151,13 +186,23 @@ fn load_one(dir: &Path, source: SkillSource) -> Result<Option<Skill>, String> {
     let description = description
         .filter(|d| !d.is_empty())
         .ok_or("frontmatter has no `description:`; it tells the model when to use the skill")?;
-    if description.chars().count() > MAX_DESCRIPTION {
-        return Err(format!("description is longer than {MAX_DESCRIPTION} characters"));
-    }
-    Ok(Some(Skill { name, description, dir: dir.to_owned(), source }))
+    validate_description(&description)?;
+    Ok(Some(Skill { name, description, dir: dir.to_owned(), source, builtin_body: None }))
 }
 
-fn validate_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_description(description: &str) -> Result<(), String> {
+    if description.trim().is_empty() {
+        Err("description is empty; it tells the model when to use the skill".to_owned())
+    } else if description.contains(['\n', '\r']) {
+        Err("description must be a single line".to_owned())
+    } else if description.chars().count() > MAX_DESCRIPTION {
+        Err(format!("description is longer than {MAX_DESCRIPTION} characters"))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     let ok = name.len() <= MAX_NAME
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !name.starts_with('-')
@@ -192,6 +237,43 @@ fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Where skills live, with the current set. Shared by the agent, the skill
+/// tools and the front-end; [`SkillLibrary::reload`] picks up changes on disk.
+#[derive(Debug)]
+pub struct SkillLibrary {
+    user_dir: Option<PathBuf>,
+    project_dir: Option<PathBuf>,
+    current: RwLock<Arc<SkillSet>>,
+}
+
+impl SkillLibrary {
+    pub fn load(user_dir: Option<PathBuf>, project_dir: Option<PathBuf>) -> Self {
+        let set = load_skills(user_dir.as_deref(), project_dir.as_deref());
+        Self { user_dir, project_dir, current: RwLock::new(Arc::new(set)) }
+    }
+
+    /// The current skills. Cheap; holds no lock.
+    pub fn snapshot(&self) -> Arc<SkillSet> {
+        self.current.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Re-reads both folders.
+    pub fn reload(&self) -> Arc<SkillSet> {
+        let set = Arc::new(load_skills(self.user_dir.as_deref(), self.project_dir.as_deref()));
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = set.clone();
+        set
+    }
+
+    /// The folder new skills of this scope go into.
+    pub fn dir_for(&self, source: SkillSource) -> Option<&Path> {
+        match source {
+            SkillSource::User => self.user_dir.as_deref(),
+            SkillSource::Project => self.project_dir.as_deref(),
+            SkillSource::Builtin => None,
+        }
+    }
+}
+
 /// The system prompt section listing skills, or "" when there are none.
 pub fn render_skills(set: &SkillSet) -> String {
     if set.is_empty() {
@@ -215,7 +297,7 @@ pub fn skill_prompt(skill: &Skill, body: &str, args: &str) -> String {
     let mut out = format!(
         "The user invoked the `{}` skill. Its instructions (folder: {}):\n\n<skill name=\"{}\">\n{}\n</skill>",
         skill.name,
-        crate::workspace::display_path(&skill.dir),
+        skill.location(),
         skill.name,
         crate::tools::truncate_chars(body, MAX_BODY_CHARS)
     );
@@ -230,6 +312,19 @@ pub fn skill_prompt(skill: &Skill, body: &str, args: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_skill_replaces_builtin_and_reload_sees_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = SkillLibrary::load(Some(dir.path().to_owned()), None);
+        assert_eq!(lib.snapshot().get("create-skill").unwrap().source, SkillSource::Builtin);
+        skill(dir.path(), "cs", "---\nname: create-skill\ndescription: mine\n---\nmy body");
+        skill(dir.path(), "new", "---\nname: fresh\ndescription: new one\n---\n");
+        assert!(lib.snapshot().get("fresh").is_none(), "snapshot is not live");
+        let set = lib.reload();
+        assert_eq!(set.get("create-skill").unwrap().read_body().unwrap(), "my body");
+        assert!(lib.snapshot().get("fresh").is_some());
+    }
 
     fn skill(root: &Path, folder: &str, text: &str) {
         let d = root.join(folder);
@@ -262,7 +357,7 @@ mod tests {
 
         let set = load_skills(Some(&user), Some(&project));
         let names: Vec<_> = set.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["alpha", "beta"]);
+        assert_eq!(names, ["alpha", "beta", "create-skill"]);
         let alpha = set.get("alpha").unwrap();
         assert_eq!(alpha.source, SkillSource::Project);
         assert_eq!(alpha.read_body().unwrap(), "project body");
@@ -275,14 +370,16 @@ mod tests {
     #[test]
     fn missing_dirs_and_rendering() {
         let set = load_skills(Some(Path::new("/no/such/dir")), None);
-        assert!(set.is_empty());
-        assert_eq!(render_skills(&set), "");
+        assert_eq!(set.skills.len(), 1, "only the built-in skill");
+        assert!(set.get("create-skill").unwrap().read_body().unwrap().contains("create_skill"));
+        assert_eq!(render_skills(&SkillSet::default()), "");
         let set = SkillSet {
             skills: vec![Skill {
                 name: "x".into(),
                 description: "does x".into(),
                 dir: PathBuf::from("d"),
                 source: SkillSource::User,
+                builtin_body: None,
             }],
             problems: vec![],
         };

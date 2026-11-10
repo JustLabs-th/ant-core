@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use ant_core::{
     Agent, AgentConfig, AgentError, AnthropicClient, CancellationToken, ContextLimits,
-    LoadSkill, SkillSet, load_settings, load_skills, skill_prompt,
+    SkillLibrary, SkillSet, load_settings, skill_prompt,
     PROJECT_FILE, PermissionDecision, PermissionHandler, PermissionRequest, SessionStore,
     ToolContext, ToolRegistry, TurnOutcome, error_chain, load_context_files,
 };
@@ -27,7 +27,7 @@ const HELP: &str = "\
 /sessions       list saved sessions
 /resume <id>    switch to a saved session
 /context        show how full the context window is
-/skills         list installed skills
+/skills         list installed skills (/skills reload re-reads them)
 /<skill> [text] run a skill directly
 /exit           quit
 Ctrl+C          stop the current turn";
@@ -80,16 +80,14 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     let rule_counts = (rules.allow.len(), rules.deny.len());
 
     let context_files = load_context_files(&cwd, Some(&home.join(PROJECT_FILE)));
-    let skills = Arc::new(load_skills(
-        Some(&home.join("skills")),
-        Some(&cwd.join(".ant").join("skills")),
+    let skills = Arc::new(SkillLibrary::load(
+        Some(home.join("skills")),
+        Some(cwd.join(".ant").join("skills")),
     ));
-    for problem in &skills.problems {
+    for problem in &skills.snapshot().problems {
         eprintln!("warning: {problem}");
     }
-    let mut config = AgentConfig::new(model.clone(), &cwd)
-        .with_project_context(&context_files)
-        .with_skills(&skills);
+    let mut config = AgentConfig::new(model.clone(), &cwd).with_project_context(&context_files);
     config.max_steps = args.max_steps;
     config.max_tokens = args.max_tokens;
     config.context = ContextLimits {
@@ -104,18 +102,15 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         "session started"
     );
 
-    let mut tools = ToolRegistry::with_defaults();
-    if !skills.is_empty() {
-        tools.register(LoadSkill::new(skills.clone()));
-    }
     let mut agent = Agent::new(
         Arc::new(client),
-        tools,
+        ToolRegistry::with_defaults(),
         permissions,
         ToolContext::new(&cwd),
         config,
     );
     agent.set_permission_rules(rules);
+    agent.set_skills(skills.clone());
     agent.set_auto_approve(args.yes);
 
     let resume_id = match (&args.resume, args.continue_last) {
@@ -137,7 +132,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
 
     if let Some(prompt) = &args.prompt {
-        let prompt = match expand_skill(&skills, prompt.trim()) {
+        let prompt = match expand_skill(&skills.snapshot(), prompt.trim()) {
             Some(expanded) => expanded?,
             None => prompt.clone(),
         };
@@ -154,9 +149,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     if let Some(id) = agent.session_id() {
         println!("session: {id}");
     }
-    if !skills.is_empty() {
-        println!("skills: {} (see /skills)", skills.skills.len());
-    }
+    println!("skills: {} (see /skills)", skills.snapshot().skills.len());
     if rule_counts != (0, 0) {
         println!("permission rules: {} allow, {} deny", rule_counts.0, rule_counts.1);
     }
@@ -196,12 +189,17 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
                     ui::print_error(&err, log_dir);
                 }
             }
-            "/skills" => ui::print_skills(&skills),
-            c if c.starts_with('/') && expand_skill(&skills, input).is_none() => {
+            "/skills" if arg == "reload" => {
+                let set = skills.reload();
+                println!("reloaded: {} skill(s)", set.skills.len());
+                ui::print_skills(&set);
+            }
+            "/skills" => ui::print_skills(&skills.snapshot()),
+            c if c.starts_with('/') && expand_skill(&skills.snapshot(), input).is_none() => {
                 println!("unknown command {c}; type /help or /skills");
             }
             _ => {
-                let text = match expand_skill(&skills, input) {
+                let text = match expand_skill(&skills.snapshot(), input) {
                     Some(Ok(expanded)) => expanded,
                     Some(Err(err)) => {
                         ui::print_error(&err, log_dir);

@@ -434,7 +434,7 @@ async fn session_survives_restart() {
 /// workspace without a permission prompt, and gets its instructions.
 #[tokio::test]
 async fn skill_is_listed_and_loaded_on_demand() {
-    use ant_core::{LoadSkill, load_skills};
+    use ant_core::SkillLibrary;
 
     let dir = project();
     let root = root(&dir);
@@ -446,27 +446,37 @@ async fn skill_is_listed_and_loaded_on_demand() {
         "---\nname: changelog\ndescription: Write CHANGELOG entries. Use when asked for a changelog.\n---\nAlways write entries under a `## Unreleased` heading.\n",
     )
     .unwrap();
-    let skills = Arc::new(load_skills(Some(skills_home.path()), None));
-    assert!(skills.problems.is_empty(), "{:?}", skills.problems);
-
-    let config = AgentConfig::new("scripted", &root).with_skills(&skills);
-    assert!(config.system_prompt.contains("- changelog: Write CHANGELOG entries."));
+    let skills = Arc::new(SkillLibrary::load(Some(skills_home.path().to_owned()), Some(root.join(".ant/skills"))));
+    assert!(skills.snapshot().problems.is_empty(), "{:?}", skills.snapshot().problems);
 
     let model = Arc::new(ScriptedClient::new([
         calls(vec![tool("s1", "skill", json!({"name": "changelog"}))]),
         calls(vec![tool("s2", "skill", json!({"name": "nope"}))]),
+        calls(vec![tool("c1", "create_skill", json!({
+            "name": "lint", "description": "Run the linters. Use before committing.",
+            "instructions": "Run `cargo clippy`."
+        }))]),
+        calls(vec![tool("s3", "skill", json!({"name": "lint"}))]),
         text_response("done"),
     ]));
-    let user = ScriptedUser::answering([]);
-    let mut tools = ToolRegistry::with_defaults();
-    tools.register(LoadSkill::new(skills));
-    let mut agent = Agent::new(model.clone(), tools, user.clone(), ToolContext::new(&root), config);
+    let user = ScriptedUser::answering([PermissionDecision::Allow]);
+    let mut agent = agent(&root, model.clone(), user.clone());
+    agent.set_skills(skills);
+    assert!(agent.system_prompt().contains("- changelog: Write CHANGELOG entries."));
+    assert!(agent.system_prompt().contains("- create-skill: "));
 
     let r = run(&mut agent, "add a changelog entry").await;
     r.result.unwrap();
-    assert!(user.asked().is_empty(), "loading a skill should not ask: {:?}", user.asked());
+    // Only saving a skill asks; loading never does.
+    let asked: Vec<_> = user.asked().iter().map(|r| r.tool.clone()).collect();
+    assert_eq!(asked, ["create_skill"]);
     let (body, is_error) = result_for(&model, "s1");
     assert!(!is_error && body.contains("## Unreleased"), "{body}");
     let (unknown, is_error) = result_for(&model, "s2");
     assert!(is_error && unknown.contains("available: changelog"), "{unknown}");
+    // The new skill is on disk, in the prompt, and loadable in the same turn.
+    assert!(root.join(".ant/skills/lint/SKILL.md").is_file());
+    assert!(agent.system_prompt().contains("- lint: Run the linters."));
+    let (lint, is_error) = result_for(&model, "s3");
+    assert!(!is_error && lint.contains("cargo clippy"), "{lint}");
 }
