@@ -12,8 +12,12 @@ use tracing::{debug, info, instrument, warn};
 
 use crate::context::{
     ContextLimits, ContextTracker, ContextUsage, estimate_messages, estimate_text,
-    prune_tool_results,
+    compact_tool_inputs, prune_tool_results,
 };
+
+/// The most recent tool calls keep their full inputs, so the model can see
+/// exactly what it just wrote.
+const KEEP_RECENT_INPUTS: usize = 2;
 use crate::error::{AgentError, ToolError, error_chain};
 use crate::event::{AgentEvent, EventSender, emit};
 use crate::llm::{ModelClient, ModelRequest, StreamDelta};
@@ -366,6 +370,11 @@ impl Agent {
     /// Prunes old tool results when the next request would be too large.
     fn fit_context(&mut self, pending: &[Message], specs: &[ToolSpec], events: &EventSender) {
         let limits = self.config.context;
+        // Always: file contents already written to disk don't need resending.
+        let (calls, freed) = compact_tool_inputs(&mut self.history, KEEP_RECENT_INPUTS);
+        if calls > 0 {
+            debug!(calls, freed, "compacted old file-writing tool inputs");
+        }
         let before = self.usage_with(pending, specs).tokens;
         if before > limits.tokens_at(limits.prune_at) {
             let to_free = before.saturating_sub(limits.tokens_at(limits.prune_to));

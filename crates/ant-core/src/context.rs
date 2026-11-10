@@ -162,10 +162,130 @@ pub(crate) fn prune_tool_results(
     (pruned, freed)
 }
 
+/// Tools whose inputs carry file contents that are already on disk once the
+/// call succeeded, so keeping them in history only costs tokens.
+const COMPACTABLE_TOOLS: &[&str] = &["write_file", "edit_file", "multi_edit"];
+
+/// Strings in a compactable input shorter than this are kept as they are.
+const COMPACT_MIN_CHARS: usize = 400;
+
+fn compacted_marker(s: &str) -> String {
+    format!(
+        "[{} lines omitted from history; the change was applied — read the file to see it]",
+        s.lines().count().max(1)
+    )
+}
+
+fn is_compacted(s: &str) -> bool {
+    s.starts_with('[') && s.ends_with("read the file to see it]")
+}
+
+/// Replaces long strings in `v` with a marker. Returns tokens freed.
+fn compact_value(v: &mut serde_json::Value) -> u64 {
+    match v {
+        serde_json::Value::String(s) if s.chars().count() >= COMPACT_MIN_CHARS && !is_compacted(s) => {
+            let marker = compacted_marker(s);
+            let freed = estimate_text(s).saturating_sub(estimate_text(&marker));
+            *s = marker;
+            freed
+        }
+        serde_json::Value::Array(items) => items.iter_mut().map(compact_value).sum(),
+        serde_json::Value::Object(map) => map.values_mut().map(compact_value).sum(),
+        _ => 0,
+    }
+}
+
+/// Shrinks the inputs of old, successful file-writing tool calls (the file
+/// contents are on disk; the model can read them back). The most recent
+/// `keep_recent` tool calls are left alone. Returns (calls compacted, tokens freed).
+pub(crate) fn compact_tool_inputs(messages: &mut [Message], keep_recent: usize) -> (usize, u64) {
+    use std::collections::HashSet;
+    let succeeded: HashSet<String> = messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { tool_use_id, is_error: false, .. } => Some(tool_use_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let total_uses = messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter(|b| matches!(b, ContentBlock::ToolUse { .. }))
+        .count();
+    let eligible = total_uses.saturating_sub(keep_recent);
+
+    let (mut calls, mut freed, mut seen) = (0, 0, 0);
+    for block in messages.iter_mut().flat_map(|m| m.content.iter_mut()) {
+        let ContentBlock::ToolUse { id, name, input } = block else {
+            continue;
+        };
+        seen += 1;
+        if seen > eligible {
+            break;
+        }
+        if !COMPACTABLE_TOOLS.contains(&name.as_str()) || !succeeded.contains(id.as_str()) {
+            continue;
+        }
+        let f = compact_value(input);
+        if f > 0 {
+            calls += 1;
+            freed += f;
+        }
+    }
+    (calls, freed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::Role;
+
+    fn use_and_result(id: &str, name: &str, input: serde_json::Value, is_error: bool) -> [Message; 2] {
+        [
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse { id: id.into(), name: name.into(), input }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id.into(),
+                    content: "ok".into(),
+                    is_error,
+                }],
+            },
+        ]
+    }
+
+    #[test]
+    fn compacts_old_successful_writes_only() {
+        let body = "fn f() {}\n".repeat(100);
+        let mut msgs: Vec<Message> = [
+            use_and_result("a", "write_file", serde_json::json!({"path": "a.rs", "content": body}), false),
+            use_and_result("b", "write_file", serde_json::json!({"path": "b.rs", "content": body}), true),
+            use_and_result("c", "read_file", serde_json::json!({"path": body}), false),
+            use_and_result("d", "multi_edit", serde_json::json!({"path": "d.rs", "edits": [{"old_string": body, "new_string": "x"}]}), false),
+            use_and_result("e", "write_file", serde_json::json!({"path": "e.rs", "content": body}), false),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let (n, freed) = compact_tool_inputs(&mut msgs, 1);
+        assert_eq!(n, 2); // a and d; b failed, c is not a write, e is recent
+        assert!(freed > 400);
+        let input = |i: usize| match &msgs[i].content[0] {
+            ContentBlock::ToolUse { input, .. } => input.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(input(0)["path"], "a.rs");
+        assert!(input(0)["content"].as_str().unwrap().starts_with("[100 lines omitted"));
+        assert_eq!(input(2)["content"].as_str().unwrap(), body);
+        assert_eq!(input(6)["edits"][0]["new_string"], "x");
+        assert_eq!(input(8)["content"].as_str().unwrap(), body);
+        // Running again changes nothing.
+        assert_eq!(compact_tool_inputs(&mut msgs, 1), (0, 0));
+    }
 
     fn result(content: &str) -> Message {
         Message {
