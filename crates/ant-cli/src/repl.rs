@@ -7,9 +7,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use ant_core::{
     Agent, AgentConfig, AgentError, AnthropicClient, CancellationToken, ContextLimits,
+    LoadSkill, SkillSet, load_settings, load_skills, skill_prompt,
     PROJECT_FILE, PermissionDecision, PermissionHandler, PermissionRequest, SessionStore,
     ToolContext, ToolRegistry, TurnOutcome, error_chain, load_context_files,
-    load_permission_rules,
 };
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
@@ -18,6 +18,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::Args;
 use crate::ui::{self, Renderer};
 
+const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
+
 type StdinLines = Lines<BufReader<Stdin>>;
 
 const HELP: &str = "\
@@ -25,6 +27,8 @@ const HELP: &str = "\
 /sessions       list saved sessions
 /resume <id>    switch to a saved session
 /context        show how full the context window is
+/skills         list installed skills
+/<skill> [text] run a skill directly
 /exit           quit
 Ctrl+C          stop the current turn";
 
@@ -40,27 +44,56 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     let home = crate::paths::ant_home()?;
     let store = SessionStore::new(home.join("sessions"));
 
-    let client = AnthropicClient::from_env()?;
+    // Settings first: they hold deny rules and may hold the API key.
+    let settings = load_settings(
+        Some(&home.join("settings.json")),
+        Some(&cwd.join(".ant").join("settings.json")),
+    )
+    .context("fix or remove the settings file; it may contain deny rules, so it is not skipped")?;
+    let (mut client, creds) = AnthropicClient::from_settings(&settings.api)?;
+    if settings.prompt_cache == Some(false) {
+        client = client.with_prompt_cache(false);
+    }
+    tracing::info!(source = ?creds.source, base_url = creds.base_url.as_deref(), "API credentials resolved");
+    if creds.ignored_env_base_url {
+        println!(
+            "note: ignoring ANTHROPIC_BASE_URL from your shell; the API key comes from settings.json, \
+             so its `api.base_url` (or the default) is used"
+        );
+    }
+    let model = args
+        .model
+        .clone()
+        .or_else(|| settings.model.clone())
+        .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+    let context_window = args
+        .context_window
+        .or(settings.context_window)
+        .unwrap_or(ContextLimits::default().window);
 
     // Permission prompts travel to this task, which owns stdin. Even with
     // --yes some calls (secrets, destructive commands) still ask.
     let (prompt_tx, mut prompt_rx) = mpsc::channel::<PermissionPrompt>(1);
     let permissions: Arc<dyn PermissionHandler> = Arc::new(CliPermissions { tx: prompt_tx });
 
-    let settings_paths = [
-        home.join("settings.json"),
-        cwd.join(".ant").join("settings.json"),
-    ];
-    let rules = load_permission_rules(&settings_paths)
-        .context("fix or remove the settings file; it may contain deny rules, so it is not skipped")?;
+    let rules = settings.permissions;
     let rule_counts = (rules.allow.len(), rules.deny.len());
 
     let context_files = load_context_files(&cwd, Some(&home.join(PROJECT_FILE)));
-    let mut config = AgentConfig::new(args.model.clone(), &cwd).with_project_context(&context_files);
+    let skills = Arc::new(load_skills(
+        Some(&home.join("skills")),
+        Some(&cwd.join(".ant").join("skills")),
+    ));
+    for problem in &skills.problems {
+        eprintln!("warning: {problem}");
+    }
+    let mut config = AgentConfig::new(model.clone(), &cwd)
+        .with_project_context(&context_files)
+        .with_skills(&skills);
     config.max_steps = args.max_steps;
     config.max_tokens = args.max_tokens;
     config.context = ContextLimits {
-        window: args.context_window,
+        window: context_window,
         ..ContextLimits::default()
     };
     tracing::info!(
@@ -71,9 +104,13 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         "session started"
     );
 
+    let mut tools = ToolRegistry::with_defaults();
+    if !skills.is_empty() {
+        tools.register(LoadSkill::new(skills.clone()));
+    }
     let mut agent = Agent::new(
         Arc::new(client),
-        ToolRegistry::with_defaults(),
+        tools,
         permissions,
         ToolContext::new(&cwd),
         config,
@@ -94,24 +131,31 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     };
     match resume_id {
         Some(id) => resume(&mut agent, &store, &id)?,
-        None => start_session(&mut agent, &store, &cwd, &args.model),
+        None => start_session(&mut agent, &store, &cwd, &model),
     }
 
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
 
     if let Some(prompt) = &args.prompt {
-        if let Some(outcome) = drive_turn(&mut agent, prompt, &mut prompt_rx, &mut stdin).await? {
+        let prompt = match expand_skill(&skills, prompt.trim()) {
+            Some(expanded) => expanded?,
+            None => prompt.clone(),
+        };
+        if let Some(outcome) = drive_turn(&mut agent, &prompt, &mut prompt_rx, &mut stdin).await? {
             ui::print_outcome(&outcome);
         }
         return Ok(());
     }
 
-    println!("Ant Code · {} · {}", args.model, cwd.display());
+    println!("Ant Code · {model} · {}", cwd.display());
     for f in &context_files {
         println!("instructions: {}", f.path.display());
     }
     if let Some(id) = agent.session_id() {
         println!("session: {id}");
+    }
+    if !skills.is_empty() {
+        println!("skills: {} (see /skills)", skills.skills.len());
     }
     if rule_counts != (0, 0) {
         println!("permission rules: {} allow, {} deny", rule_counts.0, rule_counts.1);
@@ -138,7 +182,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
             "/help" => println!("{HELP}"),
             "/clear" => {
                 agent.clear();
-                start_session(&mut agent, &store, &cwd, &args.model);
+                start_session(&mut agent, &store, &cwd, &model);
                 println!("conversation cleared");
             }
             "/context" => ui::print_context(agent.context_usage()),
@@ -152,9 +196,20 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
                     ui::print_error(&err, log_dir);
                 }
             }
-            c if c.starts_with('/') => println!("unknown command {c}; type /help"),
+            "/skills" => ui::print_skills(&skills),
+            c if c.starts_with('/') && expand_skill(&skills, input).is_none() => {
+                println!("unknown command {c}; type /help or /skills");
+            }
             _ => {
-                match drive_turn(&mut agent, input, &mut prompt_rx, &mut stdin).await {
+                let text = match expand_skill(&skills, input) {
+                    Some(Ok(expanded)) => expanded,
+                    Some(Err(err)) => {
+                        ui::print_error(&err, log_dir);
+                        continue;
+                    }
+                    None => input.to_owned(),
+                };
+                match drive_turn(&mut agent, &text, &mut prompt_rx, &mut stdin).await {
                     Ok(Some(outcome)) => ui::print_outcome(&outcome),
                     Ok(None) => println!("(interrupted; the unfinished step was discarded)"),
                     Err(err) => {
@@ -167,6 +222,20 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `/name args` for an installed skill becomes a prompt carrying the
+/// skill's instructions. `None` when the input is not a skill command.
+fn expand_skill(skills: &SkillSet, input: &str) -> Option<Result<String>> {
+    let rest = input.strip_prefix('/')?;
+    let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let skill = skills.get(name)?;
+    Some(
+        skill
+            .read_body()
+            .with_context(|| format!("could not read skill `{name}` from {}", skill.file().display()))
+            .map(|body| skill_prompt(skill, &body, args)),
+    )
 }
 
 /// Starts saving to a new session file. Failure is reported but not fatal.

@@ -7,6 +7,7 @@ mod multi_edit;
 mod read_file;
 mod search;
 mod shell;
+mod skill;
 mod todo;
 mod write_file;
 
@@ -26,6 +27,7 @@ pub use grep::Grep;
 pub use multi_edit::MultiEdit;
 pub use read_file::ReadFile;
 pub use shell::{SHELL_NAME, Shell};
+pub use skill::LoadSkill;
 pub use todo::TodoWrite;
 pub use write_file::WriteFile;
 

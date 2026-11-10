@@ -40,7 +40,18 @@ struct Input {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Shell;
 
+/// Credentials for the agent itself; commands the model runs never see them.
+const HIDDEN_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"];
+
 fn command_for(script: &str) -> Command {
+    let mut c = base_command(script);
+    for key in HIDDEN_ENV {
+        c.env_remove(key);
+    }
+    c
+}
+
+fn base_command(script: &str) -> Command {
     if cfg!(windows) {
         let mut c = Command::new("powershell.exe");
         c.args(["-NoProfile", "-NonInteractive", "-Command", script]);

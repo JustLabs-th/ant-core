@@ -1,0 +1,293 @@
+//! Skills: folders of instructions the model loads on demand.
+//!
+//! A skill is a directory holding `SKILL.md`, which starts with frontmatter:
+//!
+//! ```text
+//! ---
+//! name: release-notes
+//! description: Write release notes from git history. Use when asked for a changelog.
+//! ---
+//! Instructions in Markdown...
+//! ```
+//!
+//! Other files in the folder (scripts, templates) can be referenced from
+//! the instructions. Skills come from `~/.ant/skills/` and
+//! `<project>/.ant/skills/`; a project skill replaces a user skill with the
+//! same name.
+//!
+//! Only names and descriptions go into the system prompt. The model calls
+//! the `skill` tool to load a skill's full instructions when a task matches,
+//! so unused skills cost a line each.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+pub const SKILL_FILE: &str = "SKILL.md";
+const MAX_NAME: usize = 64;
+const MAX_DESCRIPTION: usize = 1024;
+/// Larger instruction files are cut, to protect the context window.
+pub(crate) const MAX_BODY_CHARS: usize = 40_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillSource {
+    User,
+    Project,
+}
+
+impl fmt::Display for SkillSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::User => "user",
+            Self::Project => "project",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    /// The skill's folder.
+    pub dir: PathBuf,
+    pub source: SkillSource,
+}
+
+impl Skill {
+    pub fn file(&self) -> PathBuf {
+        self.dir.join(SKILL_FILE)
+    }
+
+    /// Reads the instructions (the text after the frontmatter).
+    pub fn read_body(&self) -> std::io::Result<String> {
+        let text = std::fs::read_to_string(self.file())?;
+        Ok(split_frontmatter(&text).map_or(text.as_str(), |(_, body)| body).trim().to_owned())
+    }
+}
+
+/// A skill folder that was skipped, with a reason a person can act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillProblem {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+impl fmt::Display for SkillProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "skipped skill `{}`: {}", self.path.display(), self.reason)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SkillSet {
+    /// Sorted by name.
+    pub skills: Vec<Skill>,
+    /// Broken skills are skipped and reported here instead of failing.
+    pub problems: Vec<SkillProblem>,
+}
+
+impl SkillSet {
+    pub fn get(&self, name: &str) -> Option<&Skill> {
+        self.skills.iter().find(|s| s.name == name)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_empty()
+    }
+}
+
+/// Loads skills from the user folder, then the project folder. Missing
+/// folders are fine.
+pub fn load_skills(user_dir: Option<&Path>, project_dir: Option<&Path>) -> SkillSet {
+    let mut set = SkillSet::default();
+    for (dir, source) in [(user_dir, SkillSource::User), (project_dir, SkillSource::Project)] {
+        let Some(dir) = dir else { continue };
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        dirs.sort();
+        for skill_dir in dirs {
+            match load_one(&skill_dir, source) {
+                Ok(Some(skill)) => {
+                    set.skills.retain(|s| s.name != skill.name);
+                    set.skills.push(skill);
+                }
+                Ok(None) => {} // a plain folder without SKILL.md
+                Err(reason) => set.problems.push(SkillProblem { path: skill_dir.join(SKILL_FILE), reason }),
+            }
+        }
+    }
+    set.skills.sort_by(|a, b| a.name.cmp(&b.name));
+    for p in &set.problems {
+        tracing::warn!(path = %p.path.display(), reason = %p.reason, "skipped skill");
+    }
+    tracing::info!(count = set.skills.len(), "skills loaded");
+    set
+}
+
+fn load_one(dir: &Path, source: SkillSource) -> Result<Option<Skill>, String> {
+    let file = dir.join(SKILL_FILE);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read it: {e}")),
+    };
+    let (front, _) = split_frontmatter(&text).ok_or_else(|| {
+        "it must start with a `---` frontmatter block holding `name:` and `description:`".to_owned()
+    })?;
+    let (mut name, mut description) = (None, None);
+    for line in front.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        let value = unquote(value.trim());
+        match key.trim() {
+            "name" => name = Some(value),
+            "description" => description = Some(value),
+            _ => {} // other keys are allowed and ignored
+        }
+    }
+    let name = name.filter(|n| !n.is_empty()).ok_or("frontmatter has no `name:`")?;
+    validate_name(&name)?;
+    let description = description
+        .filter(|d| !d.is_empty())
+        .ok_or("frontmatter has no `description:`; it tells the model when to use the skill")?;
+    if description.chars().count() > MAX_DESCRIPTION {
+        return Err(format!("description is longer than {MAX_DESCRIPTION} characters"));
+    }
+    Ok(Some(Skill { name, description, dir: dir.to_owned(), source }))
+}
+
+fn validate_name(name: &str) -> Result<(), String> {
+    let ok = name.len() <= MAX_NAME
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "name `{name}` must be lowercase letters, digits and `-` (at most {MAX_NAME} characters)"
+        ))
+    }
+}
+
+fn unquote(v: &str) -> String {
+    let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
+    let v = v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(v);
+    v.to_owned()
+}
+
+/// Splits `---\n<front>\n---\n<body>`. Tolerates a BOM and CRLF.
+fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start_matches('\u{feff}');
+    let rest = text.strip_prefix("---")?;
+    let rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n'))?;
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            return Some((&rest[..offset], &rest[offset + line.len()..]));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// The system prompt section listing skills, or "" when there are none.
+pub fn render_skills(set: &SkillSet) -> String {
+    if set.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n\n# Skills\n\
+         Skills are instructions for specific kinds of tasks. When a task matches a skill's \
+         description, call the `skill` tool with its name before starting, then follow what it \
+         says. Don't load skills that don't apply.\n",
+    );
+    for s in &set.skills {
+        out.push_str(&format!("- {}: {}\n", s.name, s.description));
+    }
+    out
+}
+
+/// The text for a user who invoked a skill directly (e.g. `/name args`).
+pub fn skill_prompt(skill: &Skill, body: &str, args: &str) -> String {
+    let args = args.trim();
+    let mut out = format!(
+        "The user invoked the `{}` skill. Its instructions (folder: {}):\n\n<skill name=\"{}\">\n{}\n</skill>",
+        skill.name,
+        crate::workspace::display_path(&skill.dir),
+        skill.name,
+        crate::tools::truncate_chars(body, MAX_BODY_CHARS)
+    );
+    if args.is_empty() {
+        out.push_str("\n\nFollow these instructions now.");
+    } else {
+        out.push_str(&format!("\n\nFollow these instructions for this request:\n{args}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skill(root: &Path, folder: &str, text: &str) {
+        let d = root.join(folder);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(SKILL_FILE), text).unwrap();
+    }
+
+    #[test]
+    fn parses_frontmatter_with_bom_crlf_and_quotes() {
+        let t = "\u{feff}---\r\nname: x\r\ndescription: \"says: hi\"\r\n---\r\nbody\r\n";
+        let (front, body) = split_frontmatter(t).unwrap();
+        assert!(front.contains("name: x"));
+        assert_eq!(body.trim(), "body");
+        assert_eq!(unquote("\"says: hi\""), "says: hi");
+        assert!(split_frontmatter("no frontmatter").is_none());
+        assert!(split_frontmatter("---\nname: x\n").is_none()); // unclosed
+    }
+
+    #[test]
+    fn loads_overrides_and_reports_problems() {
+        let dir = tempfile::tempdir().unwrap();
+        let (user, project) = (dir.path().join("u"), dir.path().join("p"));
+        skill(&user, "a", "---\nname: alpha\ndescription: user alpha\n---\nuser body");
+        skill(&user, "b", "---\nname: beta\ndescription: beta\n---\n");
+        skill(&project, "a2", "---\nname: alpha\ndescription: project alpha\n---\nproject body");
+        skill(&project, "bad", "---\nname: Bad Name\ndescription: x\n---\n");
+        skill(&project, "nodesc", "---\nname: nodesc\n---\n");
+        skill(&project, "nofront", "just text");
+        std::fs::create_dir_all(project.join("plain")).unwrap();
+
+        let set = load_skills(Some(&user), Some(&project));
+        let names: Vec<_> = set.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        let alpha = set.get("alpha").unwrap();
+        assert_eq!(alpha.source, SkillSource::Project);
+        assert_eq!(alpha.read_body().unwrap(), "project body");
+        assert_eq!(set.problems.len(), 3, "{:?}", set.problems);
+        assert!(set.problems.iter().any(|p| p.reason.contains("lowercase")));
+        assert!(set.problems.iter().any(|p| p.reason.contains("description")));
+        assert!(set.problems.iter().any(|p| p.reason.contains("frontmatter")));
+    }
+
+    #[test]
+    fn missing_dirs_and_rendering() {
+        let set = load_skills(Some(Path::new("/no/such/dir")), None);
+        assert!(set.is_empty());
+        assert_eq!(render_skills(&set), "");
+        let set = SkillSet {
+            skills: vec![Skill {
+                name: "x".into(),
+                description: "does x".into(),
+                dir: PathBuf::from("d"),
+                source: SkillSource::User,
+            }],
+            problems: vec![],
+        };
+        assert!(render_skills(&set).contains("- x: does x"));
+        let p = skill_prompt(&set.skills[0], "do it", "  for y ");
+        assert!(p.contains("<skill name=\"x\">\ndo it\n</skill>") && p.ends_with("for y"));
+    }
+}

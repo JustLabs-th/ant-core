@@ -429,3 +429,44 @@ async fn session_survives_restart() {
     assert_eq!(listed[0].title, "what does the README say?");
     assert_eq!(store.load(&id).unwrap().messages.len(), 6);
 }
+
+/// The model sees the skill list, loads a skill that lives outside the
+/// workspace without a permission prompt, and gets its instructions.
+#[tokio::test]
+async fn skill_is_listed_and_loaded_on_demand() {
+    use ant_core::{LoadSkill, load_skills};
+
+    let dir = project();
+    let root = root(&dir);
+    let skills_home = tempfile::tempdir().unwrap();
+    let skill_dir = skills_home.path().join("changelog");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: changelog\ndescription: Write CHANGELOG entries. Use when asked for a changelog.\n---\nAlways write entries under a `## Unreleased` heading.\n",
+    )
+    .unwrap();
+    let skills = Arc::new(load_skills(Some(skills_home.path()), None));
+    assert!(skills.problems.is_empty(), "{:?}", skills.problems);
+
+    let config = AgentConfig::new("scripted", &root).with_skills(&skills);
+    assert!(config.system_prompt.contains("- changelog: Write CHANGELOG entries."));
+
+    let model = Arc::new(ScriptedClient::new([
+        calls(vec![tool("s1", "skill", json!({"name": "changelog"}))]),
+        calls(vec![tool("s2", "skill", json!({"name": "nope"}))]),
+        text_response("done"),
+    ]));
+    let user = ScriptedUser::answering([]);
+    let mut tools = ToolRegistry::with_defaults();
+    tools.register(LoadSkill::new(skills));
+    let mut agent = Agent::new(model.clone(), tools, user.clone(), ToolContext::new(&root), config);
+
+    let r = run(&mut agent, "add a changelog entry").await;
+    r.result.unwrap();
+    assert!(user.asked().is_empty(), "loading a skill should not ask: {:?}", user.asked());
+    let (body, is_error) = result_for(&model, "s1");
+    assert!(!is_error && body.contains("## Unreleased"), "{body}");
+    let (unknown, is_error) = result_for(&model, "s2");
+    assert!(is_error && unknown.contains("available: changelog"), "{unknown}");
+}

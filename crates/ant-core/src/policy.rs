@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
 use regex::{Regex, RegexBuilder};
-use serde::Deserialize;
 use thiserror::Error;
 
 use crate::workspace::{
@@ -168,75 +167,6 @@ impl PermissionRules {
         self.allow.extend(other.allow);
         self.deny.extend(other.deny);
     }
-}
-
-// ---- settings file ---------------------------------------------------------
-
-#[derive(Debug, Error)]
-pub enum SettingsError {
-    #[error("could not read settings file `{}`", path.display())]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("settings file `{}` is not valid", path.display())]
-    Parse {
-        path: PathBuf,
-        #[source]
-        source: serde_json::Error,
-    },
-    #[error("settings file `{}` has a bad permission rule", path.display())]
-    Rule {
-        path: PathBuf,
-        #[source]
-        source: RuleError,
-    },
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SettingsFile {
-    #[serde(default)]
-    permissions: PermissionsSection,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PermissionsSection {
-    #[serde(default)]
-    allow: Vec<String>,
-    #[serde(default)]
-    deny: Vec<String>,
-}
-
-/// Loads and merges settings files; missing files are skipped. A broken file
-/// is an error rather than being ignored, since it may hold deny rules.
-pub fn load_permission_rules(paths: &[PathBuf]) -> Result<PermissionRules, SettingsError> {
-    let mut rules = PermissionRules::default();
-    for path in paths {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => return Err(SettingsError::Io { path: path.clone(), source }),
-        };
-        let file: SettingsFile = serde_json::from_str(&text).map_err(|source| SettingsError::Parse {
-            path: path.clone(),
-            source,
-        })?;
-        let parse = |list: Vec<String>| {
-            list.iter()
-                .map(|r| Rule::parse(r))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|source| SettingsError::Rule { path: path.clone(), source })
-        };
-        rules.extend(PermissionRules {
-            allow: parse(file.permissions.allow)?,
-            deny: parse(file.permissions.deny)?,
-        });
-        tracing::info!(path = %path.display(), "loaded settings file");
-    }
-    Ok(rules)
 }
 
 // ---- policy ----------------------------------------------------------------
@@ -622,21 +552,6 @@ mod tests {
         assert!(err.contains("unknown rule kind `bash`"), "{err}");
         assert!(Rule::parse("shell()").is_err());
         assert!(Rule::parse("cargo build").is_err());
-    }
-
-    #[test]
-    fn settings_file_round_trip_and_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let good = dir.path().join("good.json");
-        std::fs::write(&good, r#"{"permissions":{"allow":["shell(cargo *)"],"deny":["write(*.lock)"]}}"#).unwrap();
-        let rules = load_permission_rules(&[good, dir.path().join("missing.json")]).unwrap();
-        assert_eq!((rules.allow.len(), rules.deny.len()), (1, 1));
-
-        let typo = dir.path().join("typo.json");
-        std::fs::write(&typo, r#"{"permission":{}}"#).unwrap();
-        let err = load_permission_rules(&[typo]).unwrap_err();
-        assert!(matches!(err, SettingsError::Parse { .. }));
-        assert!(crate::error::error_chain(&err).contains("unknown field `permission`"));
     }
 
     #[test]

@@ -1,6 +1,5 @@
 //! `ant` — terminal front-end for Ant Code.
 
-mod dotenv;
 mod logging;
 mod paths;
 mod repl;
@@ -14,9 +13,9 @@ use clap::Parser;
 #[derive(Debug, Parser)]
 #[command(name = "ant", version, about = "Ant Code: a coding agent in your terminal")]
 pub struct Args {
-    /// Model to use.
-    #[arg(long, env = "ANT_MODEL", default_value = "claude-sonnet-5-5")]
-    pub model: String,
+    /// Model to use [default: settings.json `model`, else claude-sonnet-5-5].
+    #[arg(long, env = "ANT_MODEL")]
+    pub model: Option<String>,
 
     /// Directory the agent works in. Defaults to the current directory.
     #[arg(long)]
@@ -31,8 +30,9 @@ pub struct Args {
     pub max_tokens: u32,
 
     /// Model context window in tokens; old tool output is pruned near this size.
-    #[arg(long, env = "ANT_CONTEXT_WINDOW", default_value_t = 200_000)]
-    pub context_window: u64,
+    /// [default: settings.json `context_window`, else 200000]
+    #[arg(long, env = "ANT_CONTEXT_WINDOW")]
+    pub context_window: Option<u64>,
 
     /// Resume a saved session by id (see /sessions).
     #[arg(long, value_name = "ID", conflicts_with = "continue_last")]
@@ -53,8 +53,6 @@ pub struct Args {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // Before parsing, so clap's `env = ...` defaults can come from .env.
-    let dotenv = dotenv::load();
     let args = Args::parse();
 
     let log = match logging::init() {
@@ -64,8 +62,6 @@ async fn main() -> ExitCode {
             None
         }
     };
-    dotenv.log();
-    dotenv.print_errors();
     let log_dir = log.as_ref().map(|l| l.dir.clone());
 
     match repl::run(args, log_dir.as_deref()).await {

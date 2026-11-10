@@ -16,7 +16,7 @@ use thiserror::Error;
 /// Errors from talking to the model API.
 #[derive(Debug, Error)]
 pub enum LlmError {
-    #[error("ANTHROPIC_API_KEY is not set")]
+    #[error("no API key found (not in settings.json `api.api_key`, nor ANTHROPIC_API_KEY)")]
     MissingApiKey,
 
     #[error("failed to build the HTTP client")]
@@ -80,7 +80,7 @@ impl LlmError {
     pub fn hint(&self) -> Option<&'static str> {
         match self {
             Self::MissingApiKey => Some(
-                "set it first, e.g. PowerShell: $env:ANTHROPIC_API_KEY=\"sk-ant-...\"  |  bash: export ANTHROPIC_API_KEY=sk-ant-...",
+                "add {\"api\": {\"api_key\": \"sk-ant-...\"}} to ~/.ant/settings.json, or set ANTHROPIC_API_KEY in your shell",
             ),
             Self::Api { status: 400, .. } => {
                 Some("the request was malformed; check the log file for the full request context")

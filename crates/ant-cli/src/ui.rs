@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ant_core::{
-    AgentError, AgentEvent, ContextUsage, LlmError, SessionSummary, StopReason, TodoStatus,
+    AgentError, AgentEvent, ContextUsage, LlmError, SessionSummary, SkillSet, StopReason, TodoStatus,
     TurnOutcome,
 };
 
@@ -203,6 +203,23 @@ pub fn print_context(usage: ContextUsage) {
         usage.window,
         usage.percent()
     );
+}
+
+pub fn print_skills(skills: &SkillSet) {
+    let s = style();
+    if skills.is_empty() {
+        println!("no skills installed; add folders with a SKILL.md to ~/.ant/skills/ or .ant/skills/");
+        return;
+    }
+    for skill in &skills.skills {
+        println!(
+            "{}/{}{}  {}({}){}  {}",
+            s.bold, skill.name, s.reset, s.dim, skill.source, s.reset, skill.description
+        );
+    }
+    for problem in &skills.problems {
+        println!("{}warning:{} {problem}", s.yellow, s.reset);
+    }
 }
 
 pub fn print_sessions(sessions: &[SessionSummary], current: Option<&str>) {

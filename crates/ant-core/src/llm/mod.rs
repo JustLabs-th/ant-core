@@ -6,7 +6,7 @@ mod sse;
 
 use async_trait::async_trait;
 
-pub use anthropic::AnthropicClient;
+pub use anthropic::{AnthropicClient, CredentialSource, Credentials, resolve_credentials};
 
 use crate::error::LlmError;
 use crate::types::{Message, ModelResponse, ToolSpec};

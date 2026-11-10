@@ -13,6 +13,7 @@ use tracing::{debug, info, instrument, warn};
 use super::sse::SseParser;
 use super::{DeltaSink, ModelClient, ModelRequest, StreamDelta};
 use crate::error::LlmError;
+use crate::settings::ApiSettings;
 use crate::types::{ContentBlock, Message, ModelResponse, StopReason, ToolSpec, Usage};
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -75,6 +76,20 @@ impl AnthropicClient {
             client = client.with_prompt_cache(false);
         }
         Ok(client)
+    }
+
+    /// Builds a client from user settings, falling back to the shell.
+    /// See [`resolve_credentials`] for the rules.
+    pub fn from_settings(api: &ApiSettings) -> Result<(Self, Credentials), LlmError> {
+        let creds = resolve_credentials(api, |k| std::env::var(k).ok())?;
+        let mut client = Self::new(&creds.api_key)?;
+        if let Some(url) = &creds.base_url {
+            client = client.with_base_url(url);
+        }
+        if std::env::var("ANT_PROMPT_CACHE").is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off")) {
+            client = client.with_prompt_cache(false);
+        }
+        Ok((client, creds))
     }
 
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
@@ -198,6 +213,64 @@ impl ModelClient for AnthropicClient {
         );
         Ok(response)
     }
+}
+
+/// Where the API key came from, for a startup notice. The key itself is
+/// never shown by `Debug`.
+pub struct Credentials {
+    api_key: String,
+    pub base_url: Option<String>,
+    pub source: CredentialSource,
+    /// The shell had an `ANTHROPIC_BASE_URL` that was not used.
+    pub ignored_env_base_url: bool,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("api_key", &"<redacted>")
+            .field("base_url", &self.base_url)
+            .field("source", &self.source)
+            .field("ignored_env_base_url", &self.ignored_env_base_url)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialSource {
+    Settings,
+    Environment,
+}
+
+/// The key and base URL always come from the same place, so a stray
+/// `ANTHROPIC_BASE_URL` in the shell can never send a key from settings to
+/// another server:
+/// - `api.api_key` in settings → use it with `api.base_url` (or the default).
+/// - otherwise `ANTHROPIC_API_KEY` → use it with `ANTHROPIC_BASE_URL`
+///   (or `api.base_url`, or the default).
+pub fn resolve_credentials(
+    api: &ApiSettings,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Credentials, LlmError> {
+    let nonempty = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let env_url = nonempty(env("ANTHROPIC_BASE_URL"));
+    if let Some(key) = nonempty(api.api_key.clone()) {
+        let base_url = nonempty(api.base_url.clone());
+        let ignored = env_url.is_some() && env_url != base_url;
+        return Ok(Credentials {
+            api_key: key,
+            base_url,
+            source: CredentialSource::Settings,
+            ignored_env_base_url: ignored,
+        });
+    }
+    let key = nonempty(env("ANTHROPIC_API_KEY")).ok_or(LlmError::MissingApiKey)?;
+    Ok(Credentials {
+        api_key: key,
+        base_url: env_url.or_else(|| nonempty(api.base_url.clone())),
+        source: CredentialSource::Environment,
+        ignored_env_base_url: false,
+    })
 }
 
 #[derive(Serialize)]
@@ -559,6 +632,26 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Mutex;
+
+    #[test]
+    fn credentials_never_mix_sources() {
+        let env = |k: &str| match k {
+            "ANTHROPIC_API_KEY" => Some("env-key".to_owned()),
+            "ANTHROPIC_BASE_URL" => Some("https://shell".to_owned()),
+            _ => None,
+        };
+        let from_settings = ApiSettings { api_key: Some("set-key".into()), base_url: None };
+        let c = resolve_credentials(&from_settings, env).unwrap();
+        assert_eq!((c.api_key.as_str(), c.base_url.as_deref(), c.source), ("set-key", None, CredentialSource::Settings));
+        assert!(c.ignored_env_base_url);
+        assert!(!format!("{c:?}").contains("set-key"));
+
+        let c = resolve_credentials(&ApiSettings::default(), env).unwrap();
+        assert_eq!((c.api_key.as_str(), c.base_url.as_deref()), ("env-key", Some("https://shell")));
+
+        let none = resolve_credentials(&ApiSettings::default(), |_| None);
+        assert!(matches!(none, Err(LlmError::MissingApiKey)));
+    }
 
     #[test]
     fn cache_breakpoints_mark_tools_system_and_last_block() {

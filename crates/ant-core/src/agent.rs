@@ -60,6 +60,13 @@ impl AgentConfig {
         self.system_prompt.push_str(&render_context(files));
         self
     }
+
+    /// Lists skills (names and descriptions) in the system prompt. Register
+    /// [`crate::tools::LoadSkill`] too, so the model can load them.
+    pub fn with_skills(mut self, skills: &crate::skills::SkillSet) -> Self {
+        self.system_prompt.push_str(&crate::skills::render_skills(skills));
+        self
+    }
 }
 
 pub fn default_system_prompt(cwd: &Path) -> String {
