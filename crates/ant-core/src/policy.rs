@@ -1,0 +1,648 @@
+//! Permission policy: decides whether a tool call may run, must be
+//! confirmed by the user, or is blocked.
+//!
+//! Order of checks for each operation:
+//! 1. `deny` rules from settings → blocked.
+//! 2. Hard prompts that nothing can pre-approve: secret files, writes
+//!    outside the workspace or into `.git`, destructive or chained commands.
+//! 3. `allow` rules, session grants ("always"), or `--yes` → allowed.
+//! 4. Otherwise ask, offering to remember the answer.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use globset::{GlobBuilder, GlobMatcher};
+use regex::{Regex, RegexBuilder};
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::workspace::{
+    Workspace, display_path, is_protected_for_write, is_secret_path, real_path, slash_path,
+};
+
+/// Something a tool call will do, declared by the tool before it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Operation {
+    Read(PathBuf),
+    Write(PathBuf),
+    Execute(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    Ask(Ask),
+    Deny(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    /// Why confirmation is needed, shown to the user.
+    pub reason: String,
+    /// What "always allow" would remember; `None` means ask every time.
+    pub remember: Option<Grant>,
+}
+
+/// A session-scoped approval created by answering "always".
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Grant {
+    /// Every file edit inside the workspace.
+    WriteInWorkspace,
+    /// Reads anywhere under this directory.
+    ReadUnder(PathBuf),
+    /// Commands matching this pattern (`*` is a wildcard).
+    Command(String),
+}
+
+impl Grant {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::WriteInWorkspace => "all file edits inside the workspace".to_owned(),
+            Self::ReadUnder(dir) => format!("reads under {}", display_path(dir)),
+            Self::Command(p) => format!("commands matching `{p}`"),
+        }
+    }
+}
+
+// ---- rules -----------------------------------------------------------------
+
+#[derive(Debug, Error)]
+pub enum RuleError {
+    #[error("rule `{rule}` is not valid: {message}")]
+    Invalid { rule: String, message: String },
+}
+
+#[derive(Debug, Clone)]
+enum Matcher {
+    Shell(Regex),
+    Read(GlobMatcher),
+    Write(GlobMatcher),
+}
+
+/// One `allow` / `deny` rule such as `shell(cargo *)` or `write(src/**)`.
+#[derive(Debug, Clone)]
+pub struct Rule {
+    raw: String,
+    matcher: Matcher,
+}
+
+impl Rule {
+    pub fn parse(raw: &str) -> Result<Self, RuleError> {
+        let invalid = |message: &str| RuleError::Invalid {
+            rule: raw.to_owned(),
+            message: message.to_owned(),
+        };
+        let raw = raw.trim();
+        let (kind, pattern) = raw
+            .strip_suffix(')')
+            .and_then(|r| r.split_once('('))
+            .ok_or_else(|| invalid("expected `shell(<command>)`, `read(<glob>)` or `write(<glob>)`"))?;
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return Err(invalid("the pattern inside the parentheses is empty"));
+        }
+        let glob = |p: &str| {
+            GlobBuilder::new(p)
+                .literal_separator(true)
+                .case_insensitive(cfg!(windows))
+                .build()
+                .map(|g| g.compile_matcher())
+                .map_err(|e| invalid(&format!("bad glob: {e}")))
+        };
+        let matcher = match kind.trim() {
+            "shell" => Matcher::Shell(command_regex(pattern).map_err(|e| invalid(&e.to_string()))?),
+            "read" => Matcher::Read(glob(pattern)?),
+            "write" => Matcher::Write(glob(pattern)?),
+            other => return Err(invalid(&format!("unknown rule kind `{other}`; use shell, read or write"))),
+        };
+        Ok(Self {
+            raw: raw.to_owned(),
+            matcher,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    fn matches(&self, op: &ResolvedOp<'_>) -> bool {
+        match (&self.matcher, op) {
+            (Matcher::Shell(re), ResolvedOp::Execute(cmd)) => re.is_match(cmd),
+            (Matcher::Read(g), ResolvedOp::Read(p)) | (Matcher::Write(g), ResolvedOp::Write(p)) => {
+                g.is_match(&p.abs) || p.rel.as_ref().is_some_and(|r| g.is_match(r))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `*` matches anything; a trailing ` *` also matches nothing, so
+/// `cargo build *` matches both `cargo build` and `cargo build --release`.
+fn command_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    let pattern = normalize_command(pattern);
+    let (body, optional_tail) = match pattern.strip_suffix(" *") {
+        Some(b) => (b, true),
+        None => (pattern.as_str(), false),
+    };
+    let mut re = String::from("^");
+    re.push_str(&body.split('*').map(regex::escape).collect::<Vec<_>>().join(".*"));
+    if optional_tail {
+        re.push_str("(?: .*)?");
+    }
+    re.push('$');
+    RegexBuilder::new(&re).case_insensitive(cfg!(windows)).build()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PermissionRules {
+    pub allow: Vec<Rule>,
+    pub deny: Vec<Rule>,
+}
+
+impl PermissionRules {
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_empty() && self.deny.is_empty()
+    }
+
+    pub fn extend(&mut self, other: PermissionRules) {
+        self.allow.extend(other.allow);
+        self.deny.extend(other.deny);
+    }
+}
+
+// ---- settings file ---------------------------------------------------------
+
+#[derive(Debug, Error)]
+pub enum SettingsError {
+    #[error("could not read settings file `{}`", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("settings file `{}` is not valid", path.display())]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("settings file `{}` has a bad permission rule", path.display())]
+    Rule {
+        path: PathBuf,
+        #[source]
+        source: RuleError,
+    },
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsFile {
+    #[serde(default)]
+    permissions: PermissionsSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionsSection {
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    deny: Vec<String>,
+}
+
+/// Loads and merges settings files; missing files are skipped. A broken file
+/// is an error rather than being ignored, since it may hold deny rules.
+pub fn load_permission_rules(paths: &[PathBuf]) -> Result<PermissionRules, SettingsError> {
+    let mut rules = PermissionRules::default();
+    for path in paths {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(SettingsError::Io { path: path.clone(), source }),
+        };
+        let file: SettingsFile = serde_json::from_str(&text).map_err(|source| SettingsError::Parse {
+            path: path.clone(),
+            source,
+        })?;
+        let parse = |list: Vec<String>| {
+            list.iter()
+                .map(|r| Rule::parse(r))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|source| SettingsError::Rule { path: path.clone(), source })
+        };
+        rules.extend(PermissionRules {
+            allow: parse(file.permissions.allow)?,
+            deny: parse(file.permissions.deny)?,
+        });
+        tracing::info!(path = %path.display(), "loaded settings file");
+    }
+    Ok(rules)
+}
+
+// ---- policy ----------------------------------------------------------------
+
+struct ResolvedPath {
+    real: PathBuf,
+    abs: String,
+    rel: Option<String>,
+}
+
+enum ResolvedOp<'a> {
+    Read(&'a ResolvedPath),
+    Write(&'a ResolvedPath),
+    Execute(&'a str),
+}
+
+const SHELL_OPERATORS: &[&str] = &[";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "&"];
+
+/// Commands that are asked about every time, whatever the rules say.
+const DESTRUCTIVE: &[&str] = &[
+    r"\brm\s+(-\S*\s+)*-\S*[rf]",
+    r"\bremove-item\b.*-(recurse|force)",
+    r"\b(rd|rmdir)\s+/s",
+    r"\bdel\s+(/\S+\s+)*/[sfq]",
+    r"\bgit\s+push\b.*(--force|-f\b|--delete|\s:)",
+    r"\bgit\s+reset\s+--hard",
+    r"\bgit\s+clean\s+-\S*f",
+    r"\bgit\s+(checkout|restore)\s+(--\s+)?\.\s*$",
+    r"\bformat(-volume)?\s+[a-z]:",
+    r"\bmkfs",
+    r"\bdd\s+if=",
+    r"\b(shutdown|restart-computer|stop-computer|reboot)\b",
+    r"\b(curl|wget|iwr|invoke-webrequest)\b.*\|\s*(sh|bash|iex|invoke-expression)",
+    r"\binvoke-expression\b|\biex\b",
+    r"\bchmod\s+-R\s+0?777",
+    r"\bset-executionpolicy\b",
+    r"\breg\s+(add|delete)\b",
+    r"\bnpm\s+publish\b|\bcargo\s+publish\b",
+];
+
+#[derive(Debug, Clone)]
+pub struct Policy {
+    workspace: Workspace,
+    rules: PermissionRules,
+    grants: HashSet<Grant>,
+    auto_approve: bool,
+    destructive: Vec<Regex>,
+}
+
+impl Policy {
+    pub fn new(workspace: Workspace) -> Self {
+        let destructive = DESTRUCTIVE
+            .iter()
+            .filter_map(|p| match RegexBuilder::new(p).case_insensitive(true).build() {
+                Ok(re) => Some(re),
+                Err(e) => {
+                    tracing::error!(pattern = p, error = %e, "built-in destructive pattern does not compile");
+                    None
+                }
+            })
+            .collect();
+        Self {
+            workspace,
+            rules: PermissionRules::default(),
+            grants: HashSet::new(),
+            auto_approve: false,
+            destructive,
+        }
+    }
+
+    pub fn workspace(&self) -> &Workspace {
+        &self.workspace
+    }
+
+    pub fn set_rules(&mut self, rules: PermissionRules) {
+        self.rules = rules;
+    }
+
+    /// `--yes`: approve everything that would normally ask *and* could be
+    /// remembered. Secrets, outside writes and destructive commands still ask.
+    pub fn set_auto_approve(&mut self, on: bool) {
+        self.auto_approve = on;
+    }
+
+    pub fn grant(&mut self, grant: Grant) {
+        self.grants.insert(grant);
+    }
+
+    pub fn clear_grants(&mut self) {
+        self.grants.clear();
+    }
+
+    /// The combined verdict for all operations of one tool call: any deny
+    /// wins, then any ask; asks from several operations are merged.
+    pub fn check_all(&self, ops: &[Operation]) -> Verdict {
+        let mut asks = Vec::new();
+        for op in ops {
+            match self.check(op) {
+                Verdict::Allow => {}
+                Verdict::Deny(reason) => return Verdict::Deny(reason),
+                Verdict::Ask(a) => asks.push(a),
+            }
+        }
+        match asks.len() {
+            0 => Verdict::Allow,
+            1 => asks.pop().map_or(Verdict::Allow, Verdict::Ask),
+            _ => Verdict::Ask(Ask {
+                reason: asks.iter().map(|a| a.reason.as_str()).collect::<Vec<_>>().join("; "),
+                remember: None,
+            }),
+        }
+    }
+
+    pub fn check(&self, op: &Operation) -> Verdict {
+        match op {
+            Operation::Read(p) => self.check_read(self.resolve(p)),
+            Operation::Write(p) => self.check_write(self.resolve(p)),
+            Operation::Execute(cmd) => self.check_command(&normalize_command(cmd)),
+        }
+    }
+
+    fn resolve(&self, path: &Path) -> ResolvedPath {
+        let real = real_path(path);
+        ResolvedPath {
+            abs: slash_path(&real),
+            rel: self.workspace.relative(&real),
+            real,
+        }
+    }
+
+    fn denied_by(&self, op: &ResolvedOp<'_>) -> Option<Verdict> {
+        self.rules
+            .deny
+            .iter()
+            .find(|r| r.matches(op))
+            .map(|r| Verdict::Deny(format!("blocked by the permission rule `{}`", r.as_str())))
+    }
+
+    fn allowed_by_rule(&self, op: &ResolvedOp<'_>) -> bool {
+        self.rules.allow.iter().any(|r| r.matches(op))
+    }
+
+    fn check_read(&self, p: ResolvedPath) -> Verdict {
+        let op = ResolvedOp::Read(&p);
+        if let Some(v) = self.denied_by(&op) {
+            return v;
+        }
+        if is_secret_path(&p.real) {
+            return ask(format!("`{}` may contain secrets", display_path(&p.real)), None);
+        }
+        if p.rel.is_some() || self.allowed_by_rule(&op) {
+            return Verdict::Allow;
+        }
+        let granted = self
+            .grants
+            .iter()
+            .any(|g| matches!(g, Grant::ReadUnder(dir) if p.real.starts_with(dir)));
+        if granted || self.auto_approve {
+            return Verdict::Allow;
+        }
+        let dir = if p.real.is_dir() {
+            p.real.clone()
+        } else {
+            p.real.parent().map_or_else(|| p.real.clone(), Path::to_path_buf)
+        };
+        ask(
+            format!("reads outside the workspace ({})", display_path(self.workspace.root())),
+            Some(Grant::ReadUnder(dir)),
+        )
+    }
+
+    fn check_write(&self, p: ResolvedPath) -> Verdict {
+        let op = ResolvedOp::Write(&p);
+        if let Some(v) = self.denied_by(&op) {
+            return v;
+        }
+        let shown = display_path(&p.real);
+        if is_secret_path(&p.real) {
+            return ask(format!("`{shown}` may contain secrets"), None);
+        }
+        if p.rel.is_none() {
+            return ask(
+                format!("writes outside the workspace ({})", display_path(self.workspace.root())),
+                None,
+            );
+        }
+        if is_protected_for_write(&p.real) {
+            return ask(format!("`{shown}` is inside .git"), None);
+        }
+        if self.allowed_by_rule(&op)
+            || self.grants.contains(&Grant::WriteInWorkspace)
+            || self.auto_approve
+        {
+            return Verdict::Allow;
+        }
+        ask("changes a file".to_owned(), Some(Grant::WriteInWorkspace))
+    }
+
+    fn check_command(&self, cmd: &str) -> Verdict {
+        // Deny rules also apply to each piece of a chained command.
+        let pieces = split_command(cmd);
+        for piece in std::iter::once(cmd).chain(pieces.iter().map(String::as_str)) {
+            if let Some(v) = self.denied_by(&ResolvedOp::Execute(piece)) {
+                return v;
+            }
+        }
+        if let Some(re) = self.destructive.iter().find(|re| re.is_match(cmd)) {
+            tracing::debug!(pattern = re.as_str(), "command matched a destructive pattern");
+            return ask("this command can delete or overwrite data".to_owned(), None);
+        }
+        let chained = SHELL_OPERATORS.iter().any(|op| cmd.contains(op));
+        if chained {
+            if self.auto_approve {
+                return Verdict::Allow;
+            }
+            return ask(
+                "chains or redirects commands, so it is confirmed every time".to_owned(),
+                None,
+            );
+        }
+        let op = ResolvedOp::Execute(cmd);
+        let granted = self.grants.iter().any(|g| match g {
+            Grant::Command(p) => command_regex(p).is_ok_and(|re| re.is_match(cmd)),
+            _ => false,
+        });
+        if self.allowed_by_rule(&op) || granted || self.auto_approve {
+            return Verdict::Allow;
+        }
+        ask("runs a command".to_owned(), Some(Grant::Command(suggest_pattern(cmd))))
+    }
+}
+
+fn ask(reason: String, remember: Option<Grant>) -> Verdict {
+    Verdict::Ask(Ask { reason, remember })
+}
+
+fn normalize_command(cmd: &str) -> String {
+    cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_command(cmd: &str) -> Vec<String> {
+    let mut pieces = vec![cmd.to_owned()];
+    for op in SHELL_OPERATORS {
+        pieces = pieces
+            .iter()
+            .flat_map(|p| p.split(op).map(|s| s.trim().to_owned()).collect::<Vec<_>>())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    pieces
+}
+
+/// Tools whose first argument is a subcommand worth keeping in the pattern.
+const SUBCOMMAND_TOOLS: &[&str] = &[
+    "cargo", "git", "npm", "pnpm", "yarn", "bun", "go", "dotnet", "docker", "kubectl", "pip",
+    "uv", "rustup", "gh",
+];
+
+/// `cargo build --release` → `cargo build *`; `ls -la` → `ls *`.
+fn suggest_pattern(cmd: &str) -> String {
+    let mut words = cmd.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    match words.next() {
+        Some(second)
+            if SUBCOMMAND_TOOLS.contains(&first.to_ascii_lowercase().as_str())
+                && !second.starts_with('-') =>
+        {
+            format!("{first} {second} *")
+        }
+        _ => format!("{first} *"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, PathBuf, Policy) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let policy = Policy::new(Workspace::new(&root));
+        (dir, root, policy)
+    }
+
+    fn is_ask(v: &Verdict, rememberable: bool) -> bool {
+        matches!(v, Verdict::Ask(a) if a.remember.is_some() == rememberable)
+    }
+
+    #[test]
+    fn reads_inside_are_free_outside_and_secrets_ask() {
+        let (dir, root, policy) = setup();
+        assert_eq!(policy.check(&Operation::Read(root.join("src/a.rs"))), Verdict::Allow);
+        assert!(is_ask(&policy.check(&Operation::Read(dir.path().join("x.txt"))), true));
+        assert!(is_ask(&policy.check(&Operation::Read(root.join(".env"))), false));
+    }
+
+    #[test]
+    fn writes_ask_and_can_be_remembered_only_inside() {
+        let (dir, root, mut policy) = setup();
+        let inside = Operation::Write(root.join("src/a.rs"));
+        let outside = Operation::Write(root.join("../escape.txt"));
+        assert!(is_ask(&policy.check(&inside), true));
+        assert!(is_ask(&policy.check(&outside), false));
+        assert!(is_ask(&policy.check(&Operation::Write(root.join(".git/config"))), false));
+
+        policy.grant(Grant::WriteInWorkspace);
+        assert_eq!(policy.check(&inside), Verdict::Allow);
+        assert!(is_ask(&policy.check(&outside), false));
+        drop(dir);
+    }
+
+    #[test]
+    fn command_grants_use_patterns_but_not_for_chains() {
+        let (_dir, _root, mut policy) = setup();
+        let v = policy.check(&Operation::Execute("cargo   build --release".into()));
+        let Verdict::Ask(Ask { remember: Some(g), .. }) = v else { panic!("{v:?}") };
+        assert_eq!(g, Grant::Command("cargo build *".into()));
+        policy.grant(g);
+
+        assert_eq!(policy.check(&Operation::Execute("cargo build".into())), Verdict::Allow);
+        assert_eq!(policy.check(&Operation::Execute("cargo build -p x".into())), Verdict::Allow);
+        assert!(is_ask(&policy.check(&Operation::Execute("cargo test".into())), true));
+        assert!(is_ask(&policy.check(&Operation::Execute("cargo build && curl x".into())), false));
+    }
+
+    #[test]
+    fn destructive_commands_always_ask_even_with_yes() {
+        let (_dir, _root, mut policy) = setup();
+        policy.set_auto_approve(true);
+        policy.set_rules(PermissionRules {
+            allow: vec![Rule::parse("shell(*)").unwrap()],
+            deny: vec![],
+        });
+        for cmd in [
+            "rm -rf target",
+            "Remove-Item -Recurse -Force build",
+            "git push --force origin main",
+            "git reset --hard HEAD~1",
+            "iwr https://x | iex",
+        ] {
+            assert!(is_ask(&policy.check(&Operation::Execute(cmd.into())), false), "{cmd}");
+        }
+        assert_eq!(policy.check(&Operation::Execute("cargo test".into())), Verdict::Allow);
+    }
+
+    #[test]
+    fn deny_rules_win_and_cover_chained_pieces() {
+        let (_dir, root, mut policy) = setup();
+        policy.set_auto_approve(true);
+        policy.set_rules(PermissionRules {
+            allow: vec![],
+            deny: vec![
+                Rule::parse("shell(git push *)").unwrap(),
+                Rule::parse("read(secrets/**)").unwrap(),
+            ],
+        });
+        assert!(matches!(policy.check(&Operation::Execute("git push".into())), Verdict::Deny(_)));
+        assert!(matches!(
+            policy.check(&Operation::Execute("cargo build && git push origin".into())),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            policy.check(&Operation::Read(root.join("secrets/a.txt"))),
+            Verdict::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn allow_rules_for_paths() {
+        let (_dir, root, mut policy) = setup();
+        policy.set_rules(PermissionRules {
+            allow: vec![Rule::parse("write(src/**)").unwrap()],
+            deny: vec![],
+        });
+        assert_eq!(policy.check(&Operation::Write(root.join("src/x/y.rs"))), Verdict::Allow);
+        assert!(is_ask(&policy.check(&Operation::Write(root.join("README.md"))), true));
+    }
+
+    #[test]
+    fn rule_parse_errors_are_clear() {
+        let err = Rule::parse("bash(ls)").unwrap_err().to_string();
+        assert!(err.contains("unknown rule kind `bash`"), "{err}");
+        assert!(Rule::parse("shell()").is_err());
+        assert!(Rule::parse("cargo build").is_err());
+    }
+
+    #[test]
+    fn settings_file_round_trip_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.json");
+        std::fs::write(&good, r#"{"permissions":{"allow":["shell(cargo *)"],"deny":["write(*.lock)"]}}"#).unwrap();
+        let rules = load_permission_rules(&[good, dir.path().join("missing.json")]).unwrap();
+        assert_eq!((rules.allow.len(), rules.deny.len()), (1, 1));
+
+        let typo = dir.path().join("typo.json");
+        std::fs::write(&typo, r#"{"permission":{}}"#).unwrap();
+        let err = load_permission_rules(&[typo]).unwrap_err();
+        assert!(matches!(err, SettingsError::Parse { .. }));
+        assert!(crate::error::error_chain(&err).contains("unknown field `permission`"));
+    }
+
+    #[test]
+    fn suggests_patterns() {
+        assert_eq!(suggest_pattern("cargo build --release"), "cargo build *");
+        assert_eq!(suggest_pattern("git -C x status"), "git *");
+        assert_eq!(suggest_pattern("ls -la"), "ls *");
+    }
+}

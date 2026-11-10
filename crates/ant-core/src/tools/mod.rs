@@ -26,7 +26,29 @@ pub use shell::{SHELL_NAME, Shell};
 pub use write_file::WriteFile;
 
 use crate::error::ToolError;
+use crate::policy::Operation;
 use crate::types::ToolSpec;
+
+/// The path operation for a `path` input field, if present.
+pub(crate) fn path_op(
+    input: &Value,
+    ctx: &ToolContext,
+    key: &str,
+    make: fn(PathBuf) -> Operation,
+) -> Vec<Operation> {
+    match input.get(key).and_then(Value::as_str) {
+        Some(p) if !p.trim().is_empty() => vec![make(ctx.resolve(p))],
+        _ => Vec::new(),
+    }
+}
+
+/// For search tools: the optional `path`, defaulting to the working directory.
+pub(crate) fn search_op(input: &Value, ctx: &ToolContext) -> Vec<Operation> {
+    match input.get("path").and_then(Value::as_str) {
+        Some(p) if !p.trim().is_empty() => vec![Operation::Read(ctx.resolve(p))],
+        _ => vec![Operation::Read(ctx.cwd.clone())],
+    }
+}
 
 /// Environment a tool runs in.
 #[derive(Debug, Clone)]
@@ -56,10 +78,10 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &'static str;
     /// JSON Schema of the input object.
     fn input_schema(&self) -> Value;
-    /// Whether the user must approve each call.
-    fn needs_permission(&self) -> bool {
-        true
-    }
+    /// What this call would read, write or execute. The permission policy
+    /// checks these before `call` runs. Return nothing only for calls with
+    /// no side effects; invalid input may return nothing (`call` rejects it).
+    fn operations(&self, input: &Value, ctx: &ToolContext) -> Vec<Operation>;
     /// One-line description of a call, shown in logs and permission prompts.
     fn summarize(&self, input: &Value) -> String;
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError>;

@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use ignore::WalkBuilder;
 
 use crate::error::ToolError;
+use crate::workspace::is_secret_path;
 
-/// Every regular file under `root` that is not ignored.
+/// Every regular file under `root` that is not ignored. Files that probably
+/// hold secrets (`.env`, keys) are skipped so a broad search never leaks them.
 pub(crate) fn walk_files(root: &Path) -> impl Iterator<Item = PathBuf> {
     WalkBuilder::new(root)
         .require_git(false)
@@ -17,6 +19,7 @@ pub(crate) fn walk_files(root: &Path) -> impl Iterator<Item = PathBuf> {
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .map(ignore::DirEntry::into_path)
+        .filter(|p| !is_secret_path(p))
 }
 
 /// `path` relative to `root` with `/` separators, for stable model-facing output.

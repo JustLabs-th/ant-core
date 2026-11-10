@@ -8,8 +8,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::search::{blocking, display_relative, search_root, walk_files};
-use super::{Tool, ToolContext, parse_input, schema_for, str_field};
+use super::{Tool, ToolContext, search_op, parse_input, schema_for, str_field};
 use crate::error::ToolError;
+use crate::policy::Operation;
 
 const MAX_RESULTS: usize = 200;
 
@@ -41,8 +42,8 @@ impl Tool for Glob {
         schema_for::<Input>()
     }
 
-    fn needs_permission(&self) -> bool {
-        false
+    fn operations(&self, input: &Value, ctx: &ToolContext) -> Vec<Operation> {
+        search_op(input, ctx)
     }
 
     fn summarize(&self, input: &Value) -> String {

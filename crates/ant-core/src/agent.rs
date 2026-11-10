@@ -1,6 +1,6 @@
 //! The agent loop: ask the model, run the tools it requests, repeat.
 
-use std::collections::HashSet;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,6 +16,9 @@ use crate::error::{AgentError, ToolError, error_chain};
 use crate::event::{AgentEvent, EventSender, emit};
 use crate::llm::{ModelClient, ModelRequest, StreamDelta};
 use crate::permission::{PermissionDecision, PermissionHandler, PermissionRequest};
+use crate::policy::{PermissionRules, Policy, Verdict};
+use crate::workspace::Workspace;
+use tokio_util::sync::CancellationToken;
 use crate::project::{ContextFile, render_context};
 use crate::session::SessionWriter;
 use crate::tools::{SHELL_NAME, ToolContext, ToolRegistry, truncate_chars, truncate_output};
@@ -94,7 +97,7 @@ pub struct Agent {
     ctx: ToolContext,
     config: AgentConfig,
     history: Vec<Message>,
-    always_allowed: HashSet<String>,
+    policy: Policy,
     tracker: ContextTracker,
     session: Option<SessionWriter>,
 }
@@ -119,6 +122,7 @@ impl Agent {
         ctx: ToolContext,
         config: AgentConfig,
     ) -> Self {
+        let policy = Policy::new(Workspace::new(&ctx.cwd));
         Self {
             client,
             tools,
@@ -126,10 +130,25 @@ impl Agent {
             ctx,
             config,
             history: Vec::new(),
-            always_allowed: HashSet::new(),
+            policy,
             tracker: ContextTracker::default(),
             session: None,
         }
+    }
+
+    /// Allow/deny rules from settings files.
+    pub fn set_permission_rules(&mut self, rules: PermissionRules) {
+        self.policy.set_rules(rules);
+    }
+
+    /// `--yes` mode: skip prompts that could be remembered. Secrets, writes
+    /// outside the workspace and destructive commands still ask.
+    pub fn set_auto_approve(&mut self, on: bool) {
+        self.policy.set_auto_approve(on);
+    }
+
+    pub fn workspace(&self) -> &Workspace {
+        self.policy.workspace()
     }
 
     pub fn config(&self) -> &AgentConfig {
@@ -163,7 +182,7 @@ impl Agent {
     /// new one to keep saving.
     pub fn clear(&mut self) {
         self.history.clear();
-        self.always_allowed.clear();
+        self.policy.clear_grants();
         self.tracker.reset();
         self.session = None;
     }
@@ -192,13 +211,30 @@ impl Agent {
         }
     }
 
-    /// Runs one user turn to completion.
+    /// Runs one user turn to completion, or until `cancel` fires.
     ///
     /// History is only updated after each fully completed step (assistant
-    /// message plus all its tool results), so cancelling the future (e.g. on
-    /// Ctrl+C) or an error never leaves a dangling `tool_use` in the history.
+    /// message plus all its tool results), so cancelling or an error never
+    /// leaves a dangling `tool_use` in the history. A running shell command
+    /// is killed, including any processes it started.
     #[instrument(skip_all, fields(model = %self.config.model))]
     pub async fn run_turn(
+        &mut self,
+        input: &str,
+        events: &EventSender,
+        cancel: &CancellationToken,
+    ) -> Result<TurnOutcome, AgentError> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                info!("turn cancelled");
+                Err(AgentError::Cancelled)
+            }
+            result = self.run_turn_inner(input, events) => result,
+        }
+    }
+
+    async fn run_turn_inner(
         &mut self,
         input: &str,
         events: &EventSender,
@@ -344,35 +380,51 @@ impl Agent {
             },
         );
 
-        if tool.needs_permission() && !self.always_allowed.contains(name) {
-            let request = PermissionRequest {
-                tool_use_id: id.clone(),
-                tool: name.to_owned(),
-                summary: summary.clone(),
-                input: input.clone(),
-            };
-            match self.permissions.decide(&request).await {
-                PermissionDecision::Allow => {}
-                PermissionDecision::AlwaysAllowTool => {
-                    info!(tool = name, "tool allowed for the rest of the session");
-                    self.always_allowed.insert(name.to_owned());
-                }
-                PermissionDecision::Deny => {
-                    info!(tool = name, %summary, "tool call denied by user");
-                    emit(
-                        events,
-                        AgentEvent::ToolCallDenied {
-                            id: id.clone(),
-                            name: name.to_owned(),
-                        },
-                    );
-                    return tool_result(
-                        id,
-                        "The user denied permission for this tool call. Do not retry it; ask the \
-                         user how they would like to proceed."
-                            .to_owned(),
-                        true,
-                    );
+        let operations = tool.operations(&input, &self.ctx);
+        match self.policy.check_all(&operations) {
+            Verdict::Allow => {}
+            Verdict::Deny(reason) => {
+                info!(tool = name, %summary, %reason, "tool call blocked by policy");
+                return denied(
+                    events,
+                    id,
+                    name,
+                    &reason,
+                    format!(
+                        "This tool call was blocked: {reason}. Do not retry it or work around \
+                         the rule; tell the user what you were trying to do."
+                    ),
+                );
+            }
+            Verdict::Ask(ask) => {
+                let request = PermissionRequest {
+                    tool_use_id: id.clone(),
+                    tool: name.to_owned(),
+                    summary: summary.clone(),
+                    reason: ask.reason.clone(),
+                    remember: ask.remember.as_ref().map(crate::policy::Grant::describe),
+                    input: input.clone(),
+                };
+                match self.permissions.decide(&request).await {
+                    PermissionDecision::Allow => {}
+                    PermissionDecision::AllowAlways => {
+                        if let Some(grant) = ask.remember {
+                            info!(tool = name, grant = %grant.describe(), "permission remembered for this session");
+                            self.policy.grant(grant);
+                        }
+                    }
+                    PermissionDecision::Deny => {
+                        info!(tool = name, %summary, "tool call denied by user");
+                        return denied(
+                            events,
+                            id,
+                            name,
+                            "denied by the user",
+                            "The user denied permission for this tool call. Do not retry it; ask \
+                             the user how they would like to proceed."
+                                .to_owned(),
+                        );
+                    }
                 }
             }
         }
@@ -440,6 +492,24 @@ impl Agent {
     }
 }
 
+fn denied(
+    events: &EventSender,
+    id: String,
+    name: &str,
+    reason: &str,
+    message: String,
+) -> ContentBlock {
+    emit(
+        events,
+        AgentEvent::ToolCallDenied {
+            id: id.clone(),
+            name: name.to_owned(),
+            reason: reason.to_owned(),
+        },
+    );
+    tool_result(id, message, true)
+}
+
 fn tool_result(tool_use_id: String, content: String, is_error: bool) -> ContentBlock {
     ContentBlock::ToolResult {
         tool_use_id,
@@ -486,7 +556,7 @@ mod tests {
         let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        let outcome = agent.run_turn("make hi.txt", &tx).await.unwrap();
+        let outcome = agent.run_turn("make hi.txt", &tx, &CancellationToken::new()).await.unwrap();
 
         assert_eq!(outcome.steps, 2);
         assert_eq!(outcome.stop_reason, StopReason::EndTurn);
@@ -518,7 +588,7 @@ mod tests {
         let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
         let (tx, _rx) = mpsc::unbounded_channel();
 
-        agent.run_turn("go", &tx).await.unwrap();
+        agent.run_turn("go", &tx, &CancellationToken::new()).await.unwrap();
 
         let reqs = client.requests();
         let result_text = |req: &Vec<Message>| match &req.last().unwrap().content[0] {
@@ -542,7 +612,7 @@ mod tests {
         let mut agent = agent(dir.path(), client, Arc::new(DenyAll));
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        agent.run_turn("go", &tx).await.unwrap();
+        agent.run_turn("go", &tx, &CancellationToken::new()).await.unwrap();
 
         assert!(!dir.path().join("x.txt").exists());
         assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::ToolCallDenied { .. })));
@@ -559,7 +629,7 @@ mod tests {
         agent.config.max_steps = 2;
         let (tx, _rx) = mpsc::unbounded_channel();
 
-        let err = agent.run_turn("loop", &tx).await.unwrap_err();
+        let err = agent.run_turn("loop", &tx, &CancellationToken::new()).await.unwrap_err();
         assert!(matches!(err, AgentError::MaxStepsExceeded { limit: 2 }));
         assert_eq!(agent.history().last().unwrap().role, Role::User);
     }
@@ -571,8 +641,8 @@ mod tests {
         let mut agent = agent(dir.path(), client, Arc::new(AllowAll));
         let (tx, _rx) = mpsc::unbounded_channel();
 
-        agent.run_turn("one", &tx).await.unwrap();
-        assert!(agent.run_turn("two", &tx).await.is_err());
+        agent.run_turn("one", &tx, &CancellationToken::new()).await.unwrap();
+        assert!(agent.run_turn("two", &tx, &CancellationToken::new()).await.is_err());
         assert_eq!(agent.history().len(), 2);
     }
 
@@ -595,7 +665,7 @@ mod tests {
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        agent.run_turn("read it three times", &tx).await.unwrap();
+        agent.run_turn("read it three times", &tx, &CancellationToken::new()).await.unwrap();
 
         assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::ContextPruned { .. })));
         let last_request = client.requests().pop().unwrap();
@@ -621,7 +691,7 @@ mod tests {
         let id = writer.id().to_owned();
         first.attach_session(writer);
         let (tx, _rx) = mpsc::unbounded_channel();
-        first.run_turn("find txt files", &tx).await.unwrap();
+        first.run_turn("find txt files", &tx, &CancellationToken::new()).await.unwrap();
 
         let loaded = store.load(&id).unwrap();
         assert_eq!(loaded.messages, first.history());
@@ -629,10 +699,67 @@ mod tests {
         let mut resumed = agent(dir.path(), client.clone(), Arc::new(AllowAll));
         resumed.set_history(loaded.messages);
         resumed.attach_session(store.append_to(&id).unwrap());
-        resumed.run_turn("and now?", &tx).await.unwrap();
+        resumed.run_turn("and now?", &tx, &CancellationToken::new()).await.unwrap();
 
         // The resumed request carries the earlier conversation.
         assert_eq!(client.requests().last().unwrap().len(), 5);
         assert_eq!(store.load(&id).unwrap().messages.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_leaves_history_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(ScriptedClient::new([text_response("never")]));
+        let mut agent = agent(dir.path(), client, Arc::new(AllowAll));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = agent.run_turn("hi", &tx, &cancel).await.unwrap_err();
+        assert!(matches!(err, AgentError::Cancelled));
+        assert!(agent.history().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deny_rule_blocks_without_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(ScriptedClient::new([
+            tool_response("t1", "shell", json!({"command": "git push origin main"})),
+            text_response("ok"),
+        ]));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        agent.set_auto_approve(true);
+        agent.set_permission_rules(crate::policy::PermissionRules {
+            allow: vec![],
+            deny: vec![crate::policy::Rule::parse("shell(git push *)").unwrap()],
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("push", &tx, &CancellationToken::new()).await.unwrap();
+
+        let denied = drain(&mut rx).into_iter().find_map(|e| match e {
+            AgentEvent::ToolCallDenied { reason, .. } => Some(reason),
+            _ => None,
+        });
+        assert!(denied.unwrap().contains("git push *"));
+    }
+
+    #[tokio::test]
+    async fn secret_files_ask_even_in_yes_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "KEY=secret").unwrap();
+        let client = Arc::new(ScriptedClient::new([
+            tool_response("t1", "read_file", json!({"path": ".env"})),
+            text_response("ok"),
+        ]));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(DenyAll));
+        agent.set_auto_approve(true);
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("read env", &tx, &CancellationToken::new()).await.unwrap();
+
+        let sent = serde_json::to_string(&client.requests()[1]).unwrap();
+        assert!(!sent.contains("KEY=secret"));
+        assert!(sent.contains("denied permission"));
     }
 }

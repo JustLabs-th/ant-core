@@ -1,4 +1,5 @@
-//! Permission prompts. The core asks; the front-end decides how to ask the user.
+//! Permission prompts. The core decides *whether* to ask (see `policy`);
+//! the front-end decides *how* to ask the user.
 
 use async_trait::async_trait;
 use serde::Serialize;
@@ -10,14 +11,20 @@ pub struct PermissionRequest {
     pub tool: String,
     /// Human-readable description, e.g. the shell command.
     pub summary: String,
+    /// Why confirmation is needed, e.g. "writes outside the workspace".
+    pub reason: String,
+    /// What "always allow" would cover, e.g. "commands matching `cargo *`".
+    /// `None`: this call must be confirmed every time; don't offer "always".
+    pub remember: Option<String>,
     pub input: Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionDecision {
     Allow,
-    /// Allow, and stop asking for this tool for the rest of the session.
-    AlwaysAllowTool,
+    /// Allow, and remember the request's `remember` scope for this session.
+    /// Treated as `Allow` when the request offered nothing to remember.
+    AllowAlways,
     Deny,
 }
 
@@ -26,7 +33,8 @@ pub trait PermissionHandler: Send + Sync {
     async fn decide(&self, request: &PermissionRequest) -> PermissionDecision;
 }
 
-/// Approves everything. For tests and explicit `--yes` mode only.
+/// Approves everything that asks. For tests only; real front-ends should
+/// ask, and use `Agent::set_auto_approve` for a `--yes` mode.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AllowAll;
 
@@ -37,7 +45,7 @@ impl PermissionHandler for AllowAll {
     }
 }
 
-/// Denies everything. Useful for read-only runs and tests.
+/// Denies everything that asks. Useful for read-only runs and tests.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DenyAll;
 

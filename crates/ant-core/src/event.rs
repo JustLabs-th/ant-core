@@ -28,8 +28,12 @@ pub enum AgentEvent {
         preview: String,
         duration_ms: u64,
     },
-    /// The user declined to run a tool call.
-    ToolCallDenied { id: String, name: String },
+    /// A tool call was not run: the user declined, or a rule blocked it.
+    ToolCallDenied {
+        id: String,
+        name: String,
+        reason: String,
+    },
     /// Token usage of one model request.
     StepUsage { usage: Usage },
     /// Old tool results were removed to keep the conversation within the

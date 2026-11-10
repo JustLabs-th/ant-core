@@ -3,8 +3,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Tool, ToolContext, parse_input, schema_for, str_field};
+use super::{Tool, ToolContext, path_op, parse_input, schema_for, str_field};
 use crate::error::ToolError;
+use crate::policy::Operation;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct Input {
@@ -30,6 +31,10 @@ impl Tool for WriteFile {
 
     fn input_schema(&self) -> Value {
         schema_for::<Input>()
+    }
+
+    fn operations(&self, input: &Value, ctx: &ToolContext) -> Vec<Operation> {
+        path_op(input, ctx, "path", Operation::Write)
     }
 
     fn summarize(&self, input: &Value) -> String {

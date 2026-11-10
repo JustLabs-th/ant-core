@@ -5,8 +5,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Tool, ToolContext, parse_input, schema_for, str_field, truncate_chars};
+use super::{Tool, ToolContext, path_op, parse_input, schema_for, str_field, truncate_chars};
 use crate::error::ToolError;
+use crate::policy::Operation;
 
 const DEFAULT_LIMIT: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
@@ -42,8 +43,8 @@ impl Tool for ReadFile {
         schema_for::<Input>()
     }
 
-    fn needs_permission(&self) -> bool {
-        false
+    fn operations(&self, input: &Value, ctx: &ToolContext) -> Vec<Operation> {
+        path_op(input, ctx, "path", Operation::Read)
     }
 
     fn summarize(&self, input: &Value) -> String {

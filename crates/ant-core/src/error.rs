@@ -161,6 +161,9 @@ pub enum AgentError {
 
     #[error("stopped after {limit} steps without finishing")]
     MaxStepsExceeded { limit: usize },
+
+    #[error("the turn was cancelled")]
+    Cancelled,
 }
 
 impl AgentError {
@@ -170,13 +173,14 @@ impl AgentError {
             Self::MaxStepsExceeded { .. } => {
                 Some("raise the limit with --max-steps, or split the task into smaller requests")
             }
+            Self::Cancelled => None,
         }
     }
 
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::Llm(e) => e.request_id(),
-            Self::MaxStepsExceeded { .. } => None,
+            Self::MaxStepsExceeded { .. } | Self::Cancelled => None,
         }
     }
 }

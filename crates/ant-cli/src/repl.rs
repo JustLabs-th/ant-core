@@ -5,11 +5,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use ant_core::permission::AllowAll;
 use ant_core::{
-    Agent, AgentConfig, AgentError, AnthropicClient, ContextLimits, PROJECT_FILE,
-    PermissionDecision, PermissionHandler, PermissionRequest, SessionStore, ToolContext,
-    ToolRegistry, TurnOutcome, error_chain, load_context_files,
+    Agent, AgentConfig, AgentError, AnthropicClient, CancellationToken, ContextLimits,
+    PROJECT_FILE, PermissionDecision, PermissionHandler, PermissionRequest, SessionStore,
+    ToolContext, ToolRegistry, TurnOutcome, error_chain, load_context_files,
+    load_permission_rules,
 };
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
@@ -42,13 +42,18 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
 
     let client = AnthropicClient::from_env()?;
 
-    // Permission prompts travel to this task, which owns stdin.
+    // Permission prompts travel to this task, which owns stdin. Even with
+    // --yes some calls (secrets, destructive commands) still ask.
     let (prompt_tx, mut prompt_rx) = mpsc::channel::<PermissionPrompt>(1);
-    let permissions: Arc<dyn PermissionHandler> = if args.yes {
-        Arc::new(AllowAll)
-    } else {
-        Arc::new(CliPermissions { tx: prompt_tx })
-    };
+    let permissions: Arc<dyn PermissionHandler> = Arc::new(CliPermissions { tx: prompt_tx });
+
+    let settings_paths = [
+        home.join("settings.json"),
+        cwd.join(".ant").join("settings.json"),
+    ];
+    let rules = load_permission_rules(&settings_paths)
+        .context("fix or remove the settings file; it may contain deny rules, so it is not skipped")?;
+    let rule_counts = (rules.allow.len(), rules.deny.len());
 
     let context_files = load_context_files(&cwd, Some(&home.join(PROJECT_FILE)));
     let mut config = AgentConfig::new(args.model.clone(), &cwd).with_project_context(&context_files);
@@ -73,6 +78,8 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         ToolContext::new(&cwd),
         config,
     );
+    agent.set_permission_rules(rules);
+    agent.set_auto_approve(args.yes);
 
     let resume_id = match (&args.resume, args.continue_last) {
         (Some(id), _) => Some(id.clone()),
@@ -106,8 +113,13 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     if let Some(id) = agent.session_id() {
         println!("session: {id}");
     }
+    if rule_counts != (0, 0) {
+        println!("permission rules: {} allow, {} deny", rule_counts.0, rule_counts.1);
+    }
     if args.yes {
-        println!("warning: --yes is on; tool calls run without asking");
+        println!(
+            "warning: --yes is on; most tool calls run without asking (secrets, outside writes and destructive commands still ask)"
+        );
     }
     println!("Type /help for commands, /exit to quit.\n");
 
@@ -211,9 +223,12 @@ async fn drive_turn(
 ) -> Result<Option<TurnOutcome>, AgentError> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut renderer = Renderer::default();
-    let turn = agent.run_turn(input, &tx);
+    let cancel = CancellationToken::new();
+    let turn = agent.run_turn(input, &tx, &cancel);
     tokio::pin!(turn);
 
+    // Ctrl+C cancels through the token, then the turn is awaited so it can
+    // stop cleanly (running commands are killed).
     let result = loop {
         tokio::select! {
             // Render queued events before showing a prompt or finishing.
@@ -227,10 +242,10 @@ async fn drive_turn(
                 let decision = ask_permission(&prompt.request, stdin).await;
                 let _ = prompt.reply.send(decision);
             }
-            result = &mut turn => break Some(result),
-            _ = tokio::signal::ctrl_c() => {
+            result = &mut turn => break result,
+            _ = tokio::signal::ctrl_c(), if !cancel.is_cancelled() => {
                 tracing::info!("turn interrupted by user");
-                break None;
+                cancel.cancel();
             }
         }
     };
@@ -239,15 +254,21 @@ async fn drive_turn(
         renderer.render(event);
     }
     renderer.finish();
-    result.transpose()
+    match result {
+        Ok(outcome) => Ok(Some(outcome)),
+        Err(AgentError::Cancelled) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 async fn ask_permission(request: &PermissionRequest, stdin: &mut StdinLines) -> PermissionDecision {
+    println!("  {} `{}`: {}", request.tool, request.summary, request.reason);
+    if let Some(scope) = &request.remember {
+        println!("  [a]lways would allow {scope} for this session");
+    }
+    let choices = if request.remember.is_some() { "[y]es / [n]o / [a]lways" } else { "[y]es / [n]o" };
     loop {
-        print!(
-            "  allow {} `{}`? [y]es / [n]o / [a]lways for {}: ",
-            request.tool, request.summary, request.tool
-        );
+        print!("  allow? {choices}: ");
         let _ = std::io::stdout().flush();
         let answer = match stdin.next_line().await {
             Ok(Some(line)) => line.trim().to_ascii_lowercase(),
@@ -256,8 +277,9 @@ async fn ask_permission(request: &PermissionRequest, stdin: &mut StdinLines) -> 
         match answer.as_str() {
             "y" | "yes" => return PermissionDecision::Allow,
             "n" | "no" => return PermissionDecision::Deny,
-            "a" | "always" => return PermissionDecision::AlwaysAllowTool,
-            _ => println!("  please answer y, n or a"),
+            "a" | "always" if request.remember.is_some() => return PermissionDecision::AllowAlways,
+            "a" | "always" => println!("  this call must be confirmed each time; answer y or n"),
+            _ => println!("  please answer {choices}"),
         }
     }
 }

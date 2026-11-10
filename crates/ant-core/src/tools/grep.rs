@@ -10,8 +10,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::search::{blocking, display_relative, search_root, walk_files};
-use super::{Tool, ToolContext, parse_input, schema_for, str_field, truncate_chars};
+use super::{Tool, ToolContext, search_op, parse_input, schema_for, str_field, truncate_chars};
 use crate::error::ToolError;
+use crate::policy::Operation;
 
 const DEFAULT_MAX_RESULTS: usize = 200;
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
@@ -68,8 +69,8 @@ impl Tool for Grep {
         schema_for::<Input>()
     }
 
-    fn needs_permission(&self) -> bool {
-        false
+    fn operations(&self, input: &Value, ctx: &ToolContext) -> Vec<Operation> {
+        search_op(input, ctx)
     }
 
     fn summarize(&self, input: &Value) -> String {

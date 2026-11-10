@@ -89,8 +89,8 @@ impl Renderer {
                     s.reset, s.dim, s.reset
                 )
             }
-            AgentEvent::ToolCallDenied { .. } => {
-                writeln!(out, "  {}└ denied{}", s.yellow, s.reset)
+            AgentEvent::ToolCallDenied { reason, .. } => {
+                writeln!(out, "  {}└ not run: {reason}{}", s.yellow, s.reset)
             }
             AgentEvent::StepUsage { .. } => Ok(()),
             AgentEvent::ContextPruned {
