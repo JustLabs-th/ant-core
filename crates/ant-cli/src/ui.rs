@@ -52,6 +52,8 @@ pub struct Renderer {
     /// Id of the tool call whose `●` line was printed last. Parallel calls
     /// can finish in any order; a result for another call names its tool.
     last_started: Option<String>,
+    /// A step finished; the next step's text starts on a new line.
+    step_ended: bool,
 }
 
 impl Renderer {
@@ -73,6 +75,9 @@ impl Renderer {
         let _ = match event {
             AgentEvent::ThinkingDelta { .. } => Ok(()),
             AgentEvent::TextDelta { text } => {
+                if std::mem::take(&mut self.step_ended) {
+                    self.break_line(&mut out);
+                }
                 self.mid_line = !text.ends_with('\n');
                 out.write_all(text.as_bytes())
             }
@@ -117,7 +122,10 @@ impl Renderer {
             AgentEvent::ToolCallDenied { reason, .. } => {
                 writeln!(out, "  {}└ not run: {reason}{}", s.yellow, s.reset)
             }
-            AgentEvent::StepUsage { .. } => Ok(()),
+            AgentEvent::StepUsage { .. } => {
+                self.step_ended = true;
+                Ok(())
+            }
             AgentEvent::ContextPruned {
                 results,
                 tokens_before,

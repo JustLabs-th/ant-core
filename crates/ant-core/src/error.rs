@@ -46,6 +46,9 @@ pub enum LlmError {
     #[error("API stream ended before the message was complete")]
     StreamIncomplete,
 
+    #[error("could not build the API request")]
+    EncodeRequest(#[source] serde_json::Error),
+
     #[error("could not decode {what} from the API response")]
     Decode {
         what: &'static str,

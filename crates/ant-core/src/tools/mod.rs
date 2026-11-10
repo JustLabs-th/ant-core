@@ -68,11 +68,14 @@ impl ToolContext {
 
     pub fn resolve(&self, path: &str) -> PathBuf {
         let p = Path::new(path);
-        if p.is_absolute() {
+        let joined = if p.is_absolute() {
             p.to_path_buf()
         } else {
             self.cwd.join(p)
-        }
+        };
+        // Rebuild from components so separators are uniform ("C:\a\src/x.rs"
+        // becomes "C:\a\src\x.rs" on Windows); `.`/`..` stay for real_path.
+        joined.components().collect()
     }
 }
 

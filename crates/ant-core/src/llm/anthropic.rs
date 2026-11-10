@@ -26,6 +26,7 @@ pub struct AnthropicClient {
     api_key: String,
     base_url: String,
     max_retries: u32,
+    prompt_cache: bool,
 }
 
 // Hand-written so the API key can never end up in logs.
@@ -35,6 +36,7 @@ impl fmt::Debug for AnthropicClient {
             .field("api_key", &"<redacted>")
             .field("base_url", &self.base_url)
             .field("max_retries", &self.max_retries)
+            .field("prompt_cache", &self.prompt_cache)
             .finish_non_exhaustive()
     }
 }
@@ -51,10 +53,12 @@ impl AnthropicClient {
             api_key: api_key.into(),
             base_url: DEFAULT_BASE_URL.to_owned(),
             max_retries: DEFAULT_MAX_RETRIES,
+            prompt_cache: true,
         })
     }
 
-    /// Reads `ANTHROPIC_API_KEY` and optional `ANTHROPIC_BASE_URL`.
+    /// Reads `ANTHROPIC_API_KEY`, optional `ANTHROPIC_BASE_URL`, and
+    /// `ANT_PROMPT_CACHE=0` to turn prompt caching off.
     pub fn from_env() -> Result<Self, LlmError> {
         let key = std::env::var("ANTHROPIC_API_KEY")
             .ok()
@@ -67,11 +71,22 @@ impl AnthropicClient {
         {
             client = client.with_base_url(url);
         }
+        if std::env::var("ANT_PROMPT_CACHE").is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off")) {
+            client = client.with_prompt_cache(false);
+        }
         Ok(client)
     }
 
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into().trim().trim_end_matches('/').to_owned();
+        self
+    }
+
+    /// Marks the stable prefix (system prompt, tools, history so far) with
+    /// `cache_control` so repeated steps re-read it at a fraction of the cost.
+    /// On by default; servers that don't support caching ignore the markers.
+    pub fn with_prompt_cache(mut self, on: bool) -> Self {
+        self.prompt_cache = on;
         self
     }
 
@@ -86,7 +101,7 @@ impl AnthropicClient {
 
     /// Sends the request, retrying transient failures, and returns the
     /// response once the stream has been opened successfully.
-    async fn open_stream(&self, body: &RequestBody<'_>) -> Result<reqwest::Response, LlmError> {
+    async fn open_stream(&self, body: &Value) -> Result<reqwest::Response, LlmError> {
         let url = self.endpoint();
         let mut attempt = 0;
         loop {
@@ -144,6 +159,7 @@ impl ModelClient for AnthropicClient {
             tools: request.tools,
             stream: true,
         };
+        let body = request_json(&body, self.prompt_cache)?;
         let started = Instant::now();
         let resp = self.open_stream(&body).await?;
         let request_id = header_str(&resp, "request-id");
@@ -194,6 +210,42 @@ struct RequestBody<'a> {
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     tools: &'a [ToolSpec],
     stream: bool,
+}
+
+/// Serializes the body and, when caching, adds up to three breakpoints:
+/// end of tools, end of system prompt, and the last cacheable block of the
+/// last message (the API allows four).
+fn request_json(body: &RequestBody<'_>, cache: bool) -> Result<Value, LlmError> {
+    let mut v = serde_json::to_value(body).map_err(LlmError::EncodeRequest)?;
+    if cache {
+        add_cache_breakpoints(&mut v);
+    }
+    Ok(v)
+}
+
+fn add_cache_breakpoints(v: &mut Value) {
+    let mark = || serde_json::json!({"type": "ephemeral"});
+    if let Some(last) = v.get_mut("tools").and_then(Value::as_array_mut).and_then(|t| t.last_mut()) {
+        last["cache_control"] = mark();
+    }
+    if let Some(text) = v.get("system").and_then(Value::as_str).map(str::to_owned) {
+        v["system"] = serde_json::json!([{"type": "text", "text": text, "cache_control": mark()}]);
+    }
+    let last_block = v
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .and_then(|m| m.last_mut())
+        .and_then(|m| m.get_mut("content"))
+        .and_then(Value::as_array_mut)
+        .and_then(|blocks| {
+            // Thinking blocks can't carry cache_control.
+            blocks.iter_mut().rev().find(|b| {
+                !matches!(b.get("type").and_then(Value::as_str), Some("thinking" | "redacted_thinking"))
+            })
+        });
+    if let Some(block) = last_block {
+        block["cache_control"] = mark();
+    }
 }
 
 #[derive(Deserialize)]
@@ -507,6 +559,38 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Mutex;
+
+    #[test]
+    fn cache_breakpoints_mark_tools_system_and_last_block() {
+        let messages = vec![
+            Message::user_text("hi"),
+            Message {
+                role: crate::types::Role::Assistant,
+                content: vec![
+                    ContentBlock::Text { text: "a".into() },
+                    ContentBlock::Thinking { thinking: "t".into(), signature: "s".into() },
+                ],
+            },
+        ];
+        let tools = vec![
+            ToolSpec { name: "a".into(), description: "d".into(), input_schema: json!({}) },
+            ToolSpec { name: "b".into(), description: "d".into(), input_schema: json!({}) },
+        ];
+        let body = RequestBody { model: "m", max_tokens: 1, system: "sys", messages: &messages, tools: &tools, stream: true };
+        let v = request_json(&body, true).unwrap();
+        let eph = json!({"type": "ephemeral"});
+        assert_eq!(v["tools"][1]["cache_control"], eph);
+        assert!(v["tools"][0].get("cache_control").is_none());
+        assert_eq!(v["system"][0]["text"], "sys");
+        assert_eq!(v["system"][0]["cache_control"], eph);
+        assert_eq!(v["messages"][1]["content"][0]["cache_control"], eph);
+        assert!(v["messages"][1]["content"][1].get("cache_control").is_none());
+        assert!(v["messages"][0]["content"][0].get("cache_control").is_none());
+
+        let plain = request_json(&body, false).unwrap();
+        assert_eq!(plain["system"], "sys");
+        assert!(!plain.to_string().contains("cache_control"));
+    }
 
     fn run(events: &[Value]) -> (Result<ModelResponse, LlmError>, String) {
         let streamed = Mutex::new(String::new());
