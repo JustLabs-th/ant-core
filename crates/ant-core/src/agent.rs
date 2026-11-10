@@ -330,6 +330,11 @@ impl Agent {
                 let event = match d {
                     StreamDelta::Text(t) => AgentEvent::TextDelta { text: t.to_owned() },
                     StreamDelta::Thinking(t) => AgentEvent::ThinkingDelta { text: t.to_owned() },
+                    StreamDelta::ToolInput { id, name, json } => AgentEvent::ToolInputDelta {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                        partial_json: json.to_owned(),
+                    },
                 };
                 emit(events, event);
             };
@@ -601,7 +606,8 @@ impl Agent {
         let (id, name) = (call.id.clone(), call.name.as_str());
         info!(tool = name, summary = %tool.summarize(&call.input), "running tool");
         let started = Instant::now();
-        let result = tool.call_rich(call.input.clone(), &self.ctx).await;
+        let ctx = self.ctx.with_progress(id.clone(), events.clone());
+        let result = tool.call_rich(call.input.clone(), &ctx).await;
         if result.is_ok()
             && let Some(event) = tool.success_event(&call.input)
         {

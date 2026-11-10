@@ -1,5 +1,6 @@
 //! Terminal rendering of agent events and errors.
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -54,6 +55,31 @@ pub struct Renderer {
     last_started: Option<String>,
     /// A step finished; the next step's text starts on a new line.
     step_ended: bool,
+    /// Tool input being streamed, per call id: (json so far, announced).
+    inputs: HashMap<String, (String, bool)>,
+    /// Live output per running call.
+    outputs: HashMap<String, LiveOutput>,
+}
+
+/// Live tool output: only the first lines are shown, the rest counted.
+#[derive(Debug, Default)]
+struct LiveOutput {
+    partial: String,
+    shown: usize,
+    hidden: usize,
+}
+
+/// Lines of live output shown per tool call.
+const LIVE_LINES: usize = 12;
+/// Tools whose streamed input names a file being written.
+const WRITING_TOOLS: &[&str] = &["write_file", "edit_file", "multi_edit", "notebook_edit"];
+
+/// The `path` value once it is complete in partial JSON.
+fn partial_path(json: &str) -> Option<String> {
+    let at = json.find("\"path\"")?;
+    let rest = json[at + 6..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].replace("\\\\", "\\"))
 }
 
 impl Renderer {
@@ -81,7 +107,55 @@ impl Renderer {
                 self.mid_line = !text.ends_with('\n');
                 out.write_all(text.as_bytes())
             }
+            AgentEvent::ToolInputDelta { id, name, partial_json } => {
+                let entry = self.inputs.entry(id).or_default();
+                entry.0.push_str(&partial_json);
+                if !entry.1 && WRITING_TOOLS.contains(&name.as_str()) {
+                    if let Some(path) = partial_path(&entry.0) {
+                        entry.1 = true;
+                        self.break_line(&mut out);
+                        let _ = writeln!(out, "{}  … writing {path}{}", s.dim, s.reset);
+                    }
+                }
+                Ok(())
+            }
+            AgentEvent::ToolOutputDelta { id, text } => {
+                self.break_line(&mut out);
+                let live = self.outputs.entry(id).or_default();
+                live.partial.push_str(&text);
+                let mut printed = String::new();
+                while let Some(nl) = live.partial.find('\n') {
+                    let line: String = live.partial.drain(..=nl).collect();
+                    if live.shown < LIVE_LINES {
+                        live.shown += 1;
+                        printed.push_str(&format!("{}  │ {}{}\n", s.dim, line.trim_end(), s.reset));
+                    } else {
+                        live.hidden += 1;
+                    }
+                }
+                out.write_all(printed.as_bytes())
+            }
+            AgentEvent::SubagentEvent { event, .. } => {
+                let line = match *event {
+                    AgentEvent::ToolCallStarted { name, summary, .. } => Some(format!("{}  ↳ {name} {summary}{}", s.dim, s.reset)),
+                    AgentEvent::ToolCallFinished { name, is_error: true, preview, .. } => {
+                        Some(format!("{}  ↳ {name} error: {preview}{}", s.red, s.reset))
+                    }
+                    AgentEvent::ToolCallDenied { name, reason, .. } => {
+                        Some(format!("{}  ↳ {name} not run: {reason}{}", s.yellow, s.reset))
+                    }
+                    _ => None,
+                };
+                match line {
+                    Some(l) => {
+                        self.break_line(&mut out);
+                        writeln!(out, "{l}")
+                    }
+                    None => Ok(()),
+                }
+            }
             AgentEvent::ToolCallStarted { id, name, summary } => {
+                self.inputs.remove(&id);
                 self.break_line(&mut out);
                 self.last_started = Some(id);
                 writeln!(out, "{}● {}{}{} {summary}", s.cyan, s.bold, name, s.reset)
@@ -93,6 +167,20 @@ impl Renderer {
                 preview,
                 duration_ms,
             } => {
+                if let Some(live) = self.outputs.remove(&id) {
+                    let rest = live.partial.trim_end();
+                    let mut hidden = live.hidden;
+                    if !rest.is_empty() {
+                        if live.shown < LIVE_LINES {
+                            let _ = writeln!(out, "{}  │ {rest}{}", s.dim, s.reset);
+                        } else {
+                            hidden += 1;
+                        }
+                    }
+                    if hidden > 0 {
+                        let _ = writeln!(out, "{}  │ … {hidden} more line{}{}", s.dim, if hidden == 1 { "" } else { "s" }, s.reset);
+                    }
+                }
                 let (color, label) = if is_error { (s.red, "error") } else { (s.dim, "ok") };
                 let who = if self.last_started.as_deref() == Some(id.as_str()) {
                     String::new()
@@ -292,4 +380,16 @@ fn request_id(err: &anyhow::Error) -> Option<&str> {
             .and_then(AgentError::request_id)
             .or_else(|| e.downcast_ref::<LlmError>().and_then(LlmError::request_id))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::partial_path;
+
+    #[test]
+    fn finds_the_path_once_it_is_complete() {
+        assert_eq!(partial_path(r#"{"path": "src/a"#), None);
+        assert_eq!(partial_path(r#"{"path": "src/a.rs", "con"#).as_deref(), Some("src/a.rs"));
+        assert_eq!(partial_path(r#"{"path":"C:\\x\\y.rs""#).as_deref(), Some(r"C:\x\y.rs"));
+    }
 }

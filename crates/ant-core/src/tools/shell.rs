@@ -166,8 +166,11 @@ impl Tool for Shell {
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
         let run = async {
-            let (status, stdout, stderr) =
-                tokio::join!(child.wait(), read_all(&mut stdout_pipe), read_all(&mut stderr_pipe));
+            let (status, stdout, stderr) = tokio::join!(
+                child.wait(),
+                read_all(&mut stdout_pipe, ctx),
+                read_all(&mut stderr_pipe, ctx)
+            );
             (status, stdout, stderr)
         };
         let Ok((status, stdout, stderr)) = tokio::time::timeout(Duration::from_secs(secs), run).await
@@ -196,10 +199,31 @@ impl Tool for Shell {
     }
 }
 
-async fn read_all<R: tokio::io::AsyncRead + Unpin>(pipe: &mut Option<R>) -> Vec<u8> {
+/// Reads a pipe to the end, streaming each piece to the front-end as it
+/// arrives (only whole UTF-8 characters are reported).
+async fn read_all<R: tokio::io::AsyncRead + Unpin>(pipe: &mut Option<R>, ctx: &ToolContext) -> Vec<u8> {
     let mut buf = Vec::new();
-    if let Some(p) = pipe.as_mut() {
-        let _ = p.read_to_end(&mut buf).await;
+    let Some(p) = pipe.as_mut() else { return buf };
+    let mut chunk = vec![0u8; 8192];
+    let mut reported = 0;
+    loop {
+        match p.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                let pending = &buf[reported..];
+                let valid = match std::str::from_utf8(pending) {
+                    Ok(_) => pending.len(),
+                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                    Err(_) => pending.len(),
+                };
+                ctx.report_output(&String::from_utf8_lossy(&pending[..valid]));
+                reported += valid;
+            }
+        }
+    }
+    if reported < buf.len() {
+        ctx.report_output(&String::from_utf8_lossy(&buf[reported..]));
     }
     buf
 }
@@ -294,6 +318,26 @@ mod tests {
         assert!(killed.contains("stopped"), "{killed}");
         let gone = output.call(json!({"id": "bg1"}), &ctx).await.unwrap_err();
         assert!(format!("{gone:?}").contains("none are running"), "{gone:?}");
+    }
+
+    #[tokio::test]
+    async fn foreground_output_is_streamed_as_it_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ToolContext::new(dir.path()).with_progress("t9".into(), tx);
+        let cmd = if cfg!(windows) { "Write-Output one; Write-Output two" } else { "echo one; echo two" };
+        Shell::default().call(json!({"command": cmd}), &ctx).await.unwrap();
+        let mut streamed = String::new();
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                crate::event::AgentEvent::ToolOutputDelta { id, text } => {
+                    assert_eq!(id, "t9");
+                    streamed.push_str(&text);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(streamed.contains("one") && streamed.contains("two"), "{streamed:?}");
     }
 
     #[tokio::test]

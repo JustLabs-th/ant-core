@@ -81,6 +81,14 @@ pub struct ToolContext {
     /// What the model can view. `read_file` refuses the rest with an
     /// explanation instead of sending data the API would reject.
     pub media: MediaSupport,
+    /// Where a running call reports progress; set by the agent per call.
+    progress: Option<Progress>,
+}
+
+#[derive(Debug, Clone)]
+struct Progress {
+    tool_use_id: String,
+    events: crate::event::EventSender,
 }
 
 /// Which attachments the model accepts.
@@ -98,7 +106,34 @@ impl Default for MediaSupport {
 
 impl ToolContext {
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
-        Self { cwd: cwd.into(), media: MediaSupport::default() }
+        Self { cwd: cwd.into(), media: MediaSupport::default(), progress: None }
+    }
+
+    /// A copy that reports progress of call `tool_use_id` to `events`.
+    pub(crate) fn with_progress(&self, tool_use_id: String, events: crate::event::EventSender) -> Self {
+        Self { progress: Some(Progress { tool_use_id, events }), ..self.clone() }
+    }
+
+    /// Streams output of the running call to the front-end, if anyone listens.
+    pub(crate) fn report_output(&self, text: &str) {
+        if let Some(p) = &self.progress
+            && !text.is_empty()
+        {
+            let _ = p.events.send(crate::event::AgentEvent::ToolOutputDelta {
+                id: p.tool_use_id.clone(),
+                text: text.to_owned(),
+            });
+        }
+    }
+
+    /// Passes on an event of a subagent run by the current call.
+    pub(crate) fn forward(&self, event: crate::event::AgentEvent) {
+        if let Some(p) = &self.progress {
+            let _ = p.events.send(crate::event::AgentEvent::SubagentEvent {
+                task_id: p.tool_use_id.clone(),
+                event: Box::new(event),
+            });
+        }
     }
 
     pub fn with_media(mut self, media: MediaSupport) -> Self {

@@ -156,15 +156,32 @@ impl Tool for Task {
         tracing::info!(task = %input.description, allow_edits = input.allow_edits, "subagent started");
         // Dropping this future (the parent turn was cancelled) drops the
         // subagent and kills anything it is running.
-        let result = agent.run_turn(&input.prompt, &tx, &CancellationToken::new()).await;
         let (mut calls, mut errors, mut denied) = (0, 0, 0);
-        while let Ok(e) = rx.try_recv() {
-            match e {
-                AgentEvent::ToolCallStarted { .. } => calls += 1,
-                AgentEvent::ToolCallFinished { is_error: true, .. } => errors += 1,
-                AgentEvent::ToolCallDenied { .. } => denied += 1,
-                _ => {}
+        let mut count = |e: &AgentEvent| match e {
+            AgentEvent::ToolCallStarted { .. } => calls += 1,
+            AgentEvent::ToolCallFinished { is_error: true, .. } => errors += 1,
+            AgentEvent::ToolCallDenied { .. } => denied += 1,
+            _ => {}
+        };
+        let cancel = CancellationToken::new();
+        let result = {
+            let turn = agent.run_turn(&input.prompt, &tx, &cancel);
+            tokio::pin!(turn);
+            // Pass the subagent's events on live, so the user can follow it.
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(e) = rx.recv() => {
+                        count(&e);
+                        ctx.forward(e);
+                    }
+                    r = &mut turn => break r,
+                }
             }
+        };
+        while let Ok(e) = rx.try_recv() {
+            count(&e);
+            ctx.forward(e);
         }
         let outcome = result.map_err(|e| ToolError::Failed(format!("the subagent failed: {}", error_chain(&e))))?;
         let report = agent.last_reply().unwrap_or_default();

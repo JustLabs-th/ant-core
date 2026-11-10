@@ -48,6 +48,20 @@ pub enum AgentEvent {
     Warning { message: String },
     /// The model replaced its task list.
     TodosUpdated { items: Vec<TodoItem> },
+    /// A piece of a tool call's JSON input while the model is still writing
+    /// it (before `ToolCallStarted`). Concatenate per `id` to follow along.
+    ToolInputDelta {
+        id: String,
+        name: String,
+        partial_json: String,
+    },
+    /// Output a running tool printed (e.g. a shell command's stdout/stderr).
+    ToolOutputDelta { id: String, text: String },
+    /// Something a subagent did while running the `task` call `task_id`.
+    SubagentEvent {
+        task_id: String,
+        event: Box<AgentEvent>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

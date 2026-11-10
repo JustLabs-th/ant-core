@@ -26,6 +26,9 @@ pub struct ModelRequest<'a> {
 pub enum StreamDelta<'a> {
     Text(&'a str),
     Thinking(&'a str),
+    /// A piece of a tool call's JSON input as the model writes it. The
+    /// first piece for a call may be empty (the call just started).
+    ToolInput { id: &'a str, name: &'a str, json: &'a str },
 }
 
 /// Callback receiving streamed output as it arrives.

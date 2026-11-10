@@ -536,11 +536,10 @@ impl Accumulator {
                         }
                         PartialBlock::Text(text)
                     }
-                    StartBlock::ToolUse { id, name } => PartialBlock::ToolUse {
-                        id,
-                        name,
-                        json: String::new(),
-                    },
+                    StartBlock::ToolUse { id, name } => {
+                        on_delta(StreamDelta::ToolInput { id: &id, name: &name, json: "" });
+                        PartialBlock::ToolUse { id, name, json: String::new() }
+                    }
                     StartBlock::Thinking {
                         thinking,
                         signature,
@@ -564,7 +563,8 @@ impl Accumulator {
                         on_delta(StreamDelta::Text(&text));
                         buf.push_str(&text);
                     }
-                    (Some(PartialBlock::ToolUse { json, .. }), Delta::InputJson { partial_json }) => {
+                    (Some(PartialBlock::ToolUse { id, name, json }), Delta::InputJson { partial_json }) => {
+                        on_delta(StreamDelta::ToolInput { id, name, json: &partial_json });
                         json.push_str(&partial_json);
                     }
                     (Some(PartialBlock::Thinking { thinking: buf, .. }), Delta::Thinking { thinking }) => {
@@ -658,6 +658,25 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Mutex;
+
+    #[test]
+    fn tool_input_is_streamed() {
+        let seen = Mutex::new(Vec::new());
+        let sink = |d: StreamDelta<'_>| {
+            if let StreamDelta::ToolInput { id, name, json } = d {
+                seen.lock().unwrap().push(format!("{id}/{name}/{json}"));
+            }
+        };
+        let mut acc = Accumulator::default();
+        for e in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"write_file","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"a.rs\"}"}}),
+        ] {
+            acc.apply(&e.to_string(), &sink).unwrap();
+        }
+        assert_eq!(*seen.lock().unwrap(), ["t1/write_file/", "t1/write_file/{\"path\":", "t1/write_file/\"a.rs\"}"]);
+    }
 
     #[test]
     fn attachments_become_content_blocks() {
