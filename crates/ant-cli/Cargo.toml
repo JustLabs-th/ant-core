@@ -15,6 +15,7 @@ ant-core.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true
+dotenvy.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true

@@ -1,5 +1,6 @@
 //! `ant` — terminal front-end for Ant Code.
 
+mod dotenv;
 mod logging;
 mod paths;
 mod repl;
@@ -52,6 +53,8 @@ pub struct Args {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Before parsing, so clap's `env = ...` defaults can come from .env.
+    let dotenv = dotenv::load();
     let args = Args::parse();
 
     let log = match logging::init() {
@@ -61,6 +64,8 @@ async fn main() -> ExitCode {
             None
         }
     };
+    dotenv.log();
+    dotenv.print_errors();
     let log_dir = log.as_ref().map(|l| l.dir.clone());
 
     match repl::run(args, log_dir.as_deref()).await {
