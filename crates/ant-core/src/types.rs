@@ -46,6 +46,21 @@ pub(crate) fn push_merged(messages: &mut Vec<Message>, msg: Message) {
     }
 }
 
+/// A binary file shown to the model: an image or a PDF, base64-encoded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// `image/png`, `image/jpeg`, `image/gif`, `image/webp` or `application/pdf`.
+    pub media_type: String,
+    /// Base64 (standard alphabet, padded).
+    pub data: String,
+}
+
+impl Attachment {
+    pub fn is_pdf(&self) -> bool {
+        self.media_type == "application/pdf"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
@@ -62,6 +77,10 @@ pub enum ContentBlock {
         content: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
+        /// Images or PDFs that came with the result (e.g. `read_file` on a
+        /// screenshot). The API client turns them into content blocks.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
     /// Model reasoning. Must be sent back unchanged in later requests.
     Thinking {
@@ -136,6 +155,7 @@ mod tests {
             tool_use_id: "t1".into(),
             content: "ok".into(),
             is_error: false,
+            attachments: Vec::new(),
         };
         assert_eq!(
             serde_json::to_value(&block).unwrap(),

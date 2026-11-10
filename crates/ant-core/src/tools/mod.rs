@@ -3,13 +3,21 @@
 mod edit_file;
 mod glob;
 mod grep;
+mod html;
 mod multi_edit;
+mod notebook;
 mod read_file;
 mod search;
+mod ask_user;
+mod background;
+mod base64;
 mod create_skill;
 mod shell;
 mod skill;
+mod task;
 mod todo;
+mod web_fetch;
+mod web_search;
 mod write_file;
 
 use std::collections::BTreeMap;
@@ -26,11 +34,18 @@ pub use edit_file::EditFile;
 pub use glob::Glob;
 pub use grep::Grep;
 pub use multi_edit::MultiEdit;
+pub use notebook::NotebookEdit;
 pub use read_file::ReadFile;
 pub use shell::{SHELL_NAME, Shell};
+pub use ask_user::AskUser;
+pub use background::{Jobs, ShellKill, ShellOutput};
 pub use create_skill::CreateSkill;
 pub use skill::LoadSkill;
+pub use task::Task;
+pub(crate) use task::SubagentSpec;
 pub use todo::TodoWrite;
+pub use web_fetch::WebFetch;
+pub use web_search::WebSearch;
 pub use write_file::WriteFile;
 
 use crate::error::ToolError;
@@ -63,11 +78,32 @@ pub(crate) fn search_op(input: &Value, ctx: &ToolContext) -> Vec<Operation> {
 pub struct ToolContext {
     /// Directory relative paths and commands are resolved against.
     pub cwd: PathBuf,
+    /// What the model can view. `read_file` refuses the rest with an
+    /// explanation instead of sending data the API would reject.
+    pub media: MediaSupport,
+}
+
+/// Which attachments the model accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaSupport {
+    pub images: bool,
+    pub pdf: bool,
+}
+
+impl Default for MediaSupport {
+    fn default() -> Self {
+        Self { images: true, pdf: true }
+    }
 }
 
 impl ToolContext {
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
-        Self { cwd: cwd.into() }
+        Self { cwd: cwd.into(), media: MediaSupport::default() }
+    }
+
+    pub fn with_media(mut self, media: MediaSupport) -> Self {
+        self.media = media;
+        self
     }
 
     pub fn resolve(&self, path: &str) -> PathBuf {
@@ -80,6 +116,19 @@ impl ToolContext {
         // Rebuild from components so separators are uniform ("C:\a\src/x.rs"
         // becomes "C:\a\src\x.rs" on Windows); `.`/`..` stay for real_path.
         joined.components().collect()
+    }
+}
+
+/// What a tool returns: text, plus optional images or PDFs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolOutput {
+    pub text: String,
+    pub attachments: Vec<crate::types::Attachment>,
+}
+
+impl ToolOutput {
+    pub fn text(text: String) -> Self {
+        Self { text, attachments: Vec::new() }
     }
 }
 
@@ -97,6 +146,11 @@ pub trait Tool: Send + Sync {
     fn is_read_only(&self) -> bool {
         false
     }
+    /// Per-call version of [`Tool::is_read_only`], for tools whose input
+    /// decides it.
+    fn is_read_only_call(&self, _input: &Value) -> bool {
+        self.is_read_only()
+    }
     /// An event to emit after a successful call (e.g. an updated todo list).
     fn success_event(&self, _input: &Value) -> Option<crate::event::AgentEvent> {
         None
@@ -104,6 +158,10 @@ pub trait Tool: Send + Sync {
     /// One-line description of a call, shown in logs and permission prompts.
     fn summarize(&self, input: &Value) -> String;
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError>;
+    /// Like [`Tool::call`], for tools that can also return images or PDFs.
+    async fn call_rich(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.call(input, ctx).await.map(ToolOutput::text)
+    }
 }
 
 /// Tools available to the agent, kept in name order so the tool list sent to
@@ -130,11 +188,16 @@ impl ToolRegistry {
         r.register(ReadFile);
         r.register(WriteFile);
         r.register(EditFile);
-        r.register(Shell);
+        let jobs = Arc::new(Jobs::default());
+        r.register(Shell::new(jobs.clone()));
+        r.register(ShellOutput::new(jobs.clone()));
+        r.register(ShellKill::new(jobs));
         r.register(Glob);
         r.register(Grep);
         r.register(MultiEdit);
         r.register(TodoWrite);
+        r.register(WebFetch);
+        r.register(NotebookEdit);
         r
     }
 
@@ -218,7 +281,7 @@ mod tests {
     fn registry_lists_tools_in_name_order() {
         let r = ToolRegistry::with_defaults();
         let names: Vec<_> = r.names().collect();
-        assert_eq!(names, ["edit_file", "glob", "grep", "multi_edit", "read_file", "shell", "todo_write", "write_file"]);
+        assert_eq!(names, ["edit_file", "glob", "grep", "multi_edit", "notebook_edit", "read_file", "shell", "shell_kill", "shell_output", "todo_write", "web_fetch", "write_file"]);
         for spec in r.specs() {
             assert_eq!(spec.input_schema["type"], "object", "{}", spec.name);
             assert!(spec.input_schema.get("$schema").is_none());

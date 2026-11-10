@@ -5,9 +5,26 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Tool, ToolContext, path_op, parse_input, schema_for, str_field, truncate_chars};
+use super::{Tool, ToolContext, ToolOutput, base64, path_op, parse_input, schema_for, str_field, truncate_chars};
 use crate::error::ToolError;
 use crate::policy::Operation;
+use crate::types::Attachment;
+
+const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
+
+/// The media type for files the model can view, by extension.
+fn media_type(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        _ => return None,
+    })
+}
 
 const DEFAULT_LIMIT: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
@@ -36,7 +53,9 @@ impl Tool for ReadFile {
 
     fn description(&self) -> &'static str {
         "Read a UTF-8 text file. Each output line is prefixed with its 1-based line number and a tab \
-         (the prefix is not part of the file). Use offset and limit to page through large files."
+         (the prefix is not part of the file). Use offset and limit to page through large files. \
+         Images (png, jpg, gif, webp) and PDFs are shown to you as they are, when the model \
+         supports it."
     }
 
     fn input_schema(&self) -> Value {
@@ -53,6 +72,43 @@ impl Tool for ReadFile {
 
     fn summarize(&self, input: &Value) -> String {
         str_field(input, "path").to_owned()
+    }
+
+    async fn call_rich(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let path = ctx.resolve(str_field(&input, "path"));
+        let Some(media) = media_type(&path) else {
+            return self.call(input, ctx).await.map(ToolOutput::text);
+        };
+        let is_pdf = media == "application/pdf";
+        if is_pdf && !ctx.media.pdf {
+            return Err(ToolError::Failed(format!(
+                "`{}` is a PDF and this model can't read PDFs (settings.json `media.pdf`). \
+                 Extract the text with a tool instead, e.g. `pdftotext file.pdf -` or Python's \
+                 pypdf, if one is installed.",
+                path.display()
+            )));
+        }
+        if !is_pdf && !ctx.media.images {
+            return Err(ToolError::Failed(format!(
+                "`{}` is an image and this model can't view images (settings.json \
+                 `media.images`). Ask the user to describe it if you need its content.",
+                path.display()
+            )));
+        }
+        let meta = tokio::fs::metadata(&path).await.map_err(|e| ToolError::io("read", &path, e))?;
+        let limit = if media == "application/pdf" { MAX_PDF_BYTES } else { MAX_IMAGE_BYTES };
+        if meta.len() > limit {
+            return Err(ToolError::Failed(format!(
+                "`{}` is {} bytes; the limit for this kind of file is {limit}",
+                path.display(),
+                meta.len()
+            )));
+        }
+        let bytes = tokio::fs::read(&path).await.map_err(|e| ToolError::io("read", &path, e))?;
+        Ok(ToolOutput {
+            text: format!("{} ({media}, {} bytes) is attached.", path.display(), bytes.len()),
+            attachments: vec![Attachment { media_type: media.to_owned(), data: base64::encode(&bytes) }],
+        })
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {
@@ -79,6 +135,11 @@ impl Tool for ReadFile {
         let bytes = tokio::fs::read(&path)
             .await
             .map_err(|e| ToolError::io("read", &path, e))?;
+        if super::notebook::is_notebook(&path) {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                return super::notebook::render(text, &path);
+            }
+        }
         let text = String::from_utf8(bytes).map_err(|_| {
             ToolError::Failed(format!(
                 "`{}` is not valid UTF-8 text (it may be a binary file)",
@@ -114,6 +175,29 @@ impl Tool for ReadFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn images_become_attachments_unless_media_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.PNG"), [0x89, b'P', b'N', b'G']).unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let out = ReadFile.call_rich(serde_json::json!({"path": "a.PNG"}), &ctx).await.unwrap();
+        assert_eq!(out.attachments.len(), 1);
+        assert_eq!(out.attachments[0].media_type, "image/png");
+        assert_eq!(out.attachments[0].data, "iVBORw==");
+        let no_images = ctx.clone().with_media(super::super::MediaSupport { images: false, pdf: true });
+        let err = ReadFile.call_rich(serde_json::json!({"path": "a.PNG"}), &no_images).await.unwrap_err();
+        assert!(format!("{err:?}").contains("media.images"), "{err:?}");
+        std::fs::write(dir.path().join("d.pdf"), b"%PDF-1.4").unwrap();
+        let no_pdf = ctx.clone().with_media(super::super::MediaSupport { images: true, pdf: false });
+        let err = ReadFile.call_rich(serde_json::json!({"path": "d.pdf"}), &no_pdf).await.unwrap_err();
+        assert!(format!("{err:?}").contains("pdftotext"), "{err:?}");
+        assert!(ReadFile.call_rich(serde_json::json!({"path": "a.PNG"}), &no_pdf).await.is_ok());
+        // Text files still go through the normal path.
+        std::fs::write(dir.path().join("t.txt"), "hi\n").unwrap();
+        let t = ReadFile.call_rich(serde_json::json!({"path": "t.txt"}), &ctx).await.unwrap();
+        assert!(t.attachments.is_empty() && t.text.contains("hi"));
+    }
     use serde_json::json;
 
     #[tokio::test]

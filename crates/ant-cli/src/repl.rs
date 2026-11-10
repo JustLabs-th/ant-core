@@ -7,8 +7,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use ant_core::{
     Agent, AgentConfig, AgentError, AnthropicClient, CancellationToken, ContextLimits,
-    SkillLibrary, SkillSet, load_settings, skill_prompt,
-    PROJECT_FILE, PermissionDecision, PermissionHandler, PermissionRequest, SessionStore,
+    MediaSettings, MediaSupport, SkillLibrary, SkillSet, WebSearch, load_settings, skill_prompt,
+    PROJECT_FILE, PermissionDecision, PermissionHandler, PermissionRequest, Question, SessionStore,
     ToolContext, ToolRegistry, TurnOutcome, error_chain, load_context_files,
 };
 use async_trait::async_trait;
@@ -76,6 +76,8 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     let (prompt_tx, mut prompt_rx) = mpsc::channel::<PermissionPrompt>(1);
     let permissions: Arc<dyn PermissionHandler> = Arc::new(CliPermissions { tx: prompt_tx });
 
+    let (images, pdf) = settings.media.map_or((true, true), MediaSettings::flags);
+    let media = MediaSupport { images, pdf };
     let rules = settings.permissions;
     let rule_counts = (rules.allow.len(), rules.deny.len());
 
@@ -106,11 +108,20 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         Arc::new(client),
         ToolRegistry::with_defaults(),
         permissions,
-        ToolContext::new(&cwd),
+        ToolContext::new(&cwd).with_media(media),
         config,
     );
     agent.set_permission_rules(rules);
     agent.set_skills(skills.clone());
+    agent.enable_subagents();
+    match &settings.web_search {
+        Some(ws) if ws.provider == "brave" => agent.register_tool(WebSearch::brave(&ws.api_key)),
+        Some(ws) => eprintln!(
+            "warning: web_search provider `{}` is not supported (only `brave`); web search is off",
+            ws.provider
+        ),
+        None => {}
+    }
     agent.set_auto_approve(args.yes);
 
     let resume_id = match (&args.resume, args.continue_last) {
@@ -306,8 +317,14 @@ async fn drive_turn(
                     renderer.render(event);
                 }
                 renderer.finish();
-                let decision = ask_permission(&prompt.request, stdin).await;
-                let _ = prompt.reply.send(decision);
+                match prompt {
+                    PermissionPrompt::Permission { request, reply } => {
+                        let _ = reply.send(ask_permission(&request, stdin).await);
+                    }
+                    PermissionPrompt::Question { question, reply } => {
+                        let _ = reply.send(ask_question(&question, stdin).await);
+                    }
+                }
             }
             result = &mut turn => break result,
             _ = tokio::signal::ctrl_c(), if !cancel.is_cancelled() => {
@@ -338,7 +355,7 @@ async fn ask_permission(request: &PermissionRequest, stdin: &mut StdinLines) -> 
         print!("  allow? {choices}: ");
         let _ = std::io::stdout().flush();
         let answer = match stdin.next_line().await {
-            Ok(Some(line)) => line.trim().to_ascii_lowercase(),
+            Ok(Some(line)) => line.trim_start_matches('\u{feff}').trim().to_ascii_lowercase(),
             Ok(None) | Err(_) => return PermissionDecision::Deny,
         };
         match answer.as_str() {
@@ -351,9 +368,55 @@ async fn ask_permission(request: &PermissionRequest, stdin: &mut StdinLines) -> 
     }
 }
 
-struct PermissionPrompt {
-    request: PermissionRequest,
-    reply: oneshot::Sender<PermissionDecision>,
+/// Shows a question; the answer is option labels (by number) or free text.
+/// An empty line skips it.
+async fn ask_question(q: &Question, stdin: &mut StdinLines) -> Option<String> {
+    println!("? {}", q.question);
+    for (i, o) in q.options.iter().enumerate() {
+        if o.description.is_empty() {
+            println!("  {}. {}", i + 1, o.label);
+        } else {
+            println!("  {}. {} — {}", i + 1, o.label, o.description);
+        }
+    }
+    let how = match (q.options.is_empty(), q.multi_select) {
+        (true, _) => "type your answer",
+        (false, false) => "pick a number or type your own answer",
+        (false, true) => "pick numbers (e.g. 1,3) or type your own answer",
+    };
+    print!("  {how} (empty to skip): ");
+    let _ = std::io::stdout().flush();
+    let line = stdin.next_line().await.ok().flatten()?;
+    let line = line.trim_start_matches('\u{feff}').trim();
+    if line.is_empty() {
+        return None;
+    }
+    let picks: Option<Vec<&str>> = line
+        .split(',')
+        .map(|p| {
+            p.trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| q.options.get(i))
+                .map(|o| o.label.as_str())
+        })
+        .collect();
+    match picks {
+        Some(labels) if !labels.is_empty() && (q.multi_select || labels.len() == 1) => Some(labels.join(", ")),
+        _ => Some(line.to_owned()),
+    }
+}
+
+enum PermissionPrompt {
+    Permission {
+        request: PermissionRequest,
+        reply: oneshot::Sender<PermissionDecision>,
+    },
+    Question {
+        question: Question,
+        reply: oneshot::Sender<Option<String>>,
+    },
 }
 
 /// Forwards permission requests to the REPL task, which owns the terminal.
@@ -365,7 +428,7 @@ struct CliPermissions {
 impl PermissionHandler for CliPermissions {
     async fn decide(&self, request: &PermissionRequest) -> PermissionDecision {
         let (reply, answer) = oneshot::channel();
-        let prompt = PermissionPrompt {
+        let prompt = PermissionPrompt::Permission {
             request: request.clone(),
             reply,
         };
@@ -373,5 +436,16 @@ impl PermissionHandler for CliPermissions {
             return PermissionDecision::Deny;
         }
         answer.await.unwrap_or(PermissionDecision::Deny)
+    }
+
+    fn can_ask(&self) -> bool {
+        true
+    }
+
+    async fn ask(&self, question: &Question) -> Option<String> {
+        let (reply, answer) = oneshot::channel();
+        let prompt = PermissionPrompt::Question { question: question.clone(), reply };
+        self.tx.send(prompt).await.ok()?;
+        answer.await.ok().flatten()
     }
 }

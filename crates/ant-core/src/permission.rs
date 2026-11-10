@@ -2,7 +2,8 @@
 //! the front-end decides *how* to ask the user.
 
 use async_trait::async_trait;
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -28,9 +29,44 @@ pub enum PermissionDecision {
     Deny,
 }
 
+/// A question the model asks the user (the `ask_user` tool).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Question {
+    /// The question, ending with a question mark.
+    pub question: String,
+    /// 2–4 choices. The user can always answer in their own words instead.
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    /// Allow picking more than one option.
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QuestionOption {
+    /// Short label, 1–5 words.
+    pub label: String,
+    /// What choosing it means.
+    #[serde(default)]
+    pub description: String,
+}
+
+/// How the front-end talks to the user: permission prompts and questions.
 #[async_trait]
 pub trait PermissionHandler: Send + Sync {
     async fn decide(&self, request: &PermissionRequest) -> PermissionDecision;
+
+    /// Whether [`PermissionHandler::ask`] reaches a person. When false the
+    /// `ask_user` tool is not offered to the model.
+    fn can_ask(&self) -> bool {
+        false
+    }
+
+    /// Shows a question and returns the answer (chosen labels, or the
+    /// user's own words). `None` if the user skipped it.
+    async fn ask(&self, _question: &Question) -> Option<String> {
+        None
+    }
 }
 
 /// Approves everything that asks. For tests only; real front-ends should

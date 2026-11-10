@@ -24,14 +24,16 @@ pub use context::{ContextLimits, ContextUsage};
 pub use error::{AgentError, LlmError, ToolError, error_chain};
 pub use event::{AgentEvent, EventSender, TodoItem, TodoStatus};
 pub use llm::{AnthropicClient, CredentialSource, Credentials, ModelClient, resolve_credentials};
-pub use permission::{PermissionDecision, PermissionHandler, PermissionRequest};
+pub use permission::{
+    PermissionDecision, PermissionHandler, PermissionRequest, Question, QuestionOption,
+};
 pub use policy::PermissionRules;
 pub use skills::{
     SKILL_FILE, Skill, SkillLibrary, SkillProblem, SkillSet, SkillSource, load_skills, skill_prompt,
 };
-pub use settings::{ApiSettings, Settings, SettingsError, load_permission_rules, load_settings};
+pub use settings::{ApiSettings, MediaSettings, WebSearchSettings, Settings, SettingsError, load_permission_rules, load_settings};
 pub use tokio_util::sync::CancellationToken;
 pub use project::{ContextFile, PROJECT_FILE, load_context_files};
 pub use session::{SessionError, SessionStore, SessionSummary};
-pub use tools::{CreateSkill, LoadSkill, Tool, ToolContext, ToolRegistry};
-pub use types::{ContentBlock, Message, Role, StopReason, Usage};
+pub use tools::{CreateSkill, LoadSkill, MediaSupport, Task, Tool, ToolContext, ToolOutput, ToolRegistry, WebSearch};
+pub use types::{Attachment, ContentBlock, Message, Role, StopReason, Usage};

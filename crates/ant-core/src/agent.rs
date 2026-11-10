@@ -81,6 +81,14 @@ pub fn default_system_prompt(cwd: &Path) -> String {
            changes to one file, and write_file for new files or full rewrites.\n\
          - Independent read-only calls (read_file, grep, glob) in one reply run in parallel; \
            batch them when you need several.\n\
+         - Start dev servers and watchers with shell run_in_background, check them with \
+           shell_output, and stop them with shell_kill when done.\n\
+         - Use web_fetch to read documentation or pages the user links (and web_search, when \
+           available, to find them).\n\
+         - For broad searches or investigations across many files, hand the work to a subagent \
+           with task so the details stay out of this conversation.\n\
+         - When you are blocked on a decision that is the user's to make, ask with ask_user (if \
+           available) instead of guessing.\n\
          - Keep changes focused on what the user asked for.\n\
          - After changing code, verify it (build, run tests) when practical.\n\
          - If a tool call fails, read the error, fix the cause, and try again rather than repeating \
@@ -135,6 +143,10 @@ impl Agent {
         config: AgentConfig,
     ) -> Self {
         let policy = Policy::new(Workspace::new(&ctx.cwd));
+        let mut tools = tools;
+        if permissions.can_ask() {
+            tools.register(crate::tools::AskUser::new(permissions.clone()));
+        }
         Self {
             client,
             tools,
@@ -198,6 +210,32 @@ impl Agent {
         self.policy.clear_grants();
         self.tracker.reset();
         self.session = None;
+    }
+
+    /// Registers the `task` tool, which runs subagents that share this
+    /// agent's model, permission handler, rules and `--yes` setting. Call
+    /// it after `set_permission_rules` / `set_auto_approve`.
+    pub fn enable_subagents(&mut self) {
+        let spec = crate::tools::SubagentSpec {
+            client: self.client.clone(),
+            permissions: self.permissions.clone(),
+            model: self.config.model.clone(),
+            max_tokens: self.config.max_tokens,
+            system_prompt: self.config.system_prompt.clone(),
+            rules: self.policy.rules().clone(),
+            auto_approve: self.policy.auto_approve(),
+        };
+        self.tools.register(crate::tools::Task::new(spec));
+    }
+
+    /// Text of the last assistant message, if any.
+    pub fn last_reply(&self) -> Option<String> {
+        self.history.iter().rev().find(|m| m.role == Role::Assistant).map(Message::text)
+    }
+
+    /// Adds a tool after construction (e.g. one that needs settings).
+    pub fn register_tool(&mut self, tool: impl Tool + 'static) {
+        self.tools.register(tool);
     }
 
     /// Enables skills: lists them in the system prompt (re-read every
@@ -441,8 +479,8 @@ impl Agent {
         let mut start = 0;
         while start < calls.len() {
             let mut end = start + 1;
-            if self.is_read_only(&calls[start].name) {
-                while end < calls.len() && self.is_read_only(&calls[end].name) {
+            if self.is_read_only(&calls[start]) {
+                while end < calls.len() && self.is_read_only(&calls[end]) {
                     end += 1;
                 }
             }
@@ -474,8 +512,8 @@ impl Agent {
         results
     }
 
-    fn is_read_only(&self, name: &str) -> bool {
-        self.tools.get(name).is_some_and(|t| t.is_read_only())
+    fn is_read_only(&self, call: &ToolCall) -> bool {
+        self.tools.get(&call.name).is_some_and(|t| t.is_read_only_call(&call.input))
     }
 
     /// Looks up the tool and settles permission. `Err` is the tool result to
@@ -563,7 +601,7 @@ impl Agent {
         let (id, name) = (call.id.clone(), call.name.as_str());
         info!(tool = name, summary = %tool.summarize(&call.input), "running tool");
         let started = Instant::now();
-        let result = tool.call(call.input.clone(), &self.ctx).await;
+        let result = tool.call_rich(call.input.clone(), &self.ctx).await;
         if result.is_ok()
             && let Some(event) = tool.success_event(&call.input)
         {
@@ -571,12 +609,12 @@ impl Agent {
         }
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        let (content, is_error) = match result {
-            Ok(out) => (truncate_output(&out, MAX_TOOL_OUTPUT_CHARS), false),
+        let (content, is_error, attachments) = match result {
+            Ok(out) => (truncate_output(&out.text, MAX_TOOL_OUTPUT_CHARS), false, out.attachments),
             Err(err) => {
                 let rendered = err.render();
                 warn!(tool = name, duration_ms, error = %rendered, "tool call failed");
-                (rendered, true)
+                (rendered, true, Vec::new())
             }
         };
         if !is_error {
@@ -594,7 +632,7 @@ impl Agent {
                 duration_ms,
             },
         );
-        tool_result(id, content, is_error)
+        ContentBlock::ToolResult { tool_use_id: id, content, is_error, attachments }
     }
 
     /// History plus not-yet-committed messages, with same-role neighbours merged.
@@ -672,6 +710,7 @@ fn tool_result(tool_use_id: String, content: String, is_error: bool) -> ContentB
         tool_use_id,
         content,
         is_error,
+        attachments: Vec::new(),
     }
 }
 

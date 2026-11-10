@@ -37,10 +37,10 @@ pub enum SettingsError {
         source: RuleError,
     },
     #[error(
-        "project settings `{}` may not contain an `api` section; put credentials in your user settings",
+        "project settings `{}` may not contain a `{section}` section; put credentials in your user settings",
         path.display()
     )]
-    ApiInProject { path: PathBuf },
+    ApiInProject { path: PathBuf, section: &'static str },
 }
 
 /// API credentials. The key is never shown by `Debug`.
@@ -60,6 +60,57 @@ impl fmt::Debug for ApiSettings {
     }
 }
 
+/// Web search provider. Only `brave` exists today. The key is never shown
+/// by `Debug`.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WebSearchSettings {
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    pub api_key: String,
+}
+
+fn default_provider() -> String {
+    "brave".to_owned()
+}
+
+impl fmt::Debug for WebSearchSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSearchSettings")
+            .field("provider", &self.provider)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// `"media": {"images": true, "pdf": false}`, or `"media": false` for
+/// neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum MediaSettings {
+    All(bool),
+    Each {
+        #[serde(default = "yes")]
+        images: bool,
+        #[serde(default = "yes")]
+        pdf: bool,
+    },
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl MediaSettings {
+    /// (images, pdf)
+    pub fn flags(self) -> (bool, bool) {
+        match self {
+            Self::All(on) => (on, on),
+            Self::Each { images, pdf } => (images, pdf),
+        }
+    }
+}
+
 /// Merged settings. `None` means "not set", so callers can fall back to
 /// flags, environment variables or defaults.
 #[derive(Debug, Clone, Default)]
@@ -69,6 +120,9 @@ pub struct Settings {
     pub model: Option<String>,
     pub context_window: Option<u64>,
     pub prompt_cache: Option<bool>,
+    pub web_search: Option<WebSearchSettings>,
+    /// What the model can view; both default to true.
+    pub media: Option<MediaSettings>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -80,6 +134,8 @@ struct SettingsFile {
     model: Option<String>,
     context_window: Option<u64>,
     prompt_cache: Option<bool>,
+    web_search: Option<WebSearchSettings>,
+    media: Option<MediaSettings>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -132,15 +188,22 @@ fn merge(settings: &mut Settings, path: &Path, is_user: bool) -> Result<(), Sett
     });
     if let Some(api) = file.api {
         if !is_user {
-            return Err(SettingsError::ApiInProject { path: path.to_owned() });
+            return Err(SettingsError::ApiInProject { path: path.to_owned(), section: "api" });
         }
         settings.api = api;
+    }
+    if let Some(search) = file.web_search {
+        if !is_user {
+            return Err(SettingsError::ApiInProject { path: path.to_owned(), section: "web_search" });
+        }
+        settings.web_search = Some(search);
     }
     if file.model.is_some() {
         settings.model = file.model;
     }
     settings.context_window = file.context_window.or(settings.context_window);
     settings.prompt_cache = file.prompt_cache.or(settings.prompt_cache);
+    settings.media = file.media.or(settings.media);
     tracing::info!(path = %path.display(), "loaded settings file");
     Ok(())
 }
@@ -171,6 +234,15 @@ mod tests {
         assert_eq!(s.context_window, Some(1000));
         assert_eq!((s.permissions.allow.len(), s.permissions.deny.len()), (1, 1));
         assert!(!format!("{s:?}").contains("k-secret"), "key must not appear in Debug");
+    }
+
+    #[test]
+    fn media_accepts_bool_or_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write(dir.path(), "a.json", r#"{"media": false}"#);
+        assert_eq!(load_settings(Some(&a), None).unwrap().media.unwrap().flags(), (false, false));
+        let b = write(dir.path(), "b.json", r#"{"media": {"pdf": false}}"#);
+        assert_eq!(load_settings(Some(&b), None).unwrap().media.unwrap().flags(), (true, false));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -9,6 +10,7 @@ use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use super::background::Jobs;
 use super::{Tool, ToolContext, parse_input, schema_for, str_field, truncate_chars};
 use crate::error::ToolError;
 use crate::policy::Operation;
@@ -19,11 +21,13 @@ const MAX_TIMEOUT_SECS: u64 = 600;
 #[cfg(windows)]
 const DESCRIPTION: &str = "Run a command in Windows PowerShell (powershell.exe -NoProfile -Command) \
     in the working directory and return its exit code, stdout and stderr. Use PowerShell syntax. \
-    There is no interactive input; commands that wait for input will time out.";
+    There is no interactive input; commands that wait for input will time out. For servers and \
+    watchers that keep running, set run_in_background and check them with shell_output.";
 #[cfg(not(windows))]
 const DESCRIPTION: &str = "Run a command with `bash -c` in the working directory and return its \
     exit code, stdout and stderr. There is no interactive input; commands that wait for input \
-    will time out.";
+    will time out. For servers and watchers that keep running, set run_in_background and check \
+    them with shell_output.";
 
 /// Name of the shell, for the system prompt.
 pub const SHELL_NAME: &str = if cfg!(windows) { "PowerShell" } else { "bash" };
@@ -35,13 +39,28 @@ struct Input {
     /// Seconds before the command is killed. Defaults to 120, maximum 600.
     #[serde(default)]
     timeout_secs: Option<u64>,
+    /// Start the command and return at once with an id, for commands that
+    /// keep running (dev servers, watchers). Read its output with
+    /// shell_output and stop it with shell_kill. No timeout applies.
+    #[serde(default)]
+    run_in_background: bool,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Shell;
+#[derive(Debug, Default, Clone)]
+pub struct Shell {
+    jobs: Arc<Jobs>,
+}
+
+impl Shell {
+    /// A shell whose background commands live in `jobs` (shared with
+    /// `shell_output` / `shell_kill`).
+    pub fn new(jobs: Arc<Jobs>) -> Self {
+        Self { jobs }
+    }
+}
 
 /// Credentials for the agent itself; commands the model runs never see them.
-const HIDDEN_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"];
+const HIDDEN_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "BRAVE_API_KEY"];
 
 fn command_for(script: &str) -> Command {
     let mut c = base_command(script);
@@ -85,11 +104,15 @@ impl Tool for Shell {
         let cmd = str_field(input, "command");
         let first = cmd.lines().next().unwrap_or("");
         let short = truncate_chars(first, 200);
-        if short.len() < cmd.len() {
+        let mut s = if short.len() < cmd.len() {
             format!("{short} …")
         } else {
             short.to_owned()
+        };
+        if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+            s.push_str(" (background)");
         }
+        s
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {
@@ -106,6 +129,24 @@ impl Tool for Shell {
             .clamp(1, MAX_TIMEOUT_SECS);
 
         let mut command = command_for(&input.command);
+        if input.run_in_background {
+            command
+                .current_dir(&ctx.cwd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(unix)]
+            command.process_group(0);
+            let child = command
+                .spawn()
+                .map_err(|e| ToolError::io("start the shell in", &ctx.cwd, e))?;
+            let id = self.jobs.add(&input.command, child)?;
+            return Ok(format!(
+                "started in the background as {id}. Use shell_output with id \"{id}\" to see its \
+                 output, and shell_kill to stop it."
+            ));
+        }
         command
             .current_dir(&ctx.cwd)
             .stdin(Stdio::null())
@@ -120,7 +161,7 @@ impl Tool for Shell {
         // Declared after `child` so it drops first: the tree is killed while
         // the parent is still alive and its children can still be found.
         // Covers timeouts and the turn being cancelled.
-        let mut guard = KillTreeOnDrop(child.id());
+        let mut guard = KillTreeOnDrop::new(child.id());
 
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
@@ -166,9 +207,13 @@ async fn read_all<R: tokio::io::AsyncRead + Unpin>(pipe: &mut Option<R>) -> Vec<
 /// Kills a process and everything it started when dropped, unless disarmed.
 /// `kill_on_drop` alone only kills the shell itself, leaving e.g. a dev
 /// server it launched running forever.
-struct KillTreeOnDrop(Option<u32>);
+pub(super) struct KillTreeOnDrop(Option<u32>);
 
 impl KillTreeOnDrop {
+    pub(super) fn new(pid: Option<u32>) -> Self {
+        Self(pid)
+    }
+
     fn disarm(&mut self) {
         self.0 = None;
     }
@@ -205,7 +250,7 @@ mod tests {
     #[tokio::test]
     async fn runs_command_and_reports_exit_code() {
         let dir = tempfile::tempdir().unwrap();
-        let out = Shell
+        let out = Shell::default()
             .call(json!({"command": "echo hello"}), &ToolContext::new(dir.path()))
             .await
             .unwrap();
@@ -214,10 +259,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_command_streams_output_and_can_be_killed() {
+        use super::super::background::{ShellKill, ShellOutput};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let jobs = Arc::new(Jobs::default());
+        let shell = Shell::new(jobs.clone());
+        let cmd = if cfg!(windows) {
+            "Write-Output first; Start-Sleep 1; Write-Output second; Start-Sleep 30"
+        } else {
+            "echo first; sleep 1; echo second; sleep 30"
+        };
+        let started = shell
+            .call(json!({"command": cmd, "run_in_background": true}), &ctx)
+            .await
+            .unwrap();
+        assert!(started.contains("bg1"), "{started}");
+
+        let output = ShellOutput::new(jobs.clone());
+        let mut seen = String::new();
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            seen.push_str(&output.call(json!({"id": "bg1"}), &ctx).await.unwrap());
+            if seen.contains("second") {
+                break;
+            }
+        }
+        assert!(seen.contains("first") && seen.contains("second") && seen.contains("running"), "{seen}");
+        // Already-returned output is not repeated.
+        let again = output.call(json!({"id": "bg1"}), &ctx).await.unwrap();
+        assert!(again.contains("(no new output)"), "{again}");
+
+        let killed = ShellKill::new(jobs.clone()).call(json!({"id": "bg1"}), &ctx).await.unwrap();
+        assert!(killed.contains("stopped"), "{killed}");
+        let gone = output.call(json!({"id": "bg1"}), &ctx).await.unwrap_err();
+        assert!(format!("{gone:?}").contains("none are running"), "{gone:?}");
+    }
+
+    #[tokio::test]
     async fn times_out() {
         let dir = tempfile::tempdir().unwrap();
         let cmd = if cfg!(windows) { "Start-Sleep -Seconds 10" } else { "sleep 10" };
-        let err = Shell
+        let err = Shell::default()
             .call(
                 json!({"command": cmd, "timeout_secs": 1}),
                 &ToolContext::new(dir.path()),
@@ -235,7 +318,7 @@ mod tests {
         } else {
             "(sleep 3; touch done.txt) & sleep 20"
         };
-        let err = Shell
+        let err = Shell::default()
             .call(json!({"command": cmd, "timeout_secs": 1}), &ToolContext::new(dir.path()))
             .await
             .unwrap_err();

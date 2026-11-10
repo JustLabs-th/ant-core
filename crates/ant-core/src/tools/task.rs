@@ -1,0 +1,187 @@
+//! Subagents: the `task` tool runs a fresh agent with its own context on a
+//! self-contained job and returns only its final report. Searching a large
+//! codebase this way keeps the file dumps out of the main conversation.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use super::{
+    EditFile, Glob, Grep, Jobs, MultiEdit, ReadFile, Shell, ShellKill, ShellOutput, Tool,
+    ToolContext, ToolRegistry, WebFetch, WriteFile, parse_input, schema_for, str_field,
+    truncate_chars,
+};
+use crate::agent::{Agent, AgentConfig};
+use crate::error::{ToolError, error_chain};
+use crate::event::AgentEvent;
+use crate::llm::ModelClient;
+use crate::permission::PermissionHandler;
+use crate::policy::{Operation, PermissionRules};
+use crate::tools::TodoWrite;
+use crate::types::StopReason;
+use tokio_util::sync::CancellationToken;
+
+const SUBAGENT_MAX_STEPS: usize = 40;
+
+const SUBAGENT_PROMPT: &str = "\n\n# You are a subagent\n\
+    Another agent gave you the task below. You cannot ask the user anything. Work on your own \
+    until it is done, then reply with a concise report: what you found or did, with file paths \
+    and line numbers, and anything left unresolved. Your final message is all the other agent \
+    will see, so put every result in it.";
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct Input {
+    /// A short (3-6 word) label for the task.
+    description: String,
+    /// The full task. The subagent sees nothing of this conversation, so
+    /// include every detail it needs and say what to report back.
+    prompt: String,
+    /// Let the subagent edit files and run commands (asks permission as
+    /// usual). Default false: it can only read and search.
+    #[serde(default)]
+    allow_edits: bool,
+}
+
+/// What a subagent is built from; copied from the parent agent.
+#[derive(Clone)]
+pub(crate) struct SubagentSpec {
+    pub client: Arc<dyn ModelClient>,
+    pub permissions: Arc<dyn PermissionHandler>,
+    pub model: String,
+    pub max_tokens: u32,
+    pub system_prompt: String,
+    pub rules: PermissionRules,
+    pub auto_approve: bool,
+}
+
+/// Runs a self-contained task in a separate agent.
+#[derive(Clone)]
+pub struct Task {
+    spec: SubagentSpec,
+}
+
+impl std::fmt::Debug for Task {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Task").field("model", &self.spec.model).finish_non_exhaustive()
+    }
+}
+
+impl Task {
+    pub(crate) fn new(spec: SubagentSpec) -> Self {
+        Self { spec }
+    }
+
+    /// Tools for the subagent. Never `task` (no nesting) or `ask_user`.
+    fn registry(allow_edits: bool) -> ToolRegistry {
+        let mut r = ToolRegistry::new();
+        r.register(ReadFile);
+        r.register(Glob);
+        r.register(Grep);
+        r.register(WebFetch);
+        if allow_edits {
+            r.register(WriteFile);
+            r.register(EditFile);
+            r.register(MultiEdit);
+            r.register(super::NotebookEdit);
+            r.register(TodoWrite);
+            let jobs = Arc::new(Jobs::default());
+            r.register(Shell::new(jobs.clone()));
+            r.register(ShellOutput::new(jobs.clone()));
+            r.register(ShellKill::new(jobs));
+        }
+        r
+    }
+}
+
+#[async_trait]
+impl Tool for Task {
+    fn name(&self) -> &'static str {
+        "task"
+    }
+
+    fn description(&self) -> &'static str {
+        "Hand a self-contained task to a subagent with its own fresh context, and get back only \
+         its final report. Use it for broad searches across many files (\"find every place that \
+         ...\"), investigations, or independent pieces of work, so the details don't fill your \
+         context. The subagent sees none of this conversation: write a complete prompt. Several \
+         read-only tasks in one reply run in parallel. Don't use it for a single file read or \
+         grep; do those yourself."
+    }
+
+    fn input_schema(&self) -> Value {
+        schema_for::<Input>()
+    }
+
+    fn operations(&self, _input: &Value, _ctx: &ToolContext) -> Vec<Operation> {
+        // The subagent's own tool calls go through the policy one by one.
+        Vec::new()
+    }
+
+    fn is_read_only_call(&self, input: &Value) -> bool {
+        // Read-only subagents may run side by side.
+        input.get("allow_edits").and_then(Value::as_bool) != Some(true)
+    }
+
+    fn summarize(&self, input: &Value) -> String {
+        let edits = if input.get("allow_edits").and_then(Value::as_bool) == Some(true) { " (may edit)" } else { "" };
+        format!("{}{edits}", truncate_chars(str_field(input, "description"), 100))
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {
+        let input: Input = parse_input(self.name(), input)?;
+        if input.prompt.trim().is_empty() {
+            return Err(ToolError::InvalidInput { tool: "task", message: "prompt is empty".into() });
+        }
+        let spec = &self.spec;
+        let mut config = AgentConfig::new(spec.model.clone(), &ctx.cwd);
+        config.system_prompt = format!("{}{SUBAGENT_PROMPT}", spec.system_prompt);
+        config.max_steps = SUBAGENT_MAX_STEPS;
+        config.max_tokens = spec.max_tokens;
+        let mut agent = Agent::new(
+            spec.client.clone(),
+            Self::registry(input.allow_edits),
+            spec.permissions.clone(),
+            ctx.clone(),
+            config,
+        );
+        agent.set_permission_rules(spec.rules.clone());
+        agent.set_auto_approve(spec.auto_approve);
+
+        // Count what the subagent does; its events are not shown directly.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tracing::info!(task = %input.description, allow_edits = input.allow_edits, "subagent started");
+        // Dropping this future (the parent turn was cancelled) drops the
+        // subagent and kills anything it is running.
+        let result = agent.run_turn(&input.prompt, &tx, &CancellationToken::new()).await;
+        let (mut calls, mut errors, mut denied) = (0, 0, 0);
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                AgentEvent::ToolCallStarted { .. } => calls += 1,
+                AgentEvent::ToolCallFinished { is_error: true, .. } => errors += 1,
+                AgentEvent::ToolCallDenied { .. } => denied += 1,
+                _ => {}
+            }
+        }
+        let outcome = result.map_err(|e| ToolError::Failed(format!("the subagent failed: {}", error_chain(&e))))?;
+        let report = agent.last_reply().unwrap_or_default();
+        tracing::info!(task = %input.description, steps = outcome.steps, calls, "subagent finished");
+
+        let mut out = format!(
+            "Subagent report ({} step{}, {calls} tool call{}{}{}):\n\n",
+            outcome.steps,
+            if outcome.steps == 1 { "" } else { "s" },
+            if calls == 1 { "" } else { "s" },
+            if errors > 0 { format!(", {errors} failed") } else { String::new() },
+            if denied > 0 { format!(", {denied} denied") } else { String::new() },
+        );
+        out.push_str(if report.trim().is_empty() { "(the subagent gave no report)" } else { report.trim() });
+        if outcome.stop_reason == StopReason::MaxTokens {
+            out.push_str("\n\n(the report was cut off at the output limit)");
+        }
+        Ok(out)
+    }
+}

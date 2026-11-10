@@ -290,10 +290,36 @@ struct RequestBody<'a> {
 /// last message (the API allows four).
 fn request_json(body: &RequestBody<'_>, cache: bool) -> Result<Value, LlmError> {
     let mut v = serde_json::to_value(body).map_err(LlmError::EncodeRequest)?;
+    expand_attachments(&mut v);
     if cache {
         add_cache_breakpoints(&mut v);
     }
     Ok(v)
+}
+
+/// Our tool results keep images/PDFs in `attachments`; the API wants them
+/// as content blocks after the text.
+fn expand_attachments(v: &mut Value) {
+    let Some(messages) = v.get_mut("messages").and_then(Value::as_array_mut) else { return };
+    for block in messages
+        .iter_mut()
+        .filter_map(|m| m.get_mut("content").and_then(Value::as_array_mut))
+        .flatten()
+    {
+        let Some(obj) = block.as_object_mut() else { continue };
+        let Some(Value::Array(atts)) = obj.remove("attachments") else { continue };
+        let text = obj.get("content").cloned().unwrap_or(Value::String(String::new()));
+        let mut parts = vec![serde_json::json!({"type": "text", "text": text})];
+        for a in atts {
+            let media = a.get("media_type").cloned().unwrap_or_default();
+            let kind = if media == "application/pdf" { "document" } else { "image" };
+            parts.push(serde_json::json!({
+                "type": kind,
+                "source": {"type": "base64", "media_type": media, "data": a.get("data").cloned().unwrap_or_default()}
+            }));
+        }
+        obj.insert("content".to_owned(), Value::Array(parts));
+    }
 }
 
 fn add_cache_breakpoints(v: &mut Value) {
@@ -632,6 +658,30 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Mutex;
+
+    #[test]
+    fn attachments_become_content_blocks() {
+        let messages = vec![Message {
+            role: crate::types::Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t".into(),
+                content: "img attached".into(),
+                is_error: false,
+                attachments: vec![
+                    crate::types::Attachment { media_type: "image/png".into(), data: "AAA=".into() },
+                    crate::types::Attachment { media_type: "application/pdf".into(), data: "BBB=".into() },
+                ],
+            }],
+        }];
+        let body = RequestBody { model: "m", max_tokens: 1, system: "", messages: &messages, tools: &[], stream: true };
+        let v = request_json(&body, false).unwrap();
+        let c = &v["messages"][0]["content"][0];
+        assert!(c.get("attachments").is_none());
+        assert_eq!(c["content"][0], json!({"type": "text", "text": "img attached"}));
+        assert_eq!(c["content"][1]["type"], "image");
+        assert_eq!(c["content"][1]["source"]["data"], "AAA=");
+        assert_eq!(c["content"][2]["type"], "document");
+    }
 
     #[test]
     fn credentials_never_mix_sources() {

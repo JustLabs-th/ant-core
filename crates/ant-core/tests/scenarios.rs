@@ -127,6 +127,7 @@ fn tool_results(model: &ScriptedClient) -> Vec<(String, String, bool)> {
                 tool_use_id,
                 content,
                 is_error,
+                ..
             } => Some((tool_use_id.clone(), content.clone(), *is_error)),
             _ => None,
         })
@@ -479,4 +480,40 @@ async fn skill_is_listed_and_loaded_on_demand() {
     assert!(agent.system_prompt().contains("- lint: Run the linters."));
     let (lint, is_error) = result_for(&model, "s3");
     assert!(!is_error && lint.contains("cargo clippy"), "{lint}");
+}
+
+/// A read-only subagent searches with its own context and only its report
+/// comes back; it cannot write even when asked to.
+#[tokio::test]
+async fn subagent_reports_back_without_flooding_context() {
+    let dir = project();
+    let root = root(&dir);
+    // One scripted model serves both agents, in call order.
+    let model = Arc::new(ScriptedClient::new([
+        calls(vec![tool("t1", "task", json!({
+            "description": "find add",
+            "prompt": "Find where add() is defined and report the file."
+        }))]),
+        // subagent: search, try to write (no such tool), then report
+        calls(vec![tool("g1", "grep", json!({"pattern": "fn add"}))]),
+        calls(vec![tool("w1", "write_file", json!({"path": "x.txt", "content": "no"}))]),
+        text_response("add() is defined in src/lib.rs line 1."),
+        // parent
+        text_response("It's in src/lib.rs."),
+    ]));
+    let user = ScriptedUser::answering([]);
+    let mut agent = agent(&root, model.clone(), user.clone());
+    agent.enable_subagents();
+
+    let r = run(&mut agent, "where is add?").await;
+    r.result.unwrap();
+    let (report, is_error) = result_for(&model, "t1");
+    assert!(!is_error, "{report}");
+    assert!(report.contains("src/lib.rs line 1") && report.contains("3 steps"), "{report}");
+    assert!(!root.join("x.txt").exists(), "a read-only subagent must not write");
+    assert!(user.asked().is_empty());
+    // The parent's last request holds the report, not the subagent's grep output.
+    let parent_last = model.requests().pop().unwrap();
+    let sent = serde_json::to_string(&parent_last).unwrap();
+    assert!(!sent.contains("g1"), "subagent tool calls leaked into the parent context");
 }

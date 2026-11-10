@@ -79,12 +79,25 @@ pub fn estimate_block(block: &ContentBlock) -> u64 {
             ContentBlock::ToolUse { name, input, .. } => {
                 estimate_text(name) + estimate_text(&input.to_string())
             }
-            ContentBlock::ToolResult { content, .. } => estimate_text(content),
+            ContentBlock::ToolResult { content, attachments, .. } => {
+                estimate_text(content) + attachments.iter().map(estimate_attachment).sum::<u64>()
+            }
             ContentBlock::Thinking { thinking, signature } => {
                 estimate_text(thinking) + estimate_text(signature)
             }
             ContentBlock::RedactedThinking { data } => estimate_text(data),
         }
+}
+
+/// Images cost about 1.6k tokens; a PDF about 1.5k per page, guessed from
+/// its size (~50 KB per page).
+fn estimate_attachment(a: &crate::types::Attachment) -> u64 {
+    if a.is_pdf() {
+        let bytes = a.data.len() as u64 * 3 / 4;
+        (bytes / 50_000 + 1) * 1_500
+    } else {
+        1_600
+    }
 }
 
 pub fn estimate_messages(messages: &[Message]) -> u64 {
@@ -147,15 +160,16 @@ pub(crate) fn prune_tool_results(
         if freed >= to_free || seen >= prunable {
             break;
         }
-        let ContentBlock::ToolResult { content, .. } = block else {
+        let ContentBlock::ToolResult { content, attachments, .. } = block else {
             continue;
         };
         seen += 1;
-        let cost = estimate_text(content);
-        if content == PRUNED_PLACEHOLDER || cost <= placeholder_cost {
+        let cost = estimate_text(content) + attachments.iter().map(estimate_attachment).sum::<u64>();
+        if (content == PRUNED_PLACEHOLDER && attachments.is_empty()) || cost <= placeholder_cost {
             continue;
         }
         *content = PRUNED_PLACEHOLDER.to_owned();
+        attachments.clear();
         freed += cost - placeholder_cost;
         pruned += 1;
     }
@@ -253,6 +267,7 @@ mod tests {
                     tool_use_id: id.into(),
                     content: "ok".into(),
                     is_error,
+                    attachments: Vec::new(),
                 }],
             },
         ]
@@ -294,6 +309,7 @@ mod tests {
                 tool_use_id: "t".into(),
                 content: content.into(),
                 is_error: false,
+                attachments: Vec::new(),
             }],
         }
     }

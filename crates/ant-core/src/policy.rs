@@ -25,6 +25,8 @@ pub enum Operation {
     Read(PathBuf),
     Write(PathBuf),
     Execute(String),
+    /// A network request to this host (lowercase, no port).
+    Fetch(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +53,8 @@ pub enum Grant {
     ReadUnder(PathBuf),
     /// Commands matching this pattern (`*` is a wildcard).
     Command(String),
+    /// Requests to this host and its subdomains.
+    Domain(String),
 }
 
 impl Grant {
@@ -59,6 +63,7 @@ impl Grant {
             Self::WriteInWorkspace => "all file edits inside the workspace".to_owned(),
             Self::ReadUnder(dir) => format!("reads under {}", display_path(dir)),
             Self::Command(p) => format!("commands matching `{p}`"),
+            Self::Domain(d) => format!("web requests to {d}"),
         }
     }
 }
@@ -76,6 +81,7 @@ enum Matcher {
     Shell(Regex),
     Read(GlobMatcher),
     Write(GlobMatcher),
+    Fetch(String),
 }
 
 /// One `allow` / `deny` rule such as `shell(cargo *)` or `write(src/**)`.
@@ -95,7 +101,9 @@ impl Rule {
         let (kind, pattern) = raw
             .strip_suffix(')')
             .and_then(|r| r.split_once('('))
-            .ok_or_else(|| invalid("expected `shell(<command>)`, `read(<glob>)` or `write(<glob>)`"))?;
+            .ok_or_else(|| {
+                invalid("expected `shell(<command>)`, `read(<glob>)`, `write(<glob>)` or `fetch(<domain>)`")
+            })?;
         let pattern = pattern.trim();
         if pattern.is_empty() {
             return Err(invalid("the pattern inside the parentheses is empty"));
@@ -112,7 +120,12 @@ impl Rule {
             "shell" => Matcher::Shell(command_regex(pattern).map_err(|e| invalid(&e.to_string()))?),
             "read" => Matcher::Read(glob(pattern)?),
             "write" => Matcher::Write(glob(pattern)?),
-            other => return Err(invalid(&format!("unknown rule kind `{other}`; use shell, read or write"))),
+            "fetch" => Matcher::Fetch(pattern.trim_start_matches("*.").to_ascii_lowercase()),
+            other => {
+                return Err(invalid(&format!(
+                    "unknown rule kind `{other}`; use shell, read, write or fetch"
+                )));
+            }
         };
         Ok(Self {
             raw: raw.to_owned(),
@@ -127,12 +140,18 @@ impl Rule {
     fn matches(&self, op: &ResolvedOp<'_>) -> bool {
         match (&self.matcher, op) {
             (Matcher::Shell(re), ResolvedOp::Execute(cmd)) => re.is_match(cmd),
+            (Matcher::Fetch(domain), ResolvedOp::Fetch(host)) => host_matches(host, domain),
             (Matcher::Read(g), ResolvedOp::Read(p)) | (Matcher::Write(g), ResolvedOp::Write(p)) => {
                 g.is_match(&p.abs) || p.rel.as_ref().is_some_and(|r| g.is_match(r))
             }
             _ => false,
         }
     }
+}
+
+/// `example.com` matches itself and its subdomains; `*` matches any host.
+fn host_matches(host: &str, domain: &str) -> bool {
+    domain == "*" || host == domain || host.ends_with(&format!(".{domain}"))
 }
 
 /// `*` matches anything; a trailing ` *` also matches nothing, so
@@ -181,6 +200,7 @@ enum ResolvedOp<'a> {
     Read(&'a ResolvedPath),
     Write(&'a ResolvedPath),
     Execute(&'a str),
+    Fetch(&'a str),
 }
 
 const SHELL_OPERATORS: &[&str] = &[";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "&"];
@@ -245,6 +265,14 @@ impl Policy {
         self.rules = rules;
     }
 
+    pub fn rules(&self) -> &PermissionRules {
+        &self.rules
+    }
+
+    pub fn auto_approve(&self) -> bool {
+        self.auto_approve
+    }
+
     /// `--yes`: approve everything that would normally ask *and* could be
     /// remembered. Secrets, outside writes and destructive commands still ask.
     pub fn set_auto_approve(&mut self, on: bool) {
@@ -285,7 +313,24 @@ impl Policy {
             Operation::Read(p) => self.check_read(self.resolve(p)),
             Operation::Write(p) => self.check_write(self.resolve(p)),
             Operation::Execute(cmd) => self.check_command(&normalize_command(cmd)),
+            Operation::Fetch(host) => self.check_fetch(&host.to_ascii_lowercase()),
         }
+    }
+
+    /// Web requests can carry data out, so each new host is confirmed.
+    fn check_fetch(&self, host: &str) -> Verdict {
+        let op = ResolvedOp::Fetch(host);
+        if let Some(v) = self.denied_by(&op) {
+            return v;
+        }
+        let granted = self
+            .grants
+            .iter()
+            .any(|g| matches!(g, Grant::Domain(d) if host_matches(host, d)));
+        if self.allowed_by_rule(&op) || granted || self.auto_approve {
+            return Verdict::Allow;
+        }
+        ask(format!("connects to {host}"), Some(Grant::Domain(host.to_owned())))
     }
 
     fn resolve(&self, path: &Path) -> ResolvedPath {
@@ -552,6 +597,25 @@ mod tests {
         assert!(err.contains("unknown rule kind `bash`"), "{err}");
         assert!(Rule::parse("shell()").is_err());
         assert!(Rule::parse("cargo build").is_err());
+    }
+
+    #[test]
+    fn fetch_asks_per_host_and_honours_rules() {
+        let (_dir, _root, mut policy) = setup();
+        let v = policy.check(&Operation::Fetch("Docs.RS".into()));
+        let Verdict::Ask(Ask { remember: Some(g), .. }) = v else { panic!("{v:?}") };
+        assert_eq!(g, Grant::Domain("docs.rs".into()));
+        policy.grant(g);
+        assert_eq!(policy.check(&Operation::Fetch("docs.rs".into())), Verdict::Allow);
+        assert_eq!(policy.check(&Operation::Fetch("api.docs.rs".into())), Verdict::Allow);
+        assert!(is_ask(&policy.check(&Operation::Fetch("evildocs.rs".into())), true));
+
+        policy.set_rules(PermissionRules {
+            allow: vec![Rule::parse("fetch(*.github.com)").unwrap()],
+            deny: vec![Rule::parse("fetch(evil.example)").unwrap()],
+        });
+        assert_eq!(policy.check(&Operation::Fetch("api.github.com".into())), Verdict::Allow);
+        assert!(matches!(policy.check(&Operation::Fetch("x.evil.example".into())), Verdict::Deny(_)));
     }
 
     #[test]
