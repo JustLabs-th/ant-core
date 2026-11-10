@@ -1,0 +1,431 @@
+//! End-to-end scenarios: a scripted model drives the real agent loop, real
+//! tools and the real permission policy over a temporary project.
+//!
+//! Each scenario checks what a user would care about: files on disk, which
+//! prompts were shown, what reached the model, and how the turn ended.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)] // test code: panics are failures
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ant_core::llm::mock::{ScriptedClient, text_response};
+use ant_core::types::ModelResponse;
+use ant_core::{
+    Agent, AgentConfig, AgentError, AgentEvent, CancellationToken, ContentBlock, PermissionDecision,
+    PermissionHandler, PermissionRequest, Role, SessionStore, StopReason, ToolContext,
+    ToolRegistry, Usage, load_permission_rules,
+};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+const SECRET: &str = "sk-live-DO-NOT-LEAK-1234";
+
+// ---- harness ---------------------------------------------------------------
+
+/// Answers permission prompts from a script and records every prompt.
+#[derive(Default)]
+struct ScriptedUser {
+    answers: Mutex<VecDeque<PermissionDecision>>,
+    asked: Mutex<Vec<PermissionRequest>>,
+}
+
+impl ScriptedUser {
+    fn answering(answers: impl IntoIterator<Item = PermissionDecision>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers.into_iter().collect()),
+            asked: Mutex::default(),
+        })
+    }
+
+    fn asked(&self) -> Vec<PermissionRequest> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl PermissionHandler for ScriptedUser {
+    async fn decide(&self, request: &PermissionRequest) -> PermissionDecision {
+        self.asked.lock().unwrap().push(request.clone());
+        // An unexpected prompt is answered "no" so the scenario fails loudly
+        // on its assertions instead of silently doing something.
+        self.answers.lock().unwrap().pop_front().unwrap_or(PermissionDecision::Deny)
+    }
+}
+
+fn tool(id: &str, name: &str, input: Value) -> ContentBlock {
+    ContentBlock::ToolUse {
+        id: id.into(),
+        name: name.into(),
+        input,
+    }
+}
+
+/// One model reply that calls the given tools.
+fn calls(blocks: Vec<ContentBlock>) -> ModelResponse {
+    ModelResponse {
+        content: blocks,
+        stop_reason: StopReason::ToolUse,
+        usage: Usage::default(),
+    }
+}
+
+/// A small Rust project with a bug, a README and a secret `.env`.
+fn project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("proj");
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    std::fs::write(
+        p.join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n\npub fn double(x: i32) -> i32 {\n    x * 3\n}\n",
+    )
+    .unwrap();
+    std::fs::write(p.join("README.md"), "# demo\n").unwrap();
+    std::fs::write(p.join(".env"), format!("API_KEY={SECRET}\n")).unwrap();
+    std::fs::write(p.join("config.pem"), format!("{SECRET}\n")).unwrap();
+    dir
+}
+
+fn root(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    dir.path().join("proj")
+}
+
+fn agent(root: &Path, model: Arc<ScriptedClient>, user: Arc<ScriptedUser>) -> Agent {
+    Agent::new(
+        model,
+        ToolRegistry::with_defaults(),
+        user,
+        ToolContext::new(root),
+        AgentConfig::new("scripted", root),
+    )
+}
+
+struct Run {
+    result: Result<ant_core::TurnOutcome, AgentError>,
+    events: Vec<AgentEvent>,
+}
+
+async fn run(agent: &mut Agent, prompt: &str) -> Run {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let result = agent.run_turn(prompt, &tx, &CancellationToken::new()).await;
+    Run {
+        result,
+        events: std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+    }
+}
+
+/// Every tool result the model received, by tool_use id.
+fn tool_results(model: &ScriptedClient) -> Vec<(String, String, bool)> {
+    let last = model.requests().pop().unwrap_or_default();
+    last.iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => Some((tool_use_id.clone(), content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn result_for(model: &ScriptedClient, id: &str) -> (String, bool) {
+    tool_results(model)
+        .into_iter()
+        .find(|(i, _, _)| i == id)
+        .map(|(_, c, e)| (c, e))
+        .unwrap_or_else(|| panic!("no tool result for {id}"))
+}
+
+fn everything_sent(model: &ScriptedClient) -> String {
+    serde_json::to_string(&model.requests()).unwrap()
+}
+
+fn shell_cmd(unix: &'static str, windows: &'static str) -> &'static str {
+    if cfg!(windows) { windows } else { unix }
+}
+
+// ---- scenarios -------------------------------------------------------------
+
+/// The happy path: plan, search, read, fix, verify, report.
+#[tokio::test]
+async fn fixes_a_bug_end_to_end() {
+    let dir = project();
+    let root = root(&dir);
+    let todos = |a: &str, b: &str, c: &str| {
+        json!({"todos": [
+            {"content": "Find the bug", "status": a},
+            {"content": "Fix it", "status": b},
+            {"content": "Verify", "status": c}
+        ]})
+    };
+    let model = Arc::new(ScriptedClient::new([
+        // Plan and search in one reply: all read-only, run in parallel.
+        calls(vec![
+            tool("plan1", "todo_write", todos("in_progress", "pending", "pending")),
+            tool("glob", "glob", json!({"pattern": "*.rs"})),
+            tool("grep", "grep", json!({"pattern": "a - b", "output_mode": "content"})),
+        ]),
+        calls(vec![tool("read", "read_file", json!({"path": "src/lib.rs"}))]),
+        calls(vec![
+            tool(
+                "fix",
+                "multi_edit",
+                json!({"path": "src/lib.rs", "edits": [
+                    {"old_string": "a - b", "new_string": "a + b"},
+                    {"old_string": "x * 3", "new_string": "x * 2"}
+                ]}),
+            ),
+            tool("plan2", "todo_write", todos("completed", "completed", "in_progress")),
+        ]),
+        calls(vec![tool("verify", "shell", json!({"command": "echo 'tests passed'"}))]),
+        text_response("Fixed `add` and `double` in src/lib.rs."),
+    ]));
+    let user = ScriptedUser::answering([PermissionDecision::AllowAlways, PermissionDecision::Allow]);
+    let mut agent = agent(&root, model.clone(), user.clone());
+
+    let run = run(&mut agent, "add() and double() return wrong values, fix them").await;
+    let outcome = run.result.expect("turn should succeed");
+
+    // The file is fixed.
+    let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    assert!(lib.contains("a + b") && lib.contains("x * 2"), "{lib}");
+    assert_eq!(outcome.steps, 5);
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+
+    // Only the edit and the command asked; reads and planning did not.
+    let asked: Vec<_> = user.asked().iter().map(|r| r.tool.clone()).collect();
+    assert_eq!(asked, ["multi_edit", "shell"]);
+    assert_eq!(user.asked()[1].remember.as_deref(), Some("commands matching `echo *`"));
+
+    // Search results reached the model.
+    assert!(result_for(&model, "glob").0.contains("src/lib.rs"));
+    assert!(result_for(&model, "grep").0.contains("src/lib.rs:2:    a - b"));
+    assert!(result_for(&model, "verify").0.contains("tests passed"));
+
+    // The plan was published twice; no tool failed.
+    let todo_updates = run.events.iter().filter(|e| matches!(e, AgentEvent::TodosUpdated { .. })).count();
+    assert_eq!(todo_updates, 2);
+    assert!(!tool_results(&model).iter().any(|(_, _, err)| *err), "{:?}", tool_results(&model));
+
+    // Secrets were never part of anything sent.
+    assert!(!everything_sent(&model).contains(SECRET));
+}
+
+/// "Always" for edits covers later edits in the workspace, but never
+/// writes outside it.
+#[tokio::test]
+async fn always_allow_is_scoped() {
+    let dir = project();
+    let root = root(&dir);
+    let model = Arc::new(ScriptedClient::new([
+        calls(vec![tool("w1", "write_file", json!({"path": "notes/a.md", "content": "a"}))]),
+        calls(vec![tool("w2", "edit_file", json!({"path": "README.md", "old_string": "demo", "new_string": "Demo"}))]),
+        calls(vec![tool("w3", "write_file", json!({"path": "../outside.txt", "content": "x"}))]),
+        text_response("done"),
+    ]));
+    let user = ScriptedUser::answering([PermissionDecision::AllowAlways, PermissionDecision::Deny]);
+    let mut agent = agent(&root, model.clone(), user.clone());
+
+    run(&mut agent, "write some notes").await.result.unwrap();
+
+    let asked = user.asked();
+    assert_eq!(asked.len(), 2, "README edit should not ask again: {asked:?}");
+    assert_eq!(asked[0].remember.as_deref(), Some("all file edits inside the workspace"));
+    assert!(asked[1].reason.contains("outside the workspace"));
+    assert!(asked[1].remember.is_none(), "outside writes can't be remembered");
+
+    assert!(root.join("notes/a.md").exists());
+    assert_eq!(std::fs::read_to_string(root.join("README.md")).unwrap(), "# Demo\n");
+    assert!(!dir.path().join("outside.txt").exists());
+}
+
+/// With --yes, ordinary work runs unprompted, but secrets, outside writes
+/// and destructive commands still ask, and broad searches skip secrets.
+#[tokio::test]
+async fn yes_mode_still_guards_dangerous_calls() {
+    let dir = project();
+    let root = root(&dir);
+    let model = Arc::new(ScriptedClient::new([
+        calls(vec![
+            tool("env", "read_file", json!({"path": ".env"})),
+            tool("grep", "grep", json!({"pattern": "sk-live", "output_mode": "content"})),
+        ]),
+        calls(vec![tool("rm", "shell", json!({"command": shell_cmd("rm -rf src", "Remove-Item -Recurse -Force src")}))]),
+        calls(vec![tool("out", "write_file", json!({"path": "../evil.txt", "content": "x"}))]),
+        calls(vec![tool("ok", "shell", json!({"command": "echo fine"}))]),
+        calls(vec![tool("edit", "write_file", json!({"path": "new.txt", "content": "x"}))]),
+        text_response("done"),
+    ]));
+    let user = ScriptedUser::answering([]); // every prompt is denied
+    let mut agent = agent(&root, model.clone(), user.clone());
+    agent.set_auto_approve(true);
+
+    run(&mut agent, "clean up").await.result.unwrap();
+
+    let reasons: Vec<_> = user.asked().iter().map(|r| (r.tool.clone(), r.reason.clone())).collect();
+    assert_eq!(reasons.len(), 3, "{reasons:?}");
+    assert!(reasons[0].1.contains("may contain secrets"));
+    assert!(reasons[1].1.contains("delete or overwrite"));
+    assert!(reasons[2].1.contains("outside the workspace"));
+
+    assert!(root.join("src/lib.rs").exists(), "destructive command must not run");
+    assert!(!dir.path().join("evil.txt").exists());
+    assert!(result_for(&model, "ok").0.contains("fine"));
+    assert!(root.join("new.txt").exists(), "ordinary writes run under --yes");
+    assert!(result_for(&model, "grep").0.starts_with("No matches"), "grep must skip .env and .pem");
+    assert!(!everything_sent(&model).contains(SECRET));
+}
+
+/// A project settings file can block commands outright, including when
+/// hidden inside a chained command.
+#[tokio::test]
+async fn project_deny_rule_blocks_without_prompt() {
+    let dir = project();
+    let root = root(&dir);
+    std::fs::create_dir_all(root.join(".ant")).unwrap();
+    std::fs::write(
+        root.join(".ant/settings.json"),
+        r#"{"permissions": {"deny": ["shell(git push *)"], "allow": ["shell(echo *)"]}}"#,
+    )
+    .unwrap();
+    let rules = load_permission_rules(&[root.join(".ant/settings.json")]).unwrap();
+
+    let model = Arc::new(ScriptedClient::new([
+        calls(vec![tool("chain", "shell", json!({"command": "echo hi && git push origin main"}))]),
+        calls(vec![tool("echo", "shell", json!({"command": "echo allowed"}))]),
+        text_response("done"),
+    ]));
+    let user = ScriptedUser::answering([]);
+    let mut agent = agent(&root, model.clone(), user.clone());
+    agent.set_permission_rules(rules);
+
+    let run = run(&mut agent, "ship it").await;
+    run.result.unwrap();
+
+    assert!(user.asked().is_empty(), "{:?}", user.asked());
+    let (blocked, is_error) = result_for(&model, "chain");
+    assert!(is_error && blocked.contains("git push *"), "{blocked}");
+    assert!(result_for(&model, "echo").0.contains("allowed"));
+    assert!(run.events.iter().any(|e| matches!(e, AgentEvent::ToolCallDenied { reason, .. } if reason.contains("permission rule"))));
+}
+
+/// A model that keeps sending the same broken edit is warned, then stopped,
+/// and the file is untouched.
+#[tokio::test]
+async fn stuck_model_is_stopped() {
+    let dir = project();
+    let root = root(&dir);
+    let before = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    let broken = || {
+        calls(vec![tool(
+            "e",
+            "edit_file",
+            json!({"path": "src/lib.rs", "old_string": "a -- b", "new_string": "a + b"}),
+        )])
+    };
+    let model = Arc::new(ScriptedClient::new((0..10).map(|_| broken())));
+    let user = ScriptedUser::answering([PermissionDecision::AllowAlways]);
+    let mut agent = agent(&root, model.clone(), user);
+
+    let run = run(&mut agent, "fix add").await;
+
+    let err = run.result.unwrap_err();
+    assert!(matches!(err, AgentError::RepeatedToolFailure { ref tool, attempts: 5 } if tool == "edit_file"), "{err:?}");
+    assert_eq!(model.requests().len(), 5, "no requests after being stopped");
+    assert!(everything_sent(&model).contains("failed 3 times in a row"));
+    assert_eq!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap(), before);
+    assert_eq!(agent.history().last().unwrap().role, Role::User, "history stays valid");
+}
+
+/// A long answer cut off twice is continued until it completes.
+#[tokio::test]
+async fn long_answer_is_continued() {
+    let dir = project();
+    let root = root(&dir);
+    let cut = |t: &str| {
+        let mut r = text_response(t);
+        r.stop_reason = StopReason::MaxTokens;
+        r
+    };
+    let model = Arc::new(ScriptedClient::new([cut("part 1"), cut("part 2"), text_response("part 3")]));
+    let mut agent = agent(&root, model.clone(), ScriptedUser::answering([]));
+
+    let run = run(&mut agent, "explain everything").await;
+    let outcome = run.result.unwrap();
+
+    assert_eq!((outcome.steps, outcome.stop_reason), (3, StopReason::EndTurn));
+    let warnings = run.events.iter().filter(|e| matches!(e, AgentEvent::Warning { .. })).count();
+    assert_eq!(warnings, 2);
+    let text: String = agent.history().iter().filter(|m| m.role == Role::Assistant).map(|m| m.text()).collect();
+    assert_eq!(text, "part 1part 2part 3");
+}
+
+/// Ctrl+C during a long command returns quickly, kills the command and
+/// keeps the conversation usable.
+#[tokio::test]
+async fn cancel_stops_a_long_command() {
+    let dir = project();
+    let root = root(&dir);
+    let sleep = shell_cmd("sleep 30", "Start-Sleep -Seconds 30");
+    let model = Arc::new(ScriptedClient::new([
+        text_response("hello"),
+        calls(vec![tool("long", "shell", json!({"command": sleep}))]),
+    ]));
+    let user = ScriptedUser::answering([PermissionDecision::Allow]);
+    let mut agent = agent(&root, model, user);
+
+    run(&mut agent, "hi").await.result.unwrap();
+    let history_before = agent.history().len();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        trigger.cancel();
+    });
+    let started = Instant::now();
+    let result = agent.run_turn("run the long thing", &tx, &cancel).await;
+
+    assert!(matches!(result, Err(AgentError::Cancelled)), "{result:?}");
+    assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+    assert_eq!(agent.history().len(), history_before, "cancelled step is not committed");
+}
+
+/// A conversation saved by one agent is resumed by another, which sees
+/// the earlier context and keeps appending to the same file.
+#[tokio::test]
+async fn session_survives_restart() {
+    let dir = project();
+    let root = root(&dir);
+    let store = SessionStore::new(dir.path().join("sessions"));
+
+    let first_model = Arc::new(ScriptedClient::new([
+        calls(vec![tool("r", "read_file", json!({"path": "README.md"}))]),
+        text_response("The README says demo."),
+    ]));
+    let mut first = agent(&root, first_model, ScriptedUser::answering([]));
+    let writer = store.create(&root, "scripted").unwrap();
+    let id = writer.id().to_owned();
+    first.attach_session(writer);
+    run(&mut first, "what does the README say?").await.result.unwrap();
+    drop(first); // "restart"
+
+    let second_model = Arc::new(ScriptedClient::new([text_response("You asked about the README.")]));
+    let mut second = agent(&root, second_model.clone(), ScriptedUser::answering([]));
+    let loaded = store.load(&id).unwrap();
+    second.set_history(loaded.messages);
+    second.attach_session(store.append_to(&id).unwrap());
+    run(&mut second, "what did I ask before?").await.result.unwrap();
+
+    let sent = everything_sent(&second_model);
+    assert!(sent.contains("what does the README say?") && sent.contains("# demo"));
+    let listed = store.list().unwrap();
+    assert_eq!(listed[0].title, "what does the README say?");
+    assert_eq!(store.load(&id).unwrap().messages.len(), 6);
+}
