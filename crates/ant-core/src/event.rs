@@ -1,0 +1,41 @@
+//! Events the agent emits while a turn runs. Front-ends (CLI, Tauri) render
+//! these; they are `Serialize` so they can cross the Tauri IPC boundary as-is.
+
+use serde::Serialize;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::types::Usage;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    /// A chunk of streamed assistant text.
+    TextDelta { text: String },
+    /// A tool call is about to run (permission may still be requested).
+    ToolCallStarted {
+        id: String,
+        name: String,
+        summary: String,
+    },
+    /// A tool call finished, successfully or not.
+    ToolCallFinished {
+        id: String,
+        name: String,
+        is_error: bool,
+        /// Short excerpt of the output for display.
+        preview: String,
+        duration_ms: u64,
+    },
+    /// The user declined to run a tool call.
+    ToolCallDenied { id: String, name: String },
+    /// Token usage of one model request.
+    StepUsage { usage: Usage },
+}
+
+pub type EventSender = UnboundedSender<AgentEvent>;
+
+/// Sends an event, ignoring a closed receiver (the front-end went away;
+/// there is nobody left to tell).
+pub(crate) fn emit(tx: &EventSender, event: AgentEvent) {
+    let _ = tx.send(event);
+}

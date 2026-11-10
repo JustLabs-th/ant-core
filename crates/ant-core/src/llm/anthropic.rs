@@ -1,0 +1,539 @@
+//! Anthropic Messages API client with streaming and retries.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::{Duration, Instant, SystemTime};
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tracing::{debug, info, instrument, warn};
+
+use super::sse::SseParser;
+use super::{ModelClient, ModelRequest, TextSink};
+use crate::error::LlmError;
+use crate::types::{ContentBlock, Message, ModelResponse, StopReason, ToolSpec, Usage};
+
+const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+const API_VERSION: &str = "2023-06-01";
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_MAX_RETRIES: u32 = 3;
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+pub struct AnthropicClient {
+    http: reqwest::Client,
+    api_key: String,
+    base_url: String,
+    max_retries: u32,
+}
+
+// Hand-written so the API key can never end up in logs.
+impl fmt::Debug for AnthropicClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnthropicClient")
+            .field("api_key", &"<redacted>")
+            .field("base_url", &self.base_url)
+            .field("max_retries", &self.max_retries)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AnthropicClient {
+    pub fn new(api_key: impl Into<String>) -> Result<Self, LlmError> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .user_agent(concat!("ant-code/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(LlmError::HttpClient)?;
+        Ok(Self {
+            http,
+            api_key: api_key.into(),
+            base_url: DEFAULT_BASE_URL.to_owned(),
+            max_retries: DEFAULT_MAX_RETRIES,
+        })
+    }
+
+    /// Reads `ANTHROPIC_API_KEY` and optional `ANTHROPIC_BASE_URL`.
+    pub fn from_env() -> Result<Self, LlmError> {
+        let key = std::env::var("ANTHROPIC_API_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+            .ok_or(LlmError::MissingApiKey)?;
+        let mut client = Self::new(key.trim())?;
+        if let Some(url) = std::env::var("ANTHROPIC_BASE_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+        {
+            client = client.with_base_url(url);
+        }
+        Ok(client)
+    }
+
+    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = url.into().trim().trim_end_matches('/').to_owned();
+        self
+    }
+
+    pub fn with_max_retries(mut self, retries: u32) -> Self {
+        self.max_retries = retries;
+        self
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}/v1/messages", self.base_url)
+    }
+
+    /// Sends the request, retrying transient failures, and returns the
+    /// response once the stream has been opened successfully.
+    async fn open_stream(&self, body: &RequestBody<'_>) -> Result<reqwest::Response, LlmError> {
+        let url = self.endpoint();
+        let mut attempt = 0;
+        loop {
+            let sent = self
+                .http
+                .post(&url)
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", API_VERSION)
+                .json(body)
+                .send()
+                .await;
+
+            let (err, retry_after) = match sent {
+                Ok(resp) if resp.status().is_success() => return Ok(resp),
+                Ok(resp) => api_error(resp).await,
+                Err(source) => (
+                    LlmError::Network {
+                        url: url.clone(),
+                        source,
+                    },
+                    None,
+                ),
+            };
+
+            if attempt >= self.max_retries || !err.is_retryable() {
+                return Err(err);
+            }
+            let delay = retry_after.unwrap_or_else(|| backoff(attempt));
+            attempt += 1;
+            warn!(
+                attempt,
+                max_retries = self.max_retries,
+                delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                error = %crate::error::error_chain(&err),
+                "retrying API request"
+            );
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
+#[async_trait]
+impl ModelClient for AnthropicClient {
+    #[instrument(skip_all, fields(model = request.model, messages = request.messages.len()))]
+    async fn send(
+        &self,
+        request: &ModelRequest<'_>,
+        on_text: TextSink<'_>,
+    ) -> Result<ModelResponse, LlmError> {
+        let body = RequestBody {
+            model: request.model,
+            max_tokens: request.max_tokens,
+            system: request.system,
+            messages: request.messages,
+            tools: request.tools,
+            stream: true,
+        };
+        let started = Instant::now();
+        let resp = self.open_stream(&body).await?;
+        let request_id = header_str(&resp, "request-id");
+        debug!(request_id = request_id.as_deref(), "stream opened");
+
+        let mut stream = resp.bytes_stream();
+        let mut parser = SseParser::default();
+        let mut acc = Accumulator::default();
+
+        while let Some(chunk) = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| LlmError::StreamTimeout {
+                secs: STREAM_IDLE_TIMEOUT.as_secs(),
+            })?
+        {
+            let chunk = chunk.map_err(|source| LlmError::Network {
+                url: self.endpoint(),
+                source,
+            })?;
+            for event in parser.push(&chunk) {
+                acc.apply(&event.data, on_text)?;
+            }
+        }
+        if let Some(event) = parser.finish() {
+            acc.apply(&event.data, on_text)?;
+        }
+
+        let response = acc.finish()?;
+        info!(
+            request_id = request_id.as_deref(),
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            input_tokens = response.usage.input_tokens,
+            output_tokens = response.usage.output_tokens,
+            stop_reason = ?response.stop_reason,
+            "model response complete"
+        );
+        Ok(response)
+    }
+}
+
+#[derive(Serialize)]
+struct RequestBody<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    system: &'a str,
+    messages: &'a [Message],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    tools: &'a [ToolSpec],
+    stream: bool,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorEnvelope {
+    error: ApiErrorBody,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorBody {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+}
+
+fn header_str(resp: &reqwest::Response, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+async fn api_error(resp: reqwest::Response) -> (LlmError, Option<Duration>) {
+    let status = resp.status().as_u16();
+    let request_id = header_str(&resp, "request-id");
+    let retry_after = header_str(&resp, "retry-after")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_DELAY));
+    let body = resp.text().await.unwrap_or_default();
+    let (kind, message) = match serde_json::from_str::<ApiErrorEnvelope>(&body) {
+        Ok(env) => (env.error.kind, env.error.message),
+        Err(_) if body.trim().is_empty() => ("http_error".into(), "<empty response body>".into()),
+        Err(_) => ("http_error".into(), truncate(&body, 500)),
+    };
+    (
+        LlmError::Api {
+            status,
+            kind,
+            message,
+            request_id,
+        },
+        retry_after,
+    )
+}
+
+/// Exponential backoff (0.5s, 1s, 2s, ... capped at 8s) with a little jitter.
+fn backoff(attempt: u32) -> Duration {
+    let base = 500u64.saturating_mul(1 << attempt.min(4));
+    let jitter = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_millis()) % 250);
+    Duration::from_millis(base + jitter)
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_owned(),
+    }
+}
+
+// ---- stream decoding -------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StreamEvent {
+    MessageStart {
+        message: MessageStartBody,
+    },
+    ContentBlockStart {
+        index: usize,
+        content_block: StartBlock,
+    },
+    ContentBlockDelta {
+        index: usize,
+        delta: Delta,
+    },
+    ContentBlockStop {},
+    MessageDelta {
+        delta: MessageDeltaBody,
+        #[serde(default)]
+        usage: Option<OutputUsage>,
+    },
+    MessageStop,
+    Ping,
+    Error {
+        error: ApiErrorBody,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct MessageStartBody {
+    #[serde(default)]
+    usage: Usage,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StartBlock {
+    Text {
+        #[serde(default)]
+        text: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Delta {
+    #[serde(rename = "text_delta")]
+    Text { text: String },
+    #[serde(rename = "input_json_delta")]
+    InputJson { partial_json: String },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct MessageDeltaBody {
+    #[serde(default)]
+    stop_reason: Option<StopReason>,
+}
+
+#[derive(Deserialize)]
+struct OutputUsage {
+    #[serde(default)]
+    output_tokens: u64,
+}
+
+enum PartialBlock {
+    Text(String),
+    ToolUse {
+        id: String,
+        name: String,
+        json: String,
+    },
+    Ignored,
+}
+
+/// Rebuilds a complete response from stream events.
+#[derive(Default)]
+struct Accumulator {
+    blocks: BTreeMap<usize, PartialBlock>,
+    stop_reason: Option<StopReason>,
+    usage: Usage,
+    finished: bool,
+}
+
+impl Accumulator {
+    fn apply(&mut self, data: &str, on_text: TextSink<'_>) -> Result<(), LlmError> {
+        let event: StreamEvent = serde_json::from_str(data).map_err(|source| LlmError::Decode {
+            what: "stream event",
+            source,
+        })?;
+        match event {
+            StreamEvent::MessageStart { message } => self.usage = message.usage,
+            StreamEvent::ContentBlockStart {
+                index,
+                content_block,
+            } => {
+                let block = match content_block {
+                    StartBlock::Text { text } => {
+                        if !text.is_empty() {
+                            on_text(&text);
+                        }
+                        PartialBlock::Text(text)
+                    }
+                    StartBlock::ToolUse { id, name } => PartialBlock::ToolUse {
+                        id,
+                        name,
+                        json: String::new(),
+                    },
+                    StartBlock::Other => PartialBlock::Ignored,
+                };
+                self.blocks.insert(index, block);
+            }
+            StreamEvent::ContentBlockDelta { index, delta } => {
+                match (self.blocks.get_mut(&index), delta) {
+                    (Some(PartialBlock::Text(buf)), Delta::Text { text }) => {
+                        on_text(&text);
+                        buf.push_str(&text);
+                    }
+                    (Some(PartialBlock::ToolUse { json, .. }), Delta::InputJson { partial_json }) => {
+                        json.push_str(&partial_json);
+                    }
+                    (None, _) => warn!(index, "delta for a content block that never started"),
+                    _ => {}
+                }
+            }
+            StreamEvent::MessageDelta { delta, usage } => {
+                if let Some(reason) = delta.stop_reason {
+                    self.stop_reason = Some(reason);
+                }
+                if let Some(u) = usage {
+                    self.usage.output_tokens = u.output_tokens;
+                }
+            }
+            StreamEvent::MessageStop => self.finished = true,
+            StreamEvent::Error { error } => {
+                return Err(LlmError::StreamApi {
+                    kind: error.kind,
+                    message: error.message,
+                });
+            }
+            StreamEvent::ContentBlockStop {} | StreamEvent::Ping | StreamEvent::Unknown => {}
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<ModelResponse, LlmError> {
+        if !self.finished {
+            return Err(LlmError::StreamIncomplete);
+        }
+        let mut content = Vec::with_capacity(self.blocks.len());
+        for block in self.blocks.into_values() {
+            match block {
+                PartialBlock::Text(text) if !text.is_empty() => {
+                    content.push(ContentBlock::Text { text });
+                }
+                PartialBlock::ToolUse { id, name, json } => {
+                    let input = if json.trim().is_empty() {
+                        Value::Object(serde_json::Map::new())
+                    } else {
+                        serde_json::from_str(&json).map_err(|source| LlmError::Decode {
+                            what: "tool input JSON",
+                            source,
+                        })?
+                    };
+                    content.push(ContentBlock::ToolUse { id, name, input });
+                }
+                PartialBlock::Text(_) | PartialBlock::Ignored => {}
+            }
+        }
+        Ok(ModelResponse {
+            content,
+            stop_reason: self.stop_reason.unwrap_or(StopReason::Unknown),
+            usage: self.usage,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    fn run(events: &[Value]) -> (Result<ModelResponse, LlmError>, String) {
+        let streamed = Mutex::new(String::new());
+        let sink = |t: &str| streamed.lock().unwrap().push_str(t);
+        let mut acc = Accumulator::default();
+        for e in events {
+            if let Err(err) = acc.apply(&e.to_string(), &sink) {
+                return (Err(err), streamed.into_inner().unwrap());
+            }
+        }
+        (acc.finish(), streamed.into_inner().unwrap())
+    }
+
+    #[test]
+    fn assembles_text_and_split_tool_json() {
+        let (resp, streamed) = run(&[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"read_file","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"pa"}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"th\":\"a.rs\"}"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}),
+            json!({"type":"message_stop"}),
+        ]);
+        let resp = resp.unwrap();
+        assert_eq!(streamed, "Hello");
+        assert_eq!(resp.stop_reason, StopReason::ToolUse);
+        assert_eq!(resp.usage.input_tokens, 10);
+        assert_eq!(resp.usage.output_tokens, 42);
+        assert_eq!(
+            resp.content,
+            vec![
+                ContentBlock::Text { text: "Hello".into() },
+                ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "read_file".into(),
+                    input: json!({"path": "a.rs"})
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_tool_input_becomes_empty_object() {
+        let (resp, _) = run(&[
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"x"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ]);
+        let resp = resp.unwrap();
+        assert!(matches!(&resp.content[0], ContentBlock::ToolUse { input, .. } if input == &json!({})));
+    }
+
+    #[test]
+    fn unknown_events_and_blocks_are_ignored() {
+        let (resp, _) = run(&[
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}),
+            json!({"type":"some_future_event"}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_stop"}),
+        ]);
+        assert!(resp.unwrap().content.is_empty());
+    }
+
+    #[test]
+    fn stream_error_event_is_reported() {
+        let (resp, _) = run(&[
+            json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+        ]);
+        let err = resp.unwrap_err();
+        assert!(matches!(err, LlmError::StreamApi { ref kind, .. } if kind == "overloaded_error"));
+        assert!(err.is_retryable());
+    }
+
+    #[test]
+    fn missing_message_stop_is_incomplete() {
+        let (resp, _) = run(&[json!({"type":"ping"})]);
+        assert!(matches!(resp, Err(LlmError::StreamIncomplete)));
+    }
+
+    #[test]
+    fn debug_output_redacts_key() {
+        let client = AnthropicClient::new("sk-ant-secret").unwrap();
+        assert!(!format!("{client:?}").contains("secret"));
+    }
+}

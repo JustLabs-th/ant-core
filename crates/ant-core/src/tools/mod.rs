@@ -1,0 +1,200 @@
+//! Tool trait, registry and shared helpers.
+
+mod edit_file;
+mod read_file;
+mod shell;
+mod write_file;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+pub use edit_file::EditFile;
+pub use read_file::ReadFile;
+pub use shell::{SHELL_NAME, Shell};
+pub use write_file::WriteFile;
+
+use crate::error::ToolError;
+use crate::types::ToolSpec;
+
+/// Environment a tool runs in.
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    /// Directory relative paths and commands are resolved against.
+    pub cwd: PathBuf,
+}
+
+impl ToolContext {
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self { cwd: cwd.into() }
+    }
+
+    pub fn resolve(&self, path: &str) -> PathBuf {
+        let p = Path::new(path);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.cwd.join(p)
+        }
+    }
+}
+
+#[async_trait]
+pub trait Tool: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn description(&self) -> &'static str;
+    /// JSON Schema of the input object.
+    fn input_schema(&self) -> Value;
+    /// Whether the user must approve each call.
+    fn needs_permission(&self) -> bool {
+        true
+    }
+    /// One-line description of a call, shown in logs and permission prompts.
+    fn summarize(&self, input: &Value) -> String;
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError>;
+}
+
+/// Tools available to the agent, kept in name order so the tool list sent to
+/// the model is stable between requests (good for prompt caching).
+#[derive(Default, Clone)]
+pub struct ToolRegistry {
+    tools: BTreeMap<&'static str, Arc<dyn Tool>>,
+}
+
+impl fmt::Debug for ToolRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.tools.keys()).finish()
+    }
+}
+
+impl ToolRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The built-in tools: read_file, write_file, edit_file, shell.
+    pub fn with_defaults() -> Self {
+        let mut r = Self::new();
+        r.register(ReadFile);
+        r.register(WriteFile);
+        r.register(EditFile);
+        r.register(Shell);
+        r
+    }
+
+    pub fn register(&mut self, tool: impl Tool + 'static) {
+        self.tools.insert(tool.name(), Arc::new(tool));
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools.get(name).cloned()
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.tools.keys().copied()
+    }
+
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        self.tools
+            .values()
+            .map(|t| ToolSpec {
+                name: t.name().to_owned(),
+                description: t.description().to_owned(),
+                input_schema: t.input_schema(),
+            })
+            .collect()
+    }
+}
+
+/// JSON Schema for `T`, without the meta fields the API does not need.
+pub fn schema_for<T: JsonSchema>() -> Value {
+    let mut v = serde_json::to_value(schemars::schema_for!(T))
+        .unwrap_or_else(|_| serde_json::json!({ "type": "object" }));
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("$schema");
+        obj.remove("title");
+    }
+    v
+}
+
+/// Deserializes tool input, turning serde's message into a model-readable error.
+pub fn parse_input<T: DeserializeOwned>(tool: &'static str, input: Value) -> Result<T, ToolError> {
+    serde_json::from_value(input).map_err(|e| ToolError::InvalidInput {
+        tool,
+        message: e.to_string(),
+    })
+}
+
+pub(crate) fn str_field<'a>(input: &'a Value, key: &str) -> &'a str {
+    input.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Cuts `s` to at most `max` characters (on a char boundary).
+pub(crate) fn truncate_chars(s: &str, max: usize) -> &str {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// Keeps the head and tail of long output, which is where errors usually are.
+pub(crate) fn truncate_output(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_owned();
+    }
+    let half = max_chars / 2;
+    let head_end = s.char_indices().nth(half).map_or(s.len(), |(i, _)| i);
+    let tail_start = s.char_indices().nth(total - half).map_or(s.len(), |(i, _)| i);
+    format!(
+        "{}\n\n... [{} characters truncated] ...\n\n{}",
+        &s[..head_end],
+        total - 2 * half,
+        &s[tail_start..]
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_lists_tools_in_name_order() {
+        let r = ToolRegistry::with_defaults();
+        let names: Vec<_> = r.names().collect();
+        assert_eq!(names, ["edit_file", "read_file", "shell", "write_file"]);
+        for spec in r.specs() {
+            assert_eq!(spec.input_schema["type"], "object", "{}", spec.name);
+            assert!(spec.input_schema.get("$schema").is_none());
+        }
+    }
+
+    #[test]
+    fn truncate_output_keeps_head_and_tail() {
+        let s = "a".repeat(50) + &"b".repeat(50);
+        let out = truncate_output(&s, 20);
+        assert!(out.starts_with("aaaaaaaaaa\n"));
+        assert!(out.ends_with("\nbbbbbbbbbb"));
+        assert!(out.contains("[80 characters truncated]"));
+    }
+
+    #[test]
+    fn invalid_input_names_the_tool() {
+        #[derive(serde::Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct In {
+            path: String,
+        }
+        let err = parse_input::<In>("read_file", serde_json::json!({})).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid input for tool `read_file`: missing field `path`"
+        );
+    }
+}
