@@ -1,5 +1,6 @@
 //! Interactive loop: read a prompt, drive the agent, render events.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use ant_core::{
     Agent, AgentConfig, AgentError, AnthropicClient, CancellationToken, ContextLimits,
-    HookSettings, Hooks, PermissionMode, expand_mentions, MediaSettings, MediaSupport, SkillLibrary, SkillSet, WebSearch, load_settings, skill_prompt,
+    HookSettings, Hooks, McpManager, McpServerConfig, PermissionMode, expand_mentions, MediaSettings, MediaSupport, SkillLibrary, SkillSet, WebSearch, load_settings, skill_prompt,
     PROJECT_FILE, PermissionDecision, PermissionHandler, PermissionRequest, Question, SessionStore,
     ToolContext, ToolRegistry, TurnOutcome, error_chain, load_context_files,
 };
@@ -34,6 +35,7 @@ const HELP: &str = "\
 /cost           tokens used in this conversation, and the cost if pricing is set
 @path           in a message, attaches that file (text, image or PDF)
 /rewind [n]     list turns that can be undone, or undo turn n and later
+/mcp            list MCP servers and their tools
 /skills         list installed skills (/skills reload re-reads them)
 /<skill> [text] run a skill directly
 /exit           quit
@@ -134,6 +136,25 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     }
     let hook_count = hook_settings.pre_tool.len() + hook_settings.post_tool.len();
 
+    let mut mcp_configs = settings.mcp_servers.clone();
+    if !settings.project_mcp_servers.is_empty()
+        && approve_project_mcp(&home, &cwd, &settings.project_mcp_servers, &mut stdin).await
+    {
+        // A project server replaces a user server with the same name.
+        mcp_configs.extend(settings.project_mcp_servers.clone());
+    }
+    let mcp = if mcp_configs.is_empty() {
+        McpManager::default()
+    } else {
+        McpManager::connect(&mcp_configs, &cwd).await
+    };
+    for (name, reason) in &mcp.failures {
+        eprintln!("warning: MCP server `{name}` is not available: {reason}");
+    }
+    for tool in mcp.tools() {
+        agent.register_tool(tool);
+    }
+
     agent.set_permission_rules(rules);
     agent.set_auto_approve(args.yes);
     agent.set_mode(mode);
@@ -187,6 +208,9 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     println!("skills: {} (see /skills)", skills.snapshot().skills.len());
     if agent.mode() != PermissionMode::Default {
         println!("mode: {}", agent.mode().as_str());
+    }
+    for server in &mcp.servers {
+        println!("mcp: {} ({} tools)", server.name, server.tools.len());
     }
     if hook_count > 0 {
         println!("hooks: {hook_count}");
@@ -300,6 +324,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
                 ui::print_skills(&set);
             }
             "/skills" => ui::print_skills(&skills.snapshot()),
+            "/mcp" => ui::print_mcp(&mcp),
             c if c.starts_with('/') && expand_skill(&skills.snapshot(), input).is_none() => {
                 println!("unknown command {c}; type /help or /skills");
             }
@@ -327,15 +352,36 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// Asks a yes/no question. No answer (EOF) means no.
+async fn confirm(question: &str, stdin: &mut StdinLines) -> bool {
+    loop {
+        print!("{question} [y]es / [n]o: ");
+        let _ = std::io::stdout().flush();
+        let answer = match stdin.next_line().await {
+            Ok(Some(line)) => line.trim_start_matches('\u{feff}').trim().to_ascii_lowercase(),
+            Ok(None) | Err(_) => {
+                println!("\nno answer; taken as no");
+                return false;
+            }
+        };
+        match answer.as_str() {
+            "y" | "yes" => return true,
+            "n" | "no" => return false,
+            _ => println!("please answer y or n"),
+        }
+    }
+}
+
 /// Shows a project's hooks and asks whether to run them. The answer is
-/// remembered until the hooks change. No answer (EOF) means no.
+/// remembered until the hooks change.
 async fn approve_project_hooks(
     home: &Path,
     cwd: &Path,
     hooks: &HookSettings,
     stdin: &mut StdinLines,
 ) -> bool {
-    if crate::trust::is_trusted(home, cwd, hooks) {
+    use crate::trust::Kind;
+    if crate::trust::is_trusted(home, Kind::Hooks, cwd, hooks) {
         return true;
     }
     println!("This project's .ant/settings.json defines hooks: commands that run on your computer");
@@ -345,30 +391,41 @@ async fn approve_project_hooks(
             println!("  {label} {}: {}", h.matcher.as_deref().unwrap_or("every tool"), h.command);
         }
     }
-    loop {
-        print!("run these hooks? [y]es / [n]o: ");
-        let _ = std::io::stdout().flush();
-        let answer = match stdin.next_line().await {
-            Ok(Some(line)) => line.trim_start_matches('\u{feff}').trim().to_ascii_lowercase(),
-            Ok(None) | Err(_) => {
-                println!("\nno answer; project hooks are off for this run");
-                return false;
-            }
-        };
-        match answer.as_str() {
-            "y" | "yes" => {
-                if let Err(err) = crate::trust::remember(home, cwd, hooks) {
-                    eprintln!("warning: could not remember this choice: {err}");
-                }
-                return true;
-            }
-            "n" | "no" => {
-                println!("project hooks are off for this run");
-                return false;
-            }
-            _ => println!("please answer y or n"),
-        }
+    if !confirm("run these hooks?", stdin).await {
+        println!("project hooks are off for this run");
+        return false;
     }
+    if let Err(err) = crate::trust::remember(home, Kind::Hooks, cwd, hooks) {
+        eprintln!("warning: could not remember this choice: {err}");
+    }
+    true
+}
+
+/// Shows a project's MCP servers and asks whether to start them. The
+/// answer is remembered until the list changes.
+async fn approve_project_mcp(
+    home: &Path,
+    cwd: &Path,
+    servers: &BTreeMap<String, McpServerConfig>,
+    stdin: &mut StdinLines,
+) -> bool {
+    use crate::trust::Kind;
+    if crate::trust::is_trusted(home, Kind::McpServers, cwd, servers) {
+        return true;
+    }
+    println!("This project's .ant/settings.json defines MCP servers: programs or services that give");
+    println!("the agent extra tools. Only allow them if you trust this project.");
+    for (name, config) in servers {
+        println!("  {name}: {}", config.describe());
+    }
+    if !confirm("use these MCP servers?", stdin).await {
+        println!("project MCP servers are off for this run");
+        return false;
+    }
+    if let Err(err) = crate::trust::remember(home, Kind::McpServers, cwd, servers) {
+        eprintln!("warning: could not remember this choice: {err}");
+    }
+    true
 }
 
 /// `/name args` for an installed skill becomes a prompt carrying the

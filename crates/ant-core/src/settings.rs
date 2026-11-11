@@ -42,6 +42,8 @@ pub enum SettingsError {
         path.display()
     )]
     ApiInProject { path: PathBuf, section: &'static str },
+    #[error("settings file `{}`: {message}", path.display())]
+    Mcp { path: PathBuf, message: String },
     #[error("settings file `{}` has a bad hook: {message}", path.display())]
     Hook { path: PathBuf, message: String },
 }
@@ -155,6 +157,11 @@ pub struct Settings {
     pub thinking_budget: Option<u32>,
     /// Permission mode to start in.
     pub mode: Option<crate::policy::PermissionMode>,
+    /// MCP servers from the user's own settings.
+    pub mcp_servers: std::collections::BTreeMap<String, crate::mcp::McpServerConfig>,
+    /// MCP servers from the project's settings. Starting them runs commands
+    /// chosen by the repository: ask the user first.
+    pub project_mcp_servers: std::collections::BTreeMap<String, crate::mcp::McpServerConfig>,
     /// Hooks from the user's own settings. Safe to run.
     pub hooks: HookSettings,
     /// Hooks from the project's settings. They run arbitrary commands
@@ -175,6 +182,8 @@ struct SettingsFile {
     web_search: Option<WebSearchSettings>,
     media: Option<MediaSettings>,
     hooks: Option<HookSettings>,
+    #[serde(default)]
+    mcp_servers: std::collections::BTreeMap<String, crate::mcp::McpServerConfig>,
     pricing: Option<Pricing>,
     thinking_budget: Option<u32>,
     mode: Option<crate::policy::PermissionMode>,
@@ -249,6 +258,15 @@ fn merge(settings: &mut Settings, path: &Path, is_user: bool) -> Result<(), Sett
     settings.pricing = file.pricing.or(settings.pricing);
     settings.thinking_budget = file.thinking_budget.or(settings.thinking_budget);
     settings.mode = file.mode.or(settings.mode);
+    for (name, config) in file.mcp_servers {
+        crate::mcp::validate_server_name(&name)
+            .map_err(|message| SettingsError::Mcp { path: path.to_owned(), message })?;
+        if is_user {
+            settings.mcp_servers.insert(name, config);
+        } else {
+            settings.project_mcp_servers.insert(name, config);
+        }
+    }
     if let Some(hooks) = file.hooks {
         hooks
             .validate()
@@ -331,6 +349,17 @@ mod tests {
         };
         let cost = s.pricing.unwrap().cost(&usage);
         assert!((cost - (1.0 + 2.0 + 0.2)).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn mcp_servers_are_split_by_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write(dir.path(), "u.json", r#"{"mcp_servers":{"mine":{"command":"srv"}}}"#);
+        let project = write(dir.path(), "p.json", r#"{"mcp_servers":{"theirs":{"url":"https://x/mcp"}}}"#);
+        let s = load_settings(Some(&user), Some(&project)).unwrap();
+        assert!(s.mcp_servers.contains_key("mine") && s.project_mcp_servers.contains_key("theirs"));
+        let bad = write(dir.path(), "b.json", r#"{"mcp_servers":{"a__b":{"command":"x"}}}"#);
+        assert!(matches!(load_settings(Some(&bad), None).unwrap_err(), SettingsError::Mcp { .. }));
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod error;
 pub mod event;
 pub mod hooks;
 pub mod llm;
+pub mod mcp;
 pub mod mentions;
 pub mod permission;
 pub mod policy;
@@ -30,6 +31,7 @@ pub use llm::{AnthropicClient, CredentialSource, Credentials, ModelClient, resol
 pub use permission::{
     PermissionDecision, PermissionHandler, PermissionRequest, Question, QuestionOption,
 };
+pub use mcp::{McpError, McpManager, McpServerConfig, McpServerStatus, McpTool};
 pub use mentions::{Expanded, expand_mentions};
 pub use policy::{PermissionMode, PermissionRules};
 pub use skills::{

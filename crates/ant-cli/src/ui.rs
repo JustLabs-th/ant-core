@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ant_core::{
-    AgentError, AgentEvent, CheckpointInfo, ContextUsage, Pricing, Usage, RewindReport, LlmError, SessionSummary, SkillSet, StopReason, TodoStatus,
+    AgentError, AgentEvent, CheckpointInfo, ContextUsage, McpManager, Pricing, Usage, RewindReport, LlmError, SessionSummary, SkillSet, StopReason, TodoStatus,
     TurnOutcome,
 };
 
@@ -321,6 +321,26 @@ pub fn print_cost(u: &Usage, pricing: Option<&Pricing>) {
             "cost: unknown. Add your provider's prices per million tokens to ~/.ant/settings.json, e.g. \
              \"pricing\": {{\"input\": 3.0, \"output\": 15.0, \"cache_read\": 0.3}}"
         ),
+    }
+}
+
+pub fn print_mcp(mcp: &McpManager) {
+    let s = style();
+    if mcp.servers.is_empty() && mcp.failures.is_empty() {
+        println!(
+            "no MCP servers. Add them to ~/.ant/settings.json, e.g. \
+             \"mcp_servers\": {{\"files\": {{\"command\": \"npx\", \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \".\"]}}}}"
+        );
+        return;
+    }
+    for server in &mcp.servers {
+        println!("{}{}{}  {}({} tools){}", s.bold, server.name, s.reset, s.dim, server.tools.len(), s.reset);
+        for tool in &server.tools {
+            println!("  {tool}");
+        }
+    }
+    for (name, reason) in &mcp.failures {
+        println!("{}{name}{}  {}not available:{} {reason}", s.bold, s.reset, s.red, s.reset);
     }
 }
 

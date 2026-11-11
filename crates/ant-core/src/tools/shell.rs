@@ -60,7 +60,7 @@ impl Shell {
 }
 
 /// Credentials for the agent itself; commands the model runs never see them.
-const HIDDEN_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "BRAVE_API_KEY"];
+pub(crate) const HIDDEN_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "BRAVE_API_KEY"];
 
 pub(crate) fn command_for(script: &str) -> Command {
     let mut c = base_command(script);

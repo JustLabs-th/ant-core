@@ -27,6 +27,9 @@ pub enum Operation {
     Execute(String),
     /// A network request to this host (lowercase, no port).
     Fetch(String),
+    /// A call to an MCP server's tool, by its full name
+    /// (`mcp__<server>__<tool>`).
+    Mcp(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +58,8 @@ pub enum Grant {
     Command(String),
     /// Requests to this host and its subdomains.
     Domain(String),
+    /// This MCP tool (full name).
+    McpTool(String),
 }
 
 impl Grant {
@@ -64,6 +69,7 @@ impl Grant {
             Self::ReadUnder(dir) => format!("reads under {}", display_path(dir)),
             Self::Command(p) => format!("commands matching `{p}`"),
             Self::Domain(d) => format!("web requests to {d}"),
+            Self::McpTool(t) => format!("the tool `{t}`"),
         }
     }
 }
@@ -82,6 +88,8 @@ enum Matcher {
     Read(GlobMatcher),
     Write(GlobMatcher),
     Fetch(String),
+    /// A server name (all its tools), `server__tool`, or `*`.
+    Mcp(String),
 }
 
 /// One `allow` / `deny` rule such as `shell(cargo *)` or `write(src/**)`.
@@ -102,7 +110,7 @@ impl Rule {
             .strip_suffix(')')
             .and_then(|r| r.split_once('('))
             .ok_or_else(|| {
-                invalid("expected `shell(<command>)`, `read(<glob>)`, `write(<glob>)` or `fetch(<domain>)`")
+                invalid("expected `shell(<command>)`, `read(<glob>)`, `write(<glob>)`, `fetch(<domain>)` or `mcp(<server>)`")
             })?;
         let pattern = pattern.trim();
         if pattern.is_empty() {
@@ -121,9 +129,10 @@ impl Rule {
             "read" => Matcher::Read(glob(pattern)?),
             "write" => Matcher::Write(glob(pattern)?),
             "fetch" => Matcher::Fetch(pattern.trim_start_matches("*.").to_ascii_lowercase()),
+            "mcp" => Matcher::Mcp(pattern.trim_start_matches("mcp__").to_owned()),
             other => {
                 return Err(invalid(&format!(
-                    "unknown rule kind `{other}`; use shell, read, write or fetch"
+                    "unknown rule kind `{other}`; use shell, read, write, fetch or mcp"
                 )));
             }
         };
@@ -141,12 +150,20 @@ impl Rule {
         match (&self.matcher, op) {
             (Matcher::Shell(re), ResolvedOp::Execute(cmd)) => re.is_match(cmd),
             (Matcher::Fetch(domain), ResolvedOp::Fetch(host)) => host_matches(host, domain),
+            (Matcher::Mcp(pattern), ResolvedOp::Mcp(tool)) => mcp_matches(tool, pattern),
             (Matcher::Read(g), ResolvedOp::Read(p)) | (Matcher::Write(g), ResolvedOp::Write(p)) => {
                 g.is_match(&p.abs) || p.rel.as_ref().is_some_and(|r| g.is_match(r))
             }
             _ => false,
         }
     }
+}
+
+/// `server` matches every tool of that server, `server__tool` one tool,
+/// `*` everything. `tool` is the full `mcp__server__tool` name.
+fn mcp_matches(tool: &str, pattern: &str) -> bool {
+    let rest = tool.strip_prefix("mcp__").unwrap_or(tool);
+    pattern == "*" || rest == pattern || rest.strip_prefix(pattern).is_some_and(|r| r.starts_with("__"))
 }
 
 /// `example.com` matches itself and its subdomains; `*` matches any host.
@@ -201,6 +218,7 @@ enum ResolvedOp<'a> {
     Write(&'a ResolvedPath),
     Execute(&'a str),
     Fetch(&'a str),
+    Mcp(&'a str),
 }
 
 const SHELL_OPERATORS: &[&str] = &[";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "&"];
@@ -352,9 +370,11 @@ impl Policy {
     }
 
     pub fn check(&self, op: &Operation) -> Verdict {
-        if self.mode == PermissionMode::Plan && matches!(op, Operation::Write(_) | Operation::Execute(_)) {
+        if self.mode == PermissionMode::Plan
+            && matches!(op, Operation::Write(_) | Operation::Execute(_) | Operation::Mcp(_))
+        {
             return Verdict::Deny(
-                "plan mode is on: files can't be changed and commands can't be run. Finish \
+                "plan mode is on: files can't be changed, and commands and external tools can't be run. Finish \
                  investigating, then present your plan and wait for the user to approve it"
                     .to_owned(),
             );
@@ -364,7 +384,22 @@ impl Policy {
             Operation::Write(p) => self.check_write(self.resolve(p)),
             Operation::Execute(cmd) => self.check_command(&normalize_command(cmd)),
             Operation::Fetch(host) => self.check_fetch(&host.to_ascii_lowercase()),
+            Operation::Mcp(tool) => self.check_mcp(tool),
         }
+    }
+
+    /// What an MCP tool does is decided by its server, so each tool is
+    /// confirmed until the user allows it for the session or by rule.
+    fn check_mcp(&self, tool: &str) -> Verdict {
+        let op = ResolvedOp::Mcp(tool);
+        if let Some(v) = self.denied_by(&op) {
+            return v;
+        }
+        let granted = self.grants.iter().any(|g| matches!(g, Grant::McpTool(t) if t == tool));
+        if self.allowed_by_rule(&op) || granted || self.auto_approve {
+            return Verdict::Allow;
+        }
+        ask("runs a tool from an MCP server".to_owned(), Some(Grant::McpTool(tool.to_owned())))
     }
 
     /// Web requests can carry data out, so each new host is confirmed.
@@ -688,6 +723,30 @@ mod tests {
         assert_eq!(policy.check(&read), Verdict::Allow);
         assert_eq!(PermissionMode::parse("Accept-Edits"), Some(PermissionMode::AcceptEdits));
         assert_eq!(PermissionMode::parse("nope"), None);
+    }
+
+    #[test]
+    fn mcp_tools_ask_by_name_and_follow_rules() {
+        let (_dir, _root, mut policy) = setup();
+        let call = |t: &str| Operation::Mcp(t.to_owned());
+        let v = policy.check(&call("mcp__files__read"));
+        let Verdict::Ask(Ask { remember: Some(g), .. }) = v else { panic!("{v:?}") };
+        policy.grant(g);
+        assert_eq!(policy.check(&call("mcp__files__read")), Verdict::Allow);
+        assert!(is_ask(&policy.check(&call("mcp__files__write")), true), "other tools still ask");
+
+        policy.set_rules(PermissionRules {
+            allow: vec![Rule::parse("mcp(docs)").unwrap(), Rule::parse("mcp(git__status)").unwrap()],
+            deny: vec![Rule::parse("mcp(files__delete)").unwrap()],
+        });
+        assert_eq!(policy.check(&call("mcp__docs__search")), Verdict::Allow);
+        assert_eq!(policy.check(&call("mcp__git__status")), Verdict::Allow);
+        assert!(is_ask(&policy.check(&call("mcp__git__push")), true));
+        assert!(is_ask(&policy.check(&call("mcp__docs2__search")), true), "`docs` must not match `docs2`");
+        assert!(matches!(policy.check(&call("mcp__files__delete")), Verdict::Deny(_)));
+
+        policy.set_mode(PermissionMode::Plan);
+        assert!(matches!(policy.check(&call("mcp__docs__search")), Verdict::Deny(_)));
     }
 
     #[test]

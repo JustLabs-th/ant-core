@@ -2,7 +2,7 @@
 
 mod anthropic;
 pub mod mock;
-mod sse;
+pub(crate) mod sse;
 
 use async_trait::async_trait;
 
