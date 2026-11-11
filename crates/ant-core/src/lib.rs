@@ -11,6 +11,7 @@ pub mod custom;
 pub mod error;
 pub mod event;
 pub mod hooks;
+pub mod keychain;
 pub mod llm;
 pub mod mcp;
 pub mod mentions;

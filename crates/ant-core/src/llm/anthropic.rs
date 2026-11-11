@@ -81,7 +81,7 @@ impl AnthropicClient {
     /// Builds a client from user settings, falling back to the shell.
     /// See [`resolve_credentials`] for the rules.
     pub fn from_settings(api: &ApiSettings) -> Result<(Self, Credentials), LlmError> {
-        let creds = resolve_credentials(api, |k| std::env::var(k).ok())?;
+        let creds = resolve_credentials(api, crate::keychain::stored_api_key(), |k| std::env::var(k).ok())?;
         let mut client = Self::new(&creds.api_key)?;
         if let Some(url) = &creds.base_url {
             client = client.with_base_url(url);
@@ -232,6 +232,11 @@ impl Credentials {
     pub(crate) fn api_key(&self) -> &str {
         &self.api_key
     }
+
+    /// For a server that takes no key.
+    pub(crate) fn keyless(base_url: String) -> Self {
+        Self { api_key: String::new(), base_url: Some(base_url), source: CredentialSource::None, ignored_env_base_url: false }
+    }
 }
 
 impl fmt::Debug for Credentials {
@@ -248,28 +253,36 @@ impl fmt::Debug for Credentials {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialSource {
     Settings,
+    /// The operating system's credential store (see [`crate::keychain`]).
+    Keychain,
     Environment,
+    /// No key: a local OpenAI-compatible server (Ollama, LM Studio) that needs none.
+    None,
 }
 
 /// The key and base URL always come from the same place, so a stray
 /// `ANTHROPIC_BASE_URL` in the shell can never send a key from settings to
 /// another server:
 /// - `api.api_key` in settings → use it with `api.base_url` (or the default).
+/// - otherwise a key in the credential store (`stored`) → the same, with
+///   `api.base_url` from settings.
 /// - otherwise `ANTHROPIC_API_KEY` → use it with `ANTHROPIC_BASE_URL`
 ///   (or `api.base_url`, or the default).
 pub fn resolve_credentials(
     api: &ApiSettings,
+    stored: Option<String>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Credentials, LlmError> {
     let nonempty = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let env_url = nonempty(env("ANTHROPIC_BASE_URL"));
-    if let Some(key) = nonempty(api.api_key.clone()) {
+    let from_settings = nonempty(api.api_key.clone()).map(|k| (k, CredentialSource::Settings));
+    if let Some((key, source)) = from_settings.or_else(|| nonempty(stored).map(|k| (k, CredentialSource::Keychain))) {
         let base_url = nonempty(api.base_url.clone());
         let ignored = env_url.is_some() && env_url != base_url;
         return Ok(Credentials {
             api_key: key,
             base_url,
-            source: CredentialSource::Settings,
+            source,
             ignored_env_base_url: ignored,
         });
     }
@@ -729,15 +742,20 @@ mod tests {
             _ => None,
         };
         let from_settings = ApiSettings { api_key: Some("set-key".into()), base_url: None, ..ApiSettings::default() };
-        let c = resolve_credentials(&from_settings, env).unwrap();
+        let c = resolve_credentials(&from_settings, Some("stored".into()), env).unwrap();
         assert_eq!((c.api_key.as_str(), c.base_url.as_deref(), c.source), ("set-key", None, CredentialSource::Settings));
         assert!(c.ignored_env_base_url);
         assert!(!format!("{c:?}").contains("set-key"));
 
-        let c = resolve_credentials(&ApiSettings::default(), env).unwrap();
+        // A stored key beats the shell, and keeps the base URL from settings.
+        let stored = resolve_credentials(&ApiSettings::default(), Some("stored".into()), env).unwrap();
+        assert_eq!((stored.api_key.as_str(), stored.base_url.as_deref(), stored.source), ("stored", None, CredentialSource::Keychain));
+        assert!(stored.ignored_env_base_url);
+
+        let c = resolve_credentials(&ApiSettings::default(), None, env).unwrap();
         assert_eq!((c.api_key.as_str(), c.base_url.as_deref()), ("env-key", Some("https://shell")));
 
-        let none = resolve_credentials(&ApiSettings::default(), |_| None);
+        let none = resolve_credentials(&ApiSettings::default(), None, |_| None);
         assert!(matches!(none, Err(LlmError::MissingApiKey)));
     }
 

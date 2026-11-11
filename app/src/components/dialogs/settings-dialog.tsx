@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
-import { Info, Monitor, Moon, Palette, Search, Sun, type LucideIcon } from 'lucide-react';
+import { Cpu, Info, Monitor, Moon, Palette, Search, Sun, type LucideIcon } from 'lucide-react';
+import { ModelSettingsPanel } from '@/components/dialogs/model-settings';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -12,8 +13,8 @@ interface SettingsDialogProps {
   onSetTheme: (theme: ThemeMode) => void;
   /** The ant engine's version number, when known. */
   engineVersion?: string;
-  /** The gateway sign-in changed, so the engine has to restart to pick it up. */
-  onGatewayChanged?: () => void;
+  /** The model settings changed, so the engine has to restart to pick them up. */
+  onEngineChanged?: () => void;
 }
 
 function SettingRow({ label, description, children }: { label: string; description?: string; children: ReactNode }) {
@@ -35,12 +36,18 @@ interface Section {
   render: (
     props: Pick<
       SettingsDialogProps,
-      'theme' | 'onSetTheme' | 'engineVersion' | 'onGatewayChanged'
+      'theme' | 'onSetTheme' | 'engineVersion' | 'onEngineChanged'
     >,
   ) => ReactNode;
 }
 
 const sections: Section[] = [
+  {
+    id: 'model',
+    label: 'Model & API',
+    icon: Cpu,
+    render: ({ onEngineChanged }) => <ModelSettingsPanel onSaved={onEngineChanged} />,
+  },
   {
     id: 'appearance',
     label: 'Appearance',
@@ -93,7 +100,7 @@ export function SettingsDialog({
   theme,
   onSetTheme,
   engineVersion,
-  onGatewayChanged,
+  onEngineChanged,
 }: SettingsDialogProps) {
   const [query, setQuery] = useState('');
   const [activeId, setActiveId] = useState(sections[0].id);
@@ -144,7 +151,7 @@ export function SettingsDialog({
           </nav>
           <div className="min-w-0 flex-1 overflow-y-auto p-6">
             <h2 className="mb-2 text-base font-semibold">{active.label}</h2>
-            {active.render({ theme, onSetTheme, engineVersion, onGatewayChanged })}
+            {active.render({ theme, onSetTheme, engineVersion, onEngineChanged })}
           </div>
         </div>
       </DialogContent>

@@ -5,6 +5,7 @@ mod changes;
 mod engine;
 mod files;
 mod git_tool;
+mod settings_ui;
 mod skills;
 
 use tauri::Manager;
@@ -24,6 +25,12 @@ fn main() {
             skills::skill_save,
             files::open_local_file,
             changes::git_changes,
+            settings_ui::settings_get,
+            settings_ui::settings_put,
+            settings_ui::settings_test,
+            settings_ui::api_key_save,
+            settings_ui::api_key_remove,
+            settings_ui::models_list,
         ])
         .build(tauri::generate_context!())
         .expect("could not start Ant Code")

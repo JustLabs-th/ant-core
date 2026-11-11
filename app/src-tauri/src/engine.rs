@@ -171,7 +171,12 @@ pub async fn codex_connect(bridge: State<'_, Bridge>) -> Result<Value, String> {
     let settings = load_settings_files(Some(&home.join("settings.json")), &[])
         .map_err(|e| format!("~/.ant/settings.json: {}", error_chain(&e)))?;
     // Fail early with a readable message if the API is not set up.
-    client_from_settings(&settings.api).map_err(|e| error_chain(&e))?;
+    client_from_settings(&settings.api).map_err(|e| match e {
+        ant_core::LlmError::MissingApiKey | ant_core::LlmError::MissingBaseUrl => {
+            format!("{} — open Settings › Model & API to set it up", error_chain(&e))
+        }
+        other => error_chain(&other),
+    })?;
     // Only the user's own MCP servers: project ones need an approval this page can't ask for yet.
     let mcp = if settings.mcp_servers.is_empty() {
         McpManager::default()

@@ -16,7 +16,7 @@ use thiserror::Error;
 /// Errors from talking to the model API.
 #[derive(Debug, Error)]
 pub enum LlmError {
-    #[error("no API key found (not in settings.json `api.api_key`, nor ANTHROPIC_API_KEY)")]
+    #[error("no API key found (not in settings.json `api.api_key`, the system credential store, nor ANTHROPIC_API_KEY)")]
     MissingApiKey,
 
     #[error("`api.provider` is `openai` but no `api.base_url` is set")]

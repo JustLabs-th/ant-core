@@ -23,7 +23,15 @@ pub fn client_from_settings(api: &ApiSettings) -> Result<(Arc<dyn ModelClient>, 
             Ok((Arc::new(client), creds))
         }
         ApiProvider::Openai => {
-            let creds = resolve_credentials(api, |k| std::env::var(k).ok())?;
+            let creds = match resolve_credentials(api, crate::keychain::stored_api_key(), |k| std::env::var(k).ok()) {
+                Ok(c) => c,
+                // Local servers (Ollama, LM Studio) need no key: go without one.
+                Err(LlmError::MissingApiKey) => {
+                    let base = api.base_url.clone().filter(|u| !u.trim().is_empty()).ok_or(LlmError::MissingBaseUrl)?;
+                    Credentials::keyless(base)
+                }
+                Err(e) => return Err(e),
+            };
             let base = creds.base_url.clone().ok_or(LlmError::MissingBaseUrl)?;
             Ok((Arc::new(OpenAiClient::new(creds.api_key(), &base)?), creds))
         }
