@@ -1,0 +1,32 @@
+[package]
+name = "ant-app"
+description = "Desktop app for Ant Code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ant-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+ant-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+url = "2"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Workspace lints forbid unsafe code, which Tauri's generated code needs; this
+# crate keeps clippy's defaults instead.

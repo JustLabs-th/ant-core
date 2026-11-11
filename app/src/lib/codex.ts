@@ -1,0 +1,655 @@
+import { useSyncExternalStore } from 'react';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { Message } from '@/components/chat/chat-view';
+import type { ConfirmationRequest } from '@/components/chat/confirmation';
+import type { PlanData } from '@/components/chat/plan';
+import { derivePlan } from '@/lib/work-plan';
+import type { ModelInfo, Effort } from '@/lib/models';
+
+export interface EngineInfo { connectionId: number; binary: string; cwd: string; server: { userAgent?: string } }
+export interface McpServer {
+  name: string;
+  /** notStarted, starting, connected, authenticationRequired, failed, cancelled or disabled. */
+  status: string;
+  /** unknown, unsupported, notLoggedIn, bearerToken or oAuth. */
+  auth: string;
+  origin?: string;
+  toolCount: number;
+  error?: string;
+}
+interface RawMcpServer { name: string; runtimeStatus?: string | null; authStatus: string; httpOrigin?: string | null; tools?: Record<string, unknown>; toolsError?: string | null }
+/** What happened when the turn's changes were saved to the company Git server. */
+export interface PublishNote { status: 'saved' | 'open' | 'skipped' | 'error'; message: string; url?: string }
+export interface Connector { id: string; name: string; description?: string; logoUrl?: string; connected: boolean; enabled: boolean }
+interface RawApp { id: string; name: string; description?: string | null; logoUrl?: string | null; isAccessible: boolean; isEnabled: boolean }
+export interface CodexThread { id: string; name?: string | null; preview: string; cwd: string; updatedAt?: number; turns?: WireTurn[] }
+interface Input { type: string; text?: string; url?: string; path?: string }
+interface Item {
+  id: string; type: string; text?: string; content?: Input[]; summary?: string[];
+  command?: string; aggregatedOutput?: string; status?: string; exitCode?: number | null;
+  changes?: { path: string; diff: string }[];
+  server?: string; tool?: string; error?: { message: string }; result?: unknown;
+  action?: { type: string; url?: string; query?: string; queries?: string[] };
+}
+interface WireTurn {
+  id: string; status: string; items: Item[]; error?: { message: string } | null;
+  startedAt?: number | null; completedAt?: number | null; durationMs?: number | null;
+}
+/** Tokens, as the engine counts them for one model call or a whole thread. */
+export interface TokenBreakdown { total: number; input: number; cached: number; output: number; reasoning: number }
+interface RawBreakdown { totalTokens?: number; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; reasoningOutputTokens?: number }
+/** What a chat has used so far: all of it (`total`), its latest model call (`last`, about the size of the context) and the model's window. */
+export interface ThreadUsage {
+  total: TokenBreakdown; last: TokenBreakdown; window: number | null;
+  /** The chat was just compacted: `last` is the size before it. The engine reports the new size with the next request. */
+  stale?: boolean;
+}
+interface Turn extends WireTurn {
+  plan?: PlanData; approvals?: ConfirmationRequest[]; publish?: PublishNote;
+  /** Milliseconds since 1970 when the turn started and ended (the clock of this computer when the engine gives none). */
+  startedMs?: number; endedMs?: number;
+  /** The thread's token total when this turn began; the turn's own use is the growth since. */
+  base?: TokenBreakdown; tokens?: TokenBreakdown;
+}
+
+const zero: TokenBreakdown = { total: 0, input: 0, cached: 0, output: 0, reasoning: 0 };
+const num = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+function breakdown(raw?: RawBreakdown | null): TokenBreakdown {
+  return { total: num(raw?.totalTokens), input: num(raw?.inputTokens), cached: num(raw?.cachedInputTokens), output: num(raw?.outputTokens), reasoning: num(raw?.reasoningOutputTokens) };
+}
+const minus = (a: TokenBreakdown, b: TokenBreakdown): TokenBreakdown => ({
+  total: Math.max(0, a.total - b.total), input: Math.max(0, a.input - b.input), cached: Math.max(0, a.cached - b.cached),
+  output: Math.max(0, a.output - b.output), reasoning: Math.max(0, a.reasoning - b.reasoning),
+});
+
+const TOOL_LABELS: Record<string, string> = {
+  'ant-deploy_project': 'Deploying the project',
+  'ant-new_nextjs_project': 'Creating the project',
+  'ant-upgrade_project': 'Upgrading the project',
+  'ant-check_packages': 'Checking packages',
+};
+function toolLabel(tool?: string) {
+  if (!tool) return 'Using a tool';
+  if (TOOL_LABELS[tool]) return TOOL_LABELS[tool];
+  if (tool.startsWith('Coolify-')) return 'Contacting Coolify';
+  if (tool.startsWith('Homarr-')) return 'Updating the dashboard';
+  return `Using tool ${tool}`;
+}
+/** How long a finished turn took: the engine's figure, else from its start and end times (this chat's clock or a loaded turn's). */
+// (a compaction turn is timed the same way)
+function elapsed(turn: Turn): number | undefined {
+  if (typeof turn.durationMs === 'number') return turn.durationMs;
+  if (turn.startedMs !== undefined && turn.endedMs !== undefined) return turn.endedMs - turn.startedMs;
+  if (typeof turn.startedAt === 'number' && typeof turn.completedAt === 'number') return (turn.completedAt - turn.startedAt) * 1000;
+  return undefined;
+}
+
+/** What the agent is doing right now, in words, from the newest item of the turn. */
+function statusText(turn: Turn): string {
+  if (turn.approvals?.some(a => a.state === 'requested')) return 'Waiting for your approval';
+  const item = [...turn.items].reverse().find(entry => entry.type !== 'userMessage');
+  if (!item) return 'Starting';
+  // An item that has finished means the model is thinking about what to do next.
+  if (item.status && !isActive(item.status) && item.type !== 'agentMessage' && item.type !== 'reasoning') return 'Thinking';
+  // A compaction has no status of its own: it is running until it has a completion time.
+  if (item.type === 'contextCompaction') return 'Compacting context';
+  switch (item.type) {
+    case 'reasoning': return 'Thinking';
+    case 'agentMessage': return 'Writing the reply';
+    case 'commandExecution': return 'Running a command';
+    case 'fileChange': return 'Editing files';
+    case 'webSearch': return 'Searching';
+    case 'contextCompaction': return 'Compacting context';
+    case 'dynamicToolCall':
+    case 'mcpToolCall': return toolLabel(item.tool);
+    default: return 'Working';
+  }
+}
+interface RpcMessage {
+  id?: string | number; method: string;
+  params: {
+    threadId?: string; turnId?: string; itemId?: string; delta?: string; summaryIndex?: number;
+    item?: Item; turn?: WireTurn; thread?: CodexThread; error?: { message: string }; willRetry?: boolean;
+    tokenUsage?: { total?: RawBreakdown; last?: RawBreakdown; modelContextWindow?: number | null };
+    explanation?: string; plan?: { step: string; status: string }[];
+    command?: string; reason?: string; cwd?: string; kind?: string; requestId?: string | number;
+  };
+}
+interface Envelope { connectionId: number; message: RpcMessage }
+interface LiveModel {
+  id: string; model: string; displayName: string; isDefault: boolean;
+  defaultReasoningEffort: string; supportedReasoningEfforts: { reasoningEffort: string }[];
+}
+interface Snapshot {
+  status: 'browser' | 'connecting' | 'ready' | 'error';
+  info: EngineInfo | null; error: string; account: string;
+  models: ModelInfo[]; defaultModel: string;
+  threads: Record<string, CodexThread>; messages: Record<string, Message[]>;
+  running: Record<string, string>; loading: Record<string, boolean>;
+  /** Tokens each chat has used, from the engine's reports (empty until the first model call). */
+  usage: Record<string, ThreadUsage>;
+}
+
+export function samePath(left: string, right: string) {
+  const normalize = (path: string) => {
+    const value = path.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '');
+    return /^[a-z]:/i.test(value) ? value.toLowerCase() : value;
+  };
+  return normalize(left) === normalize(right);
+}
+
+const rpc = <T>(method: string, params: unknown = {}) => invoke<T>('codex_request', { method, params });
+const isActive = (status: string) => status === 'inProgress';
+const failed = (status?: string) => ['failed', 'declined', 'interrupted'].includes(status || '');
+
+/** Render only model-provided reasoning summaries, never raw reasoning content. */
+function renderTurns(turns: Turn[]): Message[] {
+  return turns.flatMap(turn => {
+    const users: Message[] = turn.items.filter(item => item.type === 'userMessage').map(item => {
+      const content = item.content || [];
+      return {
+        id: item.id, role: 'user', text: content.find(input => input.type === 'text')?.text || '',
+        files: content.slice(1).map(input => input.type === 'text' ? input.text?.match(/^Attached file: (.+)\n/)?.[1] : 'Image').filter((name): name is string => !!name),
+      };
+    });
+    const reasoning = turn.items.filter(item => item.type === 'reasoning');
+    const runs = turn.items.filter(item => item.type === 'commandExecution' || item.type === 'fileChange').map(item => ({
+      id: item.id,
+      title: item.type === 'commandExecution' ? item.command || 'Command' : `File changes: ${(item.changes || []).map(change => change.path).join(', ')}`,
+      code: item.type === 'commandExecution' ? item.command : (item.changes || []).map(change => `--- ${change.path}\n${change.diff}`).join('\n\n'),
+      output: item.aggregatedOutput || (item.exitCode != null ? `Exit code: ${item.exitCode}` : undefined),
+      state: isActive(item.status || '') && isActive(turn.status) ? 'running' as const : failed(item.status) || (item.exitCode != null && item.exitCode !== 0) ? 'error' as const : 'completed' as const,
+      collapsed: true,
+      files: item.type === 'fileChange' ? item.changes : undefined,
+    }));
+    const steps = turn.items.filter(item => ['mcpToolCall', 'webSearch', 'dynamicToolCall', 'collabAgentToolCall'].includes(item.type)).map(item => ({
+      id: item.id,
+      title: item.type === 'webSearch' ? `Web: ${item.action?.query || item.action?.queries?.join(', ') || item.action?.url || 'Search'}` : [item.server, item.tool || item.type].filter(Boolean).join(' / '),
+      status: isActive(item.status || '') && isActive(turn.status) ? 'running' as const : failed(item.status) ? 'error' as const : undefined,
+      output: item.error?.message,
+    }));
+    const sources = turn.items.filter(item => item.type === 'webSearch' && item.action?.url).map(item => ({ url: item.action!.url! }));
+    const compaction = turn.items.some(item => item.type === 'contextCompaction');
+    const assistant: Message = {
+      id: `turn:${turn.id}`, role: 'assistant', files: [],
+      text: turn.items.filter(item => item.type === 'agentMessage').map(item => item.text || '').filter(Boolean).join('\n\n')
+        || (compaction && turn.status === 'completed' ? 'Context compacted.' : ''),
+      reasoning: reasoning.length ? { text: reasoning.flatMap(item => item.summary || []).join('\n\n'), running: isActive(turn.status) && !turn.items.some(item => item.type === 'agentMessage') } : undefined,
+      // The model's own plan when it made one; otherwise one built from what it actually did.
+      plan: turn.plan || derivePlan(turn.items, (users[users.length - 1]?.text || ''), isActive(turn.status)),
+      publish: turn.publish,
+      running: isActive(turn.status) || undefined,
+      // What the agent is doing now, how long this turn has gone on and what it has cost in tokens.
+      activity: isActive(turn.status) ? statusText(turn) : undefined,
+      startedMs: turn.startedMs,
+      elapsedMs: isActive(turn.status) ? undefined : elapsed(turn),
+      outcome: isActive(turn.status) ? undefined : turn.status === 'completed' ? 'completed' as const : turn.status === 'interrupted' ? 'interrupted' as const : 'failed' as const,
+      tokens: turn.tokens,
+      runs: runs.length ? runs : undefined,
+      steps: steps.length ? steps : undefined,
+      sources: sources.length ? sources : undefined,
+      confirmations: turn.approvals,
+      errors: turn.error ? [turn.error.message] : undefined,
+    };
+    return [...users, ...(assistant.text || compaction || reasoning.length || runs.length || steps.length || turn.plan || turn.error || turn.approvals?.length || turn.publish ? [assistant] : [])];
+  });
+}
+
+const ENGINE_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+const MAX_IMAGE_SIDE = 2048;
+
+function readDataUrl(file: Blob, name: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error(`อ่าน ${name} ไม่สำเร็จ`));
+    reader.readAsDataURL(file);
+  });
+}
+
+/** The engine only decodes PNG, JPEG, GIF and WebP. Anything else the browser can show (AVIF, BMP, SVG,
+ *  HEIC on some systems) is redrawn as PNG first, and big images are scaled down. Falls back to the original. */
+async function imageUrl(file: File): Promise<string> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, MAX_IMAGE_SIDE / Math.max(bitmap.width, bitmap.height));
+    const supported = ENGINE_IMAGE_TYPES.includes(file.type);
+    if (supported && scale === 1) { bitmap.close(); return readDataUrl(file, file.name); }
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    canvas.getContext('2d')?.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    return canvas.toDataURL('image/png');
+  } catch {
+    return readDataUrl(file, file.name);
+  }
+}
+
+async function inputs(text: string, files: File[]): Promise<Input[]> {
+  const result: Input[] = [{ type: 'text', text }];
+  for (const file of files) {
+    if (file.size > 10 * 1024 * 1024) throw new Error(`${file.name}: รองรับไฟล์ขนาดไม่เกิน 10 MB`);
+    if (file.type.startsWith('image/')) {
+      result.push({ type: 'image', url: await imageUrl(file) });
+    } else {
+      let content: string;
+      try { content = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()); }
+      catch { throw new Error(`${file.name}: รอบนี้รองรับไฟล์ข้อความ UTF-8 และรูปภาพ`); }
+      if (content.includes('\0')) throw new Error(`${file.name}: ไม่รองรับไฟล์ binary`);
+      result.push({ type: 'text', text: `Attached file: ${file.name}\n\n${content}` });
+    }
+  }
+  return result;
+}
+
+class CodexClient {
+  private snapshot: Snapshot = { status: isTauri() ? 'connecting' : 'browser', info: null, error: '', account: '', models: [], defaultModel: '', threads: {}, messages: {}, running: {}, loading: {}, usage: {} };
+  private listeners = new Set<() => void>();
+  private unlisten: UnlistenFn[] = [];
+  private connecting: Promise<EngineInfo> | null = null;
+  /** Chats from another provider: shown for reading, with the reason they cannot be continued. */
+  private readOnly = new Map<string, string>();
+  private turns = new Map<string, Turn[]>();
+  private loaded = new Set<string>();
+  private resuming = new Map<string, Promise<void>>();
+  private starting = new Map<string, Promise<{ turn: WireTurn }>>();
+  private buffered = new Map<string, RpcMessage[]>();
+  private approvals = new Map<string, RpcMessage>();
+  private dirty = new Set<string>();
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
+  getSnapshot = () => this.snapshot;
+  private update(change: Partial<Snapshot>) {
+    this.snapshot = { ...this.snapshot, ...change };
+    this.listeners.forEach(listener => listener());
+  }
+  report = (error: unknown) => this.update({ error: String(error) });
+  clearError = () => this.update({ error: '' });
+
+  private publish(threadId: string) {
+    this.dirty.add(threadId);
+    if (this.flushTimer) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      const messages = { ...this.snapshot.messages };
+      for (const id of this.dirty) messages[id] = renderTurns(this.turns.get(id) || []);
+      this.dirty.clear();
+      this.update({ messages });
+    }, 16);
+  }
+  private turn(threadId: string, turnId: string): Turn {
+    const turns = this.turns.get(threadId) || [];
+    let turn = turns.find(item => item.id === turnId);
+    if (!turn) { turn = { id: turnId, status: 'inProgress', items: [] }; turns.push(turn); }
+    this.turns.set(threadId, turns);
+    return turn;
+  }
+  private running(threadId: string, turnId: string | null) {
+    const running = { ...this.snapshot.running };
+    if (turnId) running[threadId] = turnId;
+    else delete running[threadId];
+    this.update({ running });
+  }
+  private event = (message: RpcMessage) => {
+    const p = message.params || {};
+    if (message.method === 'thread/started' && p.thread) {
+      this.update({ threads: { ...this.snapshot.threads, [p.thread.id]: p.thread } });
+      return;
+    }
+    const threadId = p.threadId;
+    if (!threadId) return;
+    const buffer = this.buffered.get(threadId);
+    if (buffer) { buffer.push(message); return; }
+    const turnId = p.turnId || p.turn?.id || this.snapshot.running[threadId];
+    if (!turnId) return;
+    const turn = this.turn(threadId, turnId);
+    switch (message.method) {
+      case 'turn/started':
+        turn.status = 'inProgress';
+        // The engine's clock when it gives one (seconds), else this computer's.
+        turn.startedMs = typeof p.turn?.startedAt === 'number' ? p.turn.startedAt * 1000 : turn.startedMs ?? Date.now();
+        turn.base ??= this.snapshot.usage[threadId]?.total;
+        this.running(threadId, turnId);
+        break;
+      case 'thread/tokenUsage/updated': {
+        if (!p.tokenUsage) return;
+        const total = breakdown(p.tokenUsage.total);
+        const last = breakdown(p.tokenUsage.last);
+        const window = typeof p.tokenUsage.modelContextWindow === 'number' && p.tokenUsage.modelContextWindow > 0 ? p.tokenUsage.modelContextWindow : null;
+        this.update({ usage: { ...this.snapshot.usage, [threadId]: { total, last, window } } });
+        // First report of a turn whose start we did not see: what came before it is the total minus its latest call.
+        turn.base ??= minus(total, last);
+        turn.tokens = minus(total, turn.base ?? zero);
+        break;
+      }
+      case 'item/started':
+      case 'item/completed':
+        if (p.item) {
+          const index = turn.items.findIndex(item => item.id === p.item!.id);
+          if (index < 0) turn.items.push(p.item);
+          else turn.items[index] = { ...turn.items[index], ...p.item };
+        }
+        break;
+      case 'item/agentMessage/delta': {
+        let item = turn.items.find(item => item.id === p.itemId);
+        if (!item) { item = { id: p.itemId!, type: 'agentMessage', text: '' }; turn.items.push(item); }
+        item.text = (item.text || '') + (p.delta || '');
+        break;
+      }
+      case 'item/commandExecution/outputDelta': {
+        const item = turn.items.find(item => item.id === p.itemId);
+        if (item) item.aggregatedOutput = ((item.aggregatedOutput || '') + (p.delta || '')).slice(-200_000);
+        break;
+      }
+      case 'item/reasoning/summaryTextDelta': {
+        let item = turn.items.find(item => item.id === p.itemId);
+        if (!item) { item = { id: p.itemId!, type: 'reasoning', summary: [] }; turn.items.push(item); }
+        const index = p.summaryIndex || 0;
+        item.summary ||= [];
+        item.summary[index] = (item.summary[index] || '') + (p.delta || '');
+        break;
+      }
+      case 'turn/plan/updated':
+        turn.plan = { title: p.explanation || 'Plan', steps: (p.plan || []).map((step, i) => ({ id: `${turnId}:${i}`, title: step.step, status: step.status === 'completed' ? 'done' : step.status === 'inProgress' ? 'running' : 'pending' })) };
+        break;
+      case 'turn/completed':
+        turn.status = p.turn?.status || 'completed';
+        turn.error = p.turn?.error;
+        turn.endedMs = typeof p.turn?.completedAt === 'number' ? p.turn.completedAt * 1000 : Date.now();
+        turn.startedMs ??= typeof p.turn?.durationMs === 'number' ? turn.endedMs - p.turn.durationMs : undefined;
+        if (typeof p.turn?.durationMs === 'number') turn.durationMs = p.turn.durationMs;
+        turn.approvals = turn.approvals?.map(a => a.state === 'requested' ? { ...a, state: 'resolved' } : a);
+        this.running(threadId, null);
+        for (const [key, request] of this.approvals) if (request.params.threadId === threadId && request.params.turnId === turnId) this.approvals.delete(key);
+        // A finished compaction leaves the chat's size unknown until the next request reports it.
+        if (turn.status === 'completed' && turn.items.some(item => item.type === 'contextCompaction')) {
+          const current = this.snapshot.usage[threadId];
+          if (current) this.update({ usage: { ...this.snapshot.usage, [threadId]: { ...current, stale: true } } });
+        }
+        break;
+      case 'error':
+        if (p.error) { turn.error = p.error; this.report(p.error.message); }
+        if (!p.willRetry) { turn.status = 'failed'; turn.endedMs ??= Date.now(); this.running(threadId, null); }
+        break;
+      case 'serverRequest/resolved': {
+        const key = JSON.stringify(p.requestId);
+        this.approvals.delete(key);
+        turn.approvals = turn.approvals?.map(a => a.id === key && a.state === 'requested' ? { ...a, state: 'resolved' } : a);
+        break;
+      }
+      default: return;
+    }
+    this.publish(threadId);
+  };
+
+  private approval = (message: RpcMessage) => {
+    const p = message.params;
+    if (message.id == null || !p.threadId || !p.turnId) return;
+    const key = JSON.stringify(message.id);
+    this.approvals.set(key, message);
+    const turn = this.turn(p.threadId, p.turnId);
+    const item = turn.items.find(item => item.id === p.itemId);
+    const changes = item?.changes?.map(change => `--- ${change.path}\n${change.diff}`).join('\n\n');
+    const confirmation: ConfirmationRequest = {
+      id: key, command: p.command || item?.command || changes || 'File changes', state: 'requested',
+      kind: message.method === 'item/fileChange/requestApproval' ? 'files' : 'command',
+      reason: p.reason, cwd: p.cwd || this.snapshot.threads[p.threadId]?.cwd,
+    };
+    turn.approvals = [...(turn.approvals || []).filter(a => a.id !== key), confirmation];
+    this.running(p.threadId, p.turnId);
+    this.publish(p.threadId);
+  };
+
+  /** MCP servers the engine knows, with their connection and sign-in state. */
+  mcpServers = async (): Promise<McpServer[]> => {
+    await this.connect();
+    const servers: McpServer[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await rpc<{ data: RawMcpServer[]; nextCursor?: string | null }>('mcpServerStatus/list', { cursor, limit: 100, detail: 'toolsAndAuthOnly' });
+      servers.push(...page.data.map(server => ({
+        name: server.name,
+        status: server.runtimeStatus || 'notStarted',
+        auth: server.authStatus,
+        origin: server.httpOrigin || undefined,
+        toolCount: Object.keys(server.tools || {}).length,
+        error: server.toolsError || undefined,
+      })));
+      cursor = page.nextCursor || undefined;
+    } while (cursor);
+    return servers;
+  };
+
+  /** Reloads the MCP configuration so servers added or changed in the engine's config are picked up. */
+  reloadMcp = async (): Promise<void> => {
+    await this.connect();
+    await rpc('config/mcpServer/reload');
+  };
+
+  /** Connectors (apps) the engine offers; empty when the account has none. */
+  connectors = async (): Promise<Connector[]> => {
+    await this.connect();
+    const apps: Connector[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await rpc<{ data: RawApp[]; nextCursor?: string | null }>('app/list', { cursor, limit: 100 });
+      apps.push(...page.data.map(app => ({ id: app.id, name: app.name, description: app.description || undefined, logoUrl: app.logoUrl || undefined, connected: app.isAccessible, enabled: app.isEnabled })));
+      cursor = page.nextCursor || undefined;
+    } while (cursor);
+    return apps;
+  };
+
+  /** Stops the engine and starts it again, so a changed gateway sign-in takes effect. */
+  restart = async (): Promise<EngineInfo> => {
+    await invoke('codex_disconnect');
+    // The old connection is gone: forget it so connect() starts a new one instead of reusing it.
+    this.loaded.clear();
+    this.approvals.clear();
+    this.update({ status: 'connecting', info: null, running: {}, error: '' });
+    return this.connect();
+  };
+
+  connect = (): Promise<EngineInfo> => {
+    if (this.snapshot.status === 'ready' && this.snapshot.info) return Promise.resolve(this.snapshot.info);
+    if (this.connecting) return this.connecting;
+    this.connecting = this.open().finally(() => { this.connecting = null; });
+    return this.connecting;
+  };
+  private async open(): Promise<EngineInfo> {
+    if (!isTauri()) throw new Error('ant runs in the Ant Code desktop app only');
+    this.update({ status: 'connecting', error: '' });
+    try {
+      if (!this.unlisten.length) {
+        this.unlisten.push(await listen<Envelope>('codex-event', e => {
+          if (e.payload.connectionId === this.snapshot.info?.connectionId) this.event(e.payload.message);
+        }));
+        this.unlisten.push(await listen<Envelope>('codex-approval', e => {
+          if (e.payload.connectionId === this.snapshot.info?.connectionId) this.approval(e.payload.message);
+        }));
+        this.unlisten.push(await listen<Envelope>('codex-unsupported', e => {
+          if (e.payload.connectionId === this.snapshot.info?.connectionId) this.report(`Ant Code ยังไม่รองรับ ${e.payload.message.method}`);
+        }));
+        this.unlisten.push(await listen<{ connectionId: number }>('codex-disconnected', e => {
+          if (e.payload.connectionId === this.snapshot.info?.connectionId) {
+            for (const threadId of Object.keys(this.snapshot.running)) {
+              const turn = this.turn(threadId, this.snapshot.running[threadId]);
+              turn.status = 'failed'; turn.error = { message: 'ant disconnected' }; this.publish(threadId);
+            }
+            this.loaded.clear();
+            this.update({ status: 'error', running: {}, error: 'ant disconnected. กดเชื่อมต่อใหม่เพื่อทำต่อ' });
+          }
+        }));
+      }
+      const previousId = this.snapshot.info?.connectionId;
+      const info = await invoke<EngineInfo>('codex_connect');
+      this.update({ info });
+      if (previousId !== info.connectionId) { this.loaded.clear(); this.approvals.clear(); this.update({ running: {} }); }
+      const [account, catalog] = await Promise.all([
+        rpc<{ account: { email?: string; type?: string } | null }>('account/read', { refreshToken: false }),
+        this.catalog(),
+      ]);
+      this.update({ status: 'ready', account: account.account?.email || account.account?.type || 'ant settings', models: catalog.models, defaultModel: catalog.defaultModel });
+      const pending = await invoke<RpcMessage[]>('codex_pending');
+      pending.forEach(this.approval);
+      return info;
+    } catch (error) { this.update({ status: 'error', error: String(error) }); throw error; }
+  }
+
+  private async catalog() {
+    const data: LiveModel[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await rpc<{ data: LiveModel[]; nextCursor?: string | null }>('model/list', { cursor, limit: 100 });
+      data.push(...page.data); cursor = page.nextCursor || undefined;
+    } while (cursor);
+    const valid = new Set<string>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    const models: ModelInfo[] = data.map(model => ({
+      id: model.model, name: model.displayName || model.model, family: model.model.split('-').slice(0, 2).join('-').toUpperCase(),
+      defaultEffort: (valid.has(model.defaultReasoningEffort) ? model.defaultReasoningEffort : 'medium') as Effort,
+      efforts: model.supportedReasoningEfforts.map(option => option.reasoningEffort).filter(e => valid.has(e)) as Effort[],
+    }));
+    return { models, defaultModel: data.find(model => model.isDefault)?.model || models[0]?.id || '' };
+  }
+
+  loadProject = async (path: string) => {
+    if (!path) return;
+    await this.connect();
+    const threads = { ...this.snapshot.threads };
+    let cursor: string | undefined;
+    do {
+      const page = await rpc<{ data: CodexThread[]; nextCursor?: string | null }>('thread/list', { cwd: path, limit: 100, cursor, sortKey: 'updated_at' });
+      page.data.forEach(thread => { threads[thread.id] = thread; });
+      cursor = page.nextCursor || undefined;
+    } while (cursor);
+    // Merge with threads created while the history request was in flight.
+    this.update({ threads: { ...this.snapshot.threads, ...threads } });
+  };
+
+  start = async (path: string, prompt = '') => {
+    if (!path) throw new Error('เลือกโฟลเดอร์ของ project ก่อนเริ่ม session');
+    await this.connect();
+    const result = await rpc<{ thread: CodexThread }>('thread/start', {
+      cwd: path, approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: 'workspace-write',
+      ...(prompt ? { developerInstructions: prompt } : {}),
+    });
+    if (!samePath(result.thread.cwd, path)) throw new Error(`ant ใช้โฟลเดอร์ ${result.thread.cwd} ซึ่งไม่ตรงกับ ${path}; ยังไม่ได้ส่งข้อความ`);
+    this.loaded.add(result.thread.id);
+    this.turns.set(result.thread.id, []);
+    this.update({ threads: { ...this.snapshot.threads, [result.thread.id]: result.thread } });
+    return result.thread;
+  };
+
+  resume = (threadId: string): Promise<void> => {
+    const existing = this.resuming.get(threadId);
+    if (existing) return existing;
+    const result = this.resumeThread(threadId).finally(() => this.resuming.delete(threadId));
+    this.resuming.set(threadId, result);
+    return result;
+  };
+  private async resumeThread(threadId: string) {
+    await this.connect();
+    if (this.loaded.has(threadId)) return;
+    if (this.buffered.has(threadId)) return;
+    this.buffered.set(threadId, []);
+    this.update({ loading: { ...this.snapshot.loading, [threadId]: true } });
+    try {
+      let thread: CodexThread;
+      try {
+        thread = (await rpc<{ thread: CodexThread }>('thread/resume', { threadId, approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: 'workspace-write' })).thread;
+        this.readOnly.delete(threadId);
+      } catch (error) {
+        // A chat made under another provider (OpenAI vs the company gateway) cannot be continued
+        // here, but its history can still be read.
+        const message = String(error);
+        if (!/modelProviderMismatch|current provider/.test(message)) throw error;
+        thread = (await rpc<{ thread: CodexThread }>('thread/read', { threadId, includeTurns: true })).thread;
+        this.readOnly.set(threadId, message.match(/This chat uses [^,]+/)?.[0] || 'Chat นี้ใช้ provider อื่น');
+        this.turns.set(threadId, (thread.turns || []).map(turn => ({ ...turn, items: turn.items || [] })));
+        this.update({ threads: { ...this.snapshot.threads, [threadId]: thread } });
+        this.publish(threadId);
+        return;
+      }
+      this.turns.set(threadId, (thread.turns || []).map(turn => ({ ...turn, items: turn.items || [] })));
+      this.loaded.add(threadId);
+      this.update({ threads: { ...this.snapshot.threads, [threadId]: thread } });
+      const live = thread.turns?.find(turn => isActive(turn.status));
+      this.running(threadId, live?.id || null);
+      const queued = this.buffered.get(threadId) || [];
+      this.buffered.delete(threadId);
+      queued.forEach(this.event);
+      (await invoke<RpcMessage[]>('codex_pending')).filter(request => request.params.threadId === threadId).forEach(this.approval);
+      this.publish(threadId);
+    } finally {
+      this.buffered.delete(threadId);
+      this.update({ loading: { ...this.snapshot.loading, [threadId]: false } });
+    }
+  };
+
+  send = async (threadId: string, text: string, files: File[], model: string, effort: Effort) => {
+    await this.resume(threadId);
+    const readOnly = this.readOnly.get(threadId);
+    if (readOnly) throw new Error(`${readOnly} จึงส่งข้อความต่อที่นี่ไม่ได้ (ออกจากระบบ/เข้าสู่ระบบ gateway เพื่อสลับ provider) เปิดเริ่ม session ใหม่เพื่อคุยต่อ`);
+    if (this.snapshot.running[threadId]) throw new Error('Session นี้กำลังทำงานอยู่');
+    const input = await inputs(text, files);
+    this.running(threadId, 'starting');
+    try {
+      const accepted = rpc<{ turn: WireTurn }>('turn/start', {
+        threadId, input,
+        ...(this.snapshot.models.some(m => m.id === model) ? { model, effort } : {}),
+      });
+      this.starting.set(threadId, accepted);
+      const result = await accepted;
+      // The completion event may precede the response on fast turns.
+      if (this.snapshot.running[threadId]) this.running(threadId, result.turn.id);
+      const thread = this.snapshot.threads[threadId];
+      if (thread) this.update({ threads: { ...this.snapshot.threads, [threadId]: { ...thread, preview: thread.preview || text.slice(0, 80), updatedAt: Date.now() / 1000 } } });
+    } catch (error) { this.running(threadId, null); throw error; }
+    finally { this.starting.delete(threadId); }
+  };
+
+  stop = async (threadId: string) => {
+    if (this.starting.has(threadId)) await this.starting.get(threadId);
+    const turnId = this.snapshot.running[threadId];
+    if (turnId && turnId !== 'starting') await rpc('turn/interrupt', { threadId, turnId });
+  };
+  respond = async (key: string, approved: boolean) => {
+    const request = this.approvals.get(key);
+    if (!request) throw new Error('คำขออนุมัตินี้หมดอายุแล้ว');
+    await invoke('codex_respond', { id: request.id, decision: approved ? 'accept' : 'decline' });
+    this.approvals.delete(key);
+    const { threadId, turnId } = request.params;
+    const turn = this.turn(threadId!, turnId!);
+    turn.approvals = turn.approvals?.map(a => a.id === key ? { ...a, state: approved ? 'approved' : 'denied' } : a);
+    this.publish(threadId!);
+  };
+  /** Asks the engine to summarise the chat so far, to free room in the model's context. */
+  compact = async (threadId: string) => {
+    if (this.snapshot.running[threadId]) throw new Error('Wait for the session to finish before compacting its context');
+    // The engine can only compact a chat it has loaded.
+    await this.resume(threadId);
+    const readOnly = this.readOnly.get(threadId);
+    if (readOnly) throw new Error(`${readOnly}, so it cannot be compacted here`);
+    await rpc('thread/compact/start', { threadId });
+  };
+  rename = async (threadId: string, name: string) => {
+    await rpc('thread/name/set', { threadId, name });
+    const thread = this.snapshot.threads[threadId];
+    if (thread) this.update({ threads: { ...this.snapshot.threads, [threadId]: { ...thread, name } } });
+  };
+  archive = async (threadId: string) => {
+    if (this.snapshot.running[threadId]) throw new Error('หยุด session ก่อนนำออกจากรายการ');
+    await rpc('thread/archive', { threadId });
+    const threads = { ...this.snapshot.threads }; delete threads[threadId];
+    const messages = { ...this.snapshot.messages }; delete messages[threadId];
+    this.turns.delete(threadId); this.loaded.delete(threadId);
+    this.update({ threads, messages });
+  };
+  dispose = () => { this.unlisten.forEach(fn => fn()); if (this.flushTimer) clearTimeout(this.flushTimer); };
+}
+
+export const codex = new CodexClient();
+export function useCodex() { return useSyncExternalStore(codex.subscribe, codex.getSnapshot); }
+if (import.meta.hot) import.meta.hot.dispose(() => codex.dispose());
