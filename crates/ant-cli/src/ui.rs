@@ -316,7 +316,7 @@ pub fn print_cost(u: &Usage, pricing: Option<&Pricing>) {
         u.output_tokens
     );
     match pricing {
-        Some(p) => println!("cost: {} (from the prices in settings.json; subagents not included)", money(p.cost(u))),
+        Some(p) => println!("cost: {} (from the prices in settings.json, subagents included)", money(p.cost(u))),
         None => println!(
             "cost: unknown. Add your provider's prices per million tokens to ~/.ant/settings.json, e.g. \
              \"pricing\": {{\"input\": 3.0, \"output\": 15.0, \"cache_read\": 0.3}}"

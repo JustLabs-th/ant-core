@@ -52,6 +52,11 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     }
     let home = crate::paths::ant_home()?;
     let store = SessionStore::new(home.join("sessions"));
+    // Undo data of sessions untouched for a month is not worth keeping.
+    let pruned = ant_core::prune_checkpoint_dirs(&checkpoints_root(&store), std::time::Duration::from_secs(30 * 86_400));
+    if pruned > 0 {
+        tracing::info!(pruned, "removed old checkpoint folders");
+    }
 
     // Settings first: they hold deny rules and may hold the API key.
     let settings = load_settings(
@@ -443,9 +448,27 @@ fn expand_skill(skills: &SkillSet, input: &str) -> Option<Result<String>> {
 }
 
 /// Starts saving to a new session file. Failure is reported but not fatal.
+/// Checkpoints go next to the session files, one folder per session.
+fn checkpoints_root(store: &SessionStore) -> std::path::PathBuf {
+    store.dir().with_file_name("checkpoints")
+}
+
+/// Saves this session's checkpoints on disk (loading earlier ones when
+/// resuming). On failure rewind still works, until the program exits.
+fn use_checkpoint_dir(agent: &mut Agent, store: &SessionStore, id: &str) {
+    if let Err(err) = agent.set_checkpoint_dir(checkpoints_root(store).join(id)) {
+        tracing::warn!(error = %err, "checkpoints stay in memory");
+        eprintln!("warning: undo history won't survive a restart: {err}");
+    }
+}
+
 fn start_session(agent: &mut Agent, store: &SessionStore, cwd: &Path, model: &str) {
     match store.create(cwd, model) {
-        Ok(writer) => agent.attach_session(writer),
+        Ok(writer) => {
+            let id = writer.id().to_owned();
+            agent.attach_session(writer);
+            use_checkpoint_dir(agent, store, &id);
+        }
         Err(err) => {
             tracing::warn!(error = %error_chain(&err), "could not create a session file");
             eprintln!("warning: this conversation will not be saved: {}", error_chain(&err));
@@ -463,6 +486,7 @@ fn resume(agent: &mut Agent, store: &SessionStore, id: &str) -> Result<()> {
     let count = loaded.messages.len();
     agent.set_history(loaded.messages);
     agent.attach_session(writer);
+    use_checkpoint_dir(agent, store, id);
     tracing::info!(id, messages = count, skipped = loaded.skipped_lines, "session resumed");
     println!("resumed session {id} ({count} messages)");
     if loaded.skipped_lines > 0 {

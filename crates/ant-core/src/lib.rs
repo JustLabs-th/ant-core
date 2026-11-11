@@ -33,13 +33,13 @@ pub use permission::{
 };
 pub use mcp::{McpError, McpManager, McpServerConfig, McpServerStatus, McpTool};
 pub use mentions::{Expanded, expand_mentions};
-pub use policy::{PermissionMode, PermissionRules};
+pub use policy::{PermissionMode, PermissionRules, SharedGrants};
 pub use skills::{
     SKILL_FILE, Skill, SkillLibrary, SkillProblem, SkillSet, SkillSource, load_skills, skill_prompt,
 };
 pub use settings::{ApiSettings, MediaSettings, Pricing, WebSearchSettings, Settings, SettingsError, load_permission_rules, load_settings};
 pub use tokio_util::sync::CancellationToken;
-pub use checkpoint::{CheckpointInfo, RewindReport};
+pub use checkpoint::{CheckpointInfo, RewindReport, prune_checkpoint_dirs};
 pub use hooks::{HookSettings, HookSpec, Hooks};
 pub use project::{ContextFile, PROJECT_FILE, load_context_files};
 pub use session::{SessionError, SessionStore, SessionSummary};

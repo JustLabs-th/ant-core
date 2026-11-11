@@ -58,6 +58,9 @@ pub(crate) struct SubagentSpec {
     pub auto_approve: bool,
     pub hooks: crate::hooks::Hooks,
     pub mode: crate::policy::PermissionMode,
+    pub grants: crate::policy::SharedGrants,
+    /// Tokens every subagent spent, added up for the parent's total.
+    pub usage: Arc<std::sync::Mutex<crate::types::Usage>>,
     pub thinking_budget: Option<u32>,
 }
 
@@ -156,6 +159,7 @@ impl Tool for Task {
         agent.set_auto_approve(spec.auto_approve);
         agent.set_hooks(spec.hooks.clone());
         agent.set_mode(spec.mode);
+        agent.use_grants(spec.grants.clone());
 
         // Count what the subagent does; its events are not shown directly.
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -190,6 +194,10 @@ impl Tool for Task {
             ctx.forward(e);
         }
         let outcome = result.map_err(|e| ToolError::Failed(format!("the subagent failed: {}", error_chain(&e))))?;
+        spec.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .add(&agent.total_usage());
         let report = agent.last_reply().unwrap_or_default();
         tracing::info!(task = %input.description, steps = outcome.steps, calls, "subagent finished");
 

@@ -9,6 +9,7 @@
 //! 4. Otherwise ask, offering to remember the answer.
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
@@ -245,6 +246,10 @@ const DESTRUCTIVE: &[&str] = &[
     r"\bnpm\s+publish\b|\bcargo\s+publish\b",
 ];
 
+/// "Always allow" answers given during a session. Cloning shares them.
+#[derive(Debug, Clone, Default)]
+pub struct SharedGrants(Arc<Mutex<HashSet<Grant>>>);
+
 /// How much the agent may do without asking.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -283,7 +288,8 @@ pub struct Policy {
     mode: PermissionMode,
     workspace: Workspace,
     rules: PermissionRules,
-    grants: HashSet<Grant>,
+    /// Shared with subagents, so "always allow" covers them too.
+    grants: SharedGrants,
     auto_approve: bool,
     destructive: Vec<Regex>,
 }
@@ -304,7 +310,7 @@ impl Policy {
             mode: PermissionMode::Default,
             workspace,
             rules: PermissionRules::default(),
-            grants: HashSet::new(),
+            grants: SharedGrants::default(),
             auto_approve: false,
             destructive,
         }
@@ -340,12 +346,26 @@ impl Policy {
         self.auto_approve = on;
     }
 
+    fn grants(&self) -> MutexGuard<'_, HashSet<Grant>> {
+        self.grants.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session's "always allow" answers, to share with another policy.
+    pub fn shared_grants(&self) -> SharedGrants {
+        self.grants.clone()
+    }
+
+    /// Uses `grants` from now on (e.g. a subagent using its parent's).
+    pub fn use_grants(&mut self, grants: SharedGrants) {
+        self.grants = grants;
+    }
+
     pub fn grant(&mut self, grant: Grant) {
-        self.grants.insert(grant);
+        self.grants().insert(grant);
     }
 
     pub fn clear_grants(&mut self) {
-        self.grants.clear();
+        self.grants().clear();
     }
 
     /// The combined verdict for all operations of one tool call: any deny
@@ -395,7 +415,7 @@ impl Policy {
         if let Some(v) = self.denied_by(&op) {
             return v;
         }
-        let granted = self.grants.iter().any(|g| matches!(g, Grant::McpTool(t) if t == tool));
+        let granted = self.grants().iter().any(|g| matches!(g, Grant::McpTool(t) if t == tool));
         if self.allowed_by_rule(&op) || granted || self.auto_approve {
             return Verdict::Allow;
         }
@@ -409,7 +429,7 @@ impl Policy {
             return v;
         }
         let granted = self
-            .grants
+            .grants()
             .iter()
             .any(|g| matches!(g, Grant::Domain(d) if host_matches(host, d)));
         if self.allowed_by_rule(&op) || granted || self.auto_approve {
@@ -451,7 +471,7 @@ impl Policy {
             return Verdict::Allow;
         }
         let granted = self
-            .grants
+            .grants()
             .iter()
             .any(|g| matches!(g, Grant::ReadUnder(dir) if p.real.starts_with(dir)));
         if granted || self.auto_approve {
@@ -487,7 +507,7 @@ impl Policy {
             return ask(format!("`{shown}` is inside .git"), None);
         }
         if self.allowed_by_rule(&op)
-            || self.grants.contains(&Grant::WriteInWorkspace)
+            || self.grants().contains(&Grant::WriteInWorkspace)
             || self.mode == PermissionMode::AcceptEdits
             || self.auto_approve
         {
@@ -508,7 +528,7 @@ impl Policy {
             tracing::debug!(pattern = re.as_str(), "command matched a destructive pattern");
             return ask("this command can delete or overwrite data".to_owned(), None);
         }
-        let chained = SHELL_OPERATORS.iter().any(|op| cmd.contains(op));
+        let chained = has_shell_operator(cmd);
         if chained {
             if self.auto_approve {
                 return Verdict::Allow;
@@ -519,7 +539,7 @@ impl Policy {
             );
         }
         let op = ResolvedOp::Execute(cmd);
-        let granted = self.grants.iter().any(|g| match g {
+        let granted = self.grants().iter().any(|g| match g {
             Grant::Command(p) => command_regex(p).is_ok_and(|re| re.is_match(cmd)),
             _ => false,
         });
@@ -532,6 +552,38 @@ impl Policy {
 
 fn ask(reason: String, remember: Option<Grant>) -> Verdict {
     Verdict::Ask(Ask { reason, remember })
+}
+
+/// Whether `cmd` chains, pipes, redirects or substitutes commands.
+///
+/// Text in single quotes is literal in bash and PowerShell, so operators
+/// there don't count. In double quotes both shells still run `$(...)` and
+/// (in bash) backticks, so only those count there. An unclosed quote is
+/// treated as chained, to be safe.
+fn has_shell_operator(cmd: &str) -> bool {
+    #[derive(PartialEq)]
+    enum Q {
+        None,
+        Single,
+        Double,
+    }
+    let mut quote = Q::None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (&quote, c) {
+            (Q::Single, '\'') => quote = Q::None,
+            (Q::Single, _) => {}
+            (Q::Double, '"') => quote = Q::None,
+            (Q::Double | Q::None, '`') => return true,
+            (Q::Double | Q::None, '$') if chars.peek() == Some(&'(') => return true,
+            (Q::Double, _) => {}
+            (Q::None, '\'') => quote = Q::Single,
+            (Q::None, '"') => quote = Q::Double,
+            (Q::None, ';' | '|' | '&' | '>' | '<' | '\n') => return true,
+            (Q::None, _) => {}
+        }
+    }
+    quote != Q::None
 }
 
 fn normalize_command(cmd: &str) -> String {
@@ -622,6 +674,43 @@ mod tests {
         assert_eq!(policy.check(&Operation::Execute("cargo build -p x".into())), Verdict::Allow);
         assert!(is_ask(&policy.check(&Operation::Execute("cargo test".into())), true));
         assert!(is_ask(&policy.check(&Operation::Execute("cargo build && curl x".into())), false));
+    }
+
+    #[test]
+    fn operators_inside_quotes_are_not_chains() {
+        for plain in [
+            r#"python -c "import calc; print(calc.add(2, 3))""#,
+            "grep -E 'a|b' src/main.rs",
+            r#"echo "a && b > c""#,
+            "git commit -m 'fix: x; y'",
+        ] {
+            assert!(!has_shell_operator(plain), "{plain}");
+        }
+        for chained in [
+            "cargo build; rm -rf /",
+            r#"echo "$(whoami)""#,
+            r#"echo "`id`""#,
+            "cat a | sh",
+            "echo 'unclosed",
+            r#"echo "x" && curl y"#,
+            "ls > out.txt",
+        ] {
+            assert!(has_shell_operator(chained), "{chained}");
+        }
+        // And the policy uses it: a quoted `;` can be remembered.
+        let (_dir, _root, policy) = setup();
+        let v = policy.check(&Operation::Execute(r#"python -c "a; b""#.into()));
+        assert!(is_ask(&v, true), "{v:?}");
+    }
+
+    #[test]
+    fn grants_can_be_shared() {
+        let (_dir, root, mut parent) = setup();
+        let (_dir2, _root2, mut child) = setup();
+        child.use_grants(parent.shared_grants());
+        parent.grant(Grant::WriteInWorkspace);
+        let _ = root;
+        assert_eq!(child.check(&Operation::Write(child.workspace().root().join("a.rs"))), Verdict::Allow);
     }
 
     #[test]

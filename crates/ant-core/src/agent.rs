@@ -131,6 +131,8 @@ pub struct Agent {
     checkpoints: std::sync::Mutex<Checkpoints>,
     hooks: Hooks,
     subagents: bool,
+    /// Tokens spent by subagents (shared with the `task` tool).
+    subagent_usage: Arc<std::sync::Mutex<Usage>>,
     /// Every token spent since the agent was created (or `clear`).
     total_usage: Usage,
 }
@@ -185,6 +187,7 @@ impl Agent {
             checkpoints: std::sync::Mutex::default(),
             hooks: Hooks::default(),
             subagents: false,
+            subagent_usage: Arc::default(),
             total_usage: Usage::default(),
         }
     }
@@ -225,9 +228,16 @@ impl Agent {
         self.config.thinking_budget
     }
 
-    /// Tokens spent so far, including summaries (not subagents).
+    /// Tokens spent so far, including summaries and subagents.
     pub fn total_usage(&self) -> Usage {
-        self.total_usage
+        let mut total = self.total_usage;
+        total.add(&self.subagent_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        total
+    }
+
+    /// Shares another agent's "always allow" answers (used for subagents).
+    pub fn use_grants(&mut self, grants: crate::policy::SharedGrants) {
+        self.policy.use_grants(grants);
     }
 
     /// The budget to send: it must leave room for the answer.
@@ -284,6 +294,14 @@ impl Agent {
     pub fn set_hooks(&mut self, hooks: Hooks) {
         self.hooks = hooks;
         self.refresh_subagents();
+    }
+
+    /// Keeps checkpoints in `dir` (one folder per session), so they survive
+    /// a restart. Call after `set_history` when resuming: checkpoints
+    /// already in the folder are loaded.
+    pub fn set_checkpoint_dir(&mut self, dir: std::path::PathBuf) -> std::io::Result<()> {
+        let len = self.history.len();
+        self.checkpoints().use_dir(dir, len)
     }
 
     /// Turns that can be undone, oldest first.
@@ -389,6 +407,7 @@ impl Agent {
         self.history.clear();
         self.checkpoints().clear();
         self.total_usage = Usage::default();
+        *self.subagent_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Usage::default();
         self.policy.clear_grants();
         self.tracker.reset();
         self.session = None;
@@ -417,6 +436,8 @@ impl Agent {
             auto_approve: self.policy.auto_approve(),
             hooks: self.hooks.clone(),
             mode: self.policy.mode(),
+            grants: self.policy.shared_grants(),
+            usage: self.subagent_usage.clone(),
             thinking_budget: self.config.thinking_budget,
         };
         self.tools.register(crate::tools::Task::new(spec));
