@@ -23,10 +23,13 @@ fn entry() -> Result<keyring::Entry, keyring::Error> {
     keyring::Entry::new(SERVICE, ACCOUNT)
 }
 
-/// The stored key, if there is one. Errors (no credential store, access
-/// refused) count as "none"; they are logged.
-pub fn stored_api_key() -> Option<String> {
-    match entry().and_then(|e| e.get_password()) {
+/// A registered provider's key is kept under `api-key:<id>`.
+fn provider_entry(id: &str) -> Result<keyring::Entry, keyring::Error> {
+    keyring::Entry::new(SERVICE, &format!("{ACCOUNT}:{id}"))
+}
+
+fn read(entry: Result<keyring::Entry, keyring::Error>) -> Option<String> {
+    match entry.and_then(|e| e.get_password()) {
         Ok(key) if !key.trim().is_empty() => Some(key.trim().to_owned()),
         Ok(_) | Err(keyring::Error::NoEntry) => None,
         Err(e) => {
@@ -34,6 +37,33 @@ pub fn stored_api_key() -> Option<String> {
             None
         }
     }
+}
+
+/// The key stored for provider `id`.
+pub fn stored_provider_key(id: &str) -> Option<String> {
+    read(provider_entry(id))
+}
+
+/// Saves (or replaces) provider `id`'s key.
+pub fn store_provider_key(id: &str, key: &str) -> Result<(), KeychainError> {
+    provider_entry(id)
+        .and_then(|e| e.set_password(key.trim()))
+        .map_err(|source| KeychainError { action: "save", source })
+}
+
+/// Removes provider `id`'s key. `Ok(false)` when there was none.
+pub fn delete_provider_key(id: &str) -> Result<bool, KeychainError> {
+    match provider_entry(id).and_then(|e| e.delete_credential()) {
+        Ok(()) => Ok(true),
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(source) => Err(KeychainError { action: "remove", source }),
+    }
+}
+
+/// The stored key, if there is one. Errors (no credential store, access
+/// refused) count as "none"; they are logged.
+pub fn stored_api_key() -> Option<String> {
+    read(entry())
 }
 
 /// Saves (or replaces) the key.

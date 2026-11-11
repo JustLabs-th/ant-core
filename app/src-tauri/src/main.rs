@@ -28,8 +28,9 @@ fn main() {
             settings_ui::settings_get,
             settings_ui::settings_put,
             settings_ui::settings_test,
-            settings_ui::api_key_save,
-            settings_ui::api_key_remove,
+            settings_ui::provider_save,
+            settings_ui::provider_remove,
+            settings_ui::provider_key_remove,
             settings_ui::models_list,
         ])
         .build(tauri::generate_context!())

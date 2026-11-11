@@ -211,6 +211,11 @@ impl Agent {
     }
 
     /// Uses another model from the next request on. The conversation is kept.
+    /// Sends later requests through another client (another provider).
+    pub fn set_client(&mut self, client: Arc<dyn ModelClient>) {
+        self.client = client;
+    }
+
     pub fn set_model(&mut self, model: impl Into<String>) {
         self.config.model = model.into();
         self.refresh_subagents();

@@ -46,6 +46,8 @@ pub enum SettingsError {
     Mcp { path: PathBuf, message: String },
     #[error("settings file `{}` has a bad hook: {message}", path.display())]
     Hook { path: PathBuf, message: String },
+    #[error("settings file `{}` has a bad provider: {message}", path.display())]
+    Provider { path: PathBuf, message: String },
 }
 
 /// API credentials. The key is never shown by `Debug`.
@@ -79,6 +81,53 @@ impl fmt::Debug for ApiSettings {
             .field("provider", &self.provider)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+/// A model provider in the user's settings (`providers`). Several can be
+/// registered; each model is listed under the provider that serves it.
+/// The key is never shown by `Debug`; it normally lives in the system
+/// credential store under the provider's id (see [`crate::keychain`]).
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderEntry {
+    /// Short, unique; names the provider in `default_provider`.
+    pub id: String,
+    /// What the user calls it, e.g. "DeepSeek".
+    #[serde(default)]
+    pub name: String,
+    /// The wire protocol.
+    #[serde(default)]
+    pub provider: ApiProvider,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    /// The model ids the user registered for it.
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+impl ProviderEntry {
+    /// Its settings in the shape the clients take.
+    pub fn api(&self) -> ApiSettings {
+        ApiSettings { provider: self.provider, api_key: self.api_key.clone(), base_url: self.base_url.clone() }
+    }
+
+    /// The name to show, falling back to the id.
+    pub fn label(&self) -> &str {
+        if self.name.trim().is_empty() { &self.id } else { &self.name }
+    }
+}
+
+impl fmt::Debug for ProviderEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderEntry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("models", &self.models)
             .finish()
     }
 }
@@ -163,6 +212,10 @@ impl Pricing {
 pub struct Settings {
     pub permissions: PermissionRules,
     pub api: ApiSettings,
+    /// Registered providers. When there are any, they replace `api`.
+    pub providers: Vec<ProviderEntry>,
+    /// The id of the provider `model` belongs to; the first one when unset.
+    pub default_provider: Option<String>,
     pub model: Option<String>,
     pub context_window: Option<u64>,
     pub prompt_cache: Option<bool>,
@@ -194,6 +247,8 @@ struct SettingsFile {
     #[serde(default)]
     permissions: PermissionsSection,
     api: Option<ApiSettings>,
+    providers: Option<Vec<ProviderEntry>>,
+    default_provider: Option<String>,
     model: Option<String>,
     context_window: Option<u64>,
     prompt_cache: Option<bool>,
@@ -272,6 +327,19 @@ fn merge(settings: &mut Settings, path: &Path, is_user: bool) -> Result<(), Sett
         }
         settings.api = api;
     }
+    if let Some(providers) = file.providers {
+        if !is_user {
+            return Err(SettingsError::ApiInProject { path: path.to_owned(), section: "providers" });
+        }
+        validate_providers(&providers).map_err(|message| SettingsError::Provider { path: path.to_owned(), message })?;
+        settings.providers = providers;
+    }
+    if let Some(id) = file.default_provider {
+        if !is_user {
+            return Err(SettingsError::ApiInProject { path: path.to_owned(), section: "default_provider" });
+        }
+        settings.default_provider = Some(id);
+    }
     if let Some(search) = file.web_search {
         if !is_user {
             return Err(SettingsError::ApiInProject { path: path.to_owned(), section: "web_search" });
@@ -310,9 +378,61 @@ fn merge(settings: &mut Settings, path: &Path, is_user: bool) -> Result<(), Sett
     Ok(())
 }
 
+/// Ids must be present, unique and free of `::` (which joins a provider id
+/// and a model id in the app).
+fn validate_providers(providers: &[ProviderEntry]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for p in providers {
+        let id = p.id.trim();
+        if id.is_empty() {
+            return Err("every provider needs an `id`".into());
+        }
+        if id.contains("::") {
+            return Err(format!("provider id `{id}` may not contain `::`"));
+        }
+        if !seen.insert(id.to_owned()) {
+            return Err(format!("two providers share the id `{id}`"));
+        }
+    }
+    Ok(())
+}
+
+impl Settings {
+    /// The provider new sessions use: `default_provider`, else the first
+    /// registered one. `None` when no providers are registered (then `api`
+    /// is used).
+    pub fn active_provider(&self) -> Option<&ProviderEntry> {
+        let wanted = self.default_provider.as_deref();
+        wanted
+            .and_then(|id| self.providers.iter().find(|p| p.id == id))
+            .or_else(|| self.providers.first())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn providers_load_and_pick_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write(
+            dir.path(),
+            "user.json",
+            r#"{"providers":[{"id":"ds","name":"DeepSeek","base_url":"https://api.deepseek.com/anthropic","models":["deepseek-chat"]},
+                {"id":"local","provider":"openai","base_url":"http://localhost:11434/v1","models":["llama3.1:8b"]}],
+                "default_provider":"local","model":"llama3.1:8b"}"#,
+        );
+        let s = load_settings(Some(&user), None).unwrap();
+        assert_eq!(s.providers.len(), 2);
+        assert_eq!(s.active_provider().unwrap().id, "local");
+        assert_eq!(s.providers[0].label(), "DeepSeek");
+
+        let dup = write(dir.path(), "dup.json", r#"{"providers":[{"id":"a"},{"id":"a"}]}"#);
+        assert!(matches!(load_settings(Some(&dup), None), Err(SettingsError::Provider { .. })));
+        let project = write(dir.path(), "project.json", r#"{"providers":[{"id":"x"}]}"#);
+        assert!(matches!(load_settings(None, Some(&project)), Err(SettingsError::ApiInProject { .. })));
+    }
 
     fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
         let p = dir.join(name);

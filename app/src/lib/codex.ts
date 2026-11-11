@@ -134,7 +134,7 @@ interface RpcMessage {
 }
 interface Envelope { connectionId: number; message: RpcMessage }
 interface LiveModel {
-  id: string; model: string; displayName: string; isDefault: boolean;
+  id: string; model: string; displayName: string; isDefault: boolean; provider?: string;
   defaultReasoningEffort: string; supportedReasoningEfforts: { reasoningEffort: string }[];
 }
 interface Snapshot {
@@ -542,7 +542,7 @@ class CodexClient {
     } while (cursor);
     const valid = new Set<string>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
     const models: ModelInfo[] = data.map(model => ({
-      id: model.model, name: model.displayName || model.model, family: model.model.split('-').slice(0, 2).join('-').toUpperCase(),
+      id: model.id, name: model.displayName || model.model, family: model.provider || model.model.split('-').slice(0, 2).join('-').toUpperCase(),
       defaultEffort: (valid.has(model.defaultReasoningEffort) ? model.defaultReasoningEffort : 'medium') as Effort,
       efforts: model.supportedReasoningEfforts.map(option => option.reasoningEffort).filter(e => valid.has(e)) as Effort[],
     }));

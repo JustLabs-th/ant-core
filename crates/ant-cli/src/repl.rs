@@ -70,7 +70,13 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         &[&cwd.join(".ant").join("settings.json"), &cwd.join(".ant").join("settings.local.json")],
     )
     .context("fix or remove the settings file; it may contain deny rules, so it is not skipped")?;
-    let (client, creds) = if settings.prompt_cache == Some(false) && settings.api.provider == ApiProvider::Anthropic {
+    // Registered providers (set up in the app) win over the `api` section.
+    let mut provider_model = None;
+    let (client, creds) = if settings.active_provider().is_some() {
+        let chosen = ant_core::default_client(&settings)?;
+        provider_model = chosen.model;
+        (chosen.client, chosen.credentials)
+    } else if settings.prompt_cache == Some(false) && settings.api.provider == ApiProvider::Anthropic {
         let (c, creds) = AnthropicClient::from_settings(&settings.api)?;
         (Arc::new(c.with_prompt_cache(false)) as Arc<dyn ant_core::ModelClient>, creds)
     } else {
@@ -86,6 +92,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     let model = args
         .model
         .clone()
+        .or(provider_model)
         .or_else(|| settings.model.clone())
         .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
     let context_window = args

@@ -16,7 +16,7 @@ use ant_core::{
     Agent, AgentConfig, AgentEvent, ApiProvider, PermissionMode, ContentBlock, ContextLimits, Hooks, McpManager, MediaSettings,
     MediaSource, MediaSupport, Message, ModelClient, PROJECT_FILE, PermissionDecision, PermissionHandler,
     PermissionRequest, Question, Role, SessionStore, SkillLibrary, TodoStatus, ToolContext, ToolRegistry, Usage,
-    client_from_settings, error_chain, load_context_files, load_custom, load_settings_files, skill_prompt,
+    error_chain, load_context_files, load_custom, load_settings_files, skill_prompt,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -211,7 +211,7 @@ pub async fn codex_connect(bridge: State<'_, Bridge>) -> Result<Value, String> {
     let settings = load_settings_files(Some(&home.join("settings.json")), &[])
         .map_err(|e| format!("~/.ant/settings.json: {}", error_chain(&e)))?;
     // Fail early with a readable message if the API is not set up.
-    client_from_settings(&settings.api).map_err(|e| match e {
+    ant_core::default_client(&settings).map(|_| ()).map_err(|e| match e {
         ant_core::LlmError::MissingApiKey | ant_core::LlmError::MissingBaseUrl => {
             format!("{} — open Settings › Model & API to set it up", error_chain(&e))
         }
@@ -374,13 +374,55 @@ fn account(c: &Connection) -> Result<Value, String> {
     Ok(json!({"account": {"type": label}}))
 }
 
+/// Joins a provider id and a model id into the id the page uses.
+const PROVIDER_SEP: &str = "::";
+
+/// Every model of every registered provider (or the one model of the `api`
+/// section). Ids are `provider::model` so a turn can be sent to the right one.
 fn models(c: &Connection) -> Result<Value, String> {
     let s = load_settings_files(Some(&c.home.join("settings.json")), &[]).map_err(|e| error_chain(&e))?;
-    let model = s.model.unwrap_or_else(|| DEFAULT_MODEL.to_owned());
-    Ok(json!({"data": [{
-        "id": model, "model": model, "displayName": model, "isDefault": true,
-        "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [],
-    }], "nextCursor": null}))
+    let entry = |id: String, model: &str, provider: &str, default: bool| {
+        json!({
+            "id": id, "model": model, "displayName": model, "provider": provider, "isDefault": default,
+            "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [],
+        })
+    };
+    let Some(active) = s.active_provider() else {
+        let model = s.model.unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+        return Ok(json!({"data": [entry(model.clone(), &model, "", true)], "nextCursor": null}));
+    };
+    let default_model = ant_core::default_client(&s).ok().and_then(|d| d.model).or_else(|| active.models.first().cloned());
+    let data: Vec<Value> = s
+        .providers
+        .iter()
+        .flat_map(|p| {
+            let default_model = default_model.clone();
+            p.models.iter().map(move |m| {
+                let default = p.id == active.id && default_model.as_deref() == Some(m.as_str());
+                entry(format!("{}{PROVIDER_SEP}{m}", p.id), m, p.label(), default)
+            })
+        })
+        .collect();
+    Ok(json!({"data": data, "nextCursor": null}))
+}
+
+/// Points the agent at the provider and model of a `provider::model` id.
+/// A plain id only changes the model.
+fn choose_model(c: &Connection, agent: &mut Agent, id: &str) -> Result<(), String> {
+    let Some((provider_id, model)) = id.split_once(PROVIDER_SEP) else {
+        agent.set_model(id);
+        return Ok(());
+    };
+    let s = load_settings_files(Some(&c.home.join("settings.json")), &[]).map_err(|e| error_chain(&e))?;
+    let p = s
+        .providers
+        .iter()
+        .find(|p| p.id == provider_id)
+        .ok_or_else(|| format!("the provider `{provider_id}` is no longer in Settings › Model & API"))?;
+    let (client, _) = ant_core::provider_client(p).map_err(|e| format!("{}: {}", p.label(), error_chain(&e)))?;
+    agent.set_client(client);
+    agent.set_model(model);
+    Ok(())
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -423,8 +465,9 @@ async fn build_agent(
     extra_instructions: Option<&str>,
 ) -> Result<Agent, String> {
     let s = settings_for(c, cwd)?;
-    let (client, _creds): (Arc<dyn ModelClient>, _) = client_from_settings(&s.api).map_err(|e| error_chain(&e))?;
-    let model = s.model.clone().unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+    let chosen = ant_core::default_client(&s).map_err(|e| error_chain(&e))?;
+    let client: Arc<dyn ModelClient> = chosen.client;
+    let model = chosen.model.unwrap_or_else(|| DEFAULT_MODEL.to_owned());
     let files = load_context_files(cwd, Some(&c.home.join(PROJECT_FILE)));
     let mut config = AgentConfig::new(model, cwd).with_project_context(&files);
     if let Some(extra) = extra_instructions.filter(|t| !t.trim().is_empty()) {
@@ -757,8 +800,15 @@ async fn start_turn(app: &AppHandle, c: &Arc<Connection>, params: &Value) -> Res
     }
     {
         let mut a = agent.lock().await;
-        if let Some(model) = params.get("model").and_then(Value::as_str) {
-            a.set_model(model);
+        if let Some(model) = params.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+            if let Err(e) = choose_model(c, &mut a, model) {
+                drop(a);
+                if let Some(t) = c.threads.lock().await.get_mut(&thread_id) {
+                    t.cancel = None;
+                    t.turns_done -= 1;
+                }
+                return Err(e);
+            }
         }
         if let Some(mode) = params.get("mode").and_then(Value::as_str) {
             a.set_mode(PermissionMode::parse(mode).ok_or_else(|| format!("unknown mode `{mode}`"))?);

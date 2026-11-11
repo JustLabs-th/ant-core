@@ -1,39 +1,70 @@
-//! The Settings page's "Model & API" section: reads and writes the model
-//! fields of `~/.ant/settings.json` (everything else in the file is kept
-//! as it is), keeps the API key in the system credential store, and tests
-//! a connection before saving.
+//! The Settings page's "Model & API" section. Several providers can be
+//! registered in `~/.ant/settings.json` (`providers`); each keeps its API key
+//! in the system credential store and lists the models the user picked.
+//! Everything else in the file is kept as it is.
+//!
+//! A file that still uses the single `api` section shows it as one provider
+//! (id `default`); saving it moves it, and its key, into `providers`.
 
 use std::path::{Path, PathBuf};
 
 use ant_core::keychain;
 use ant_core::llm::{ModelRequest, StreamDelta};
-use ant_core::{ApiProvider, ApiSettings, ContentBlock, Message, client_from_settings, error_chain, load_settings_files};
+use ant_core::{
+    ApiProvider, ContentBlock, Message, ProviderEntry, Settings, client_from_settings, error_chain, load_settings_files,
+    provider_client,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::engine::ant_home;
 
+/// The id the old single `api` section is shown under.
+const LEGACY_ID: &str = "default";
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderView {
+    id: String,
+    name: String,
+    provider: &'static str,
+    base_url: String,
+    models: Vec<String>,
+    /// Where its key is: `keychain`, `file`, `environment` or `none`.
+    key_source: &'static str,
+    /// The old `api` section, not yet saved as a provider.
+    legacy: bool,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSettings {
-    provider: String,
-    base_url: String,
-    model: String,
+    providers: Vec<ProviderView>,
+    /// `provider::model` new sessions start with.
+    default_model: String,
     context_window: Option<u64>,
     media_images: bool,
     media_pdf: bool,
-    /// Where the key the engine would use comes from: `keychain`, `file`, `environment` or `none`.
-    key_source: &'static str,
     /// The settings file, for people who want to edit the rest by hand.
     path: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ModelInput {
+pub struct ProviderInput {
+    /// Empty for a new provider: one is made from the name.
+    #[serde(default)]
+    id: String,
+    name: String,
     provider: String,
     base_url: String,
-    model: String,
+    models: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneralInput {
+    default_model: String,
     context_window: Option<u64>,
     media_images: bool,
     media_pdf: bool,
@@ -41,6 +72,10 @@ pub struct ModelInput {
 
 fn settings_path() -> Result<PathBuf, String> {
     Ok(ant_home()?.join("settings.json"))
+}
+
+fn load(path: &Path) -> Result<Settings, String> {
+    load_settings_files(Some(path), &[]).map_err(|e| error_chain(&e))
 }
 
 /// The file as JSON, or an empty object when there is none.
@@ -72,19 +107,28 @@ fn write_checked(path: &Path, map: &Map<String, Value>) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("could not save {}: {e}", path.display()))
 }
 
-fn obj<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
-    if !map.get(key).is_some_and(Value::is_object) {
-        map.insert(key.to_owned(), json!({}));
+fn wire(p: ApiProvider) -> &'static str {
+    match p {
+        ApiProvider::Anthropic => "anthropic",
+        ApiProvider::Openai => "openai",
     }
-    map.get_mut(key).and_then(Value::as_object_mut).expect("just inserted an object")
 }
 
-#[tauri::command]
-pub fn settings_get() -> Result<ModelSettings, String> {
-    let path = settings_path()?;
-    let s = load_settings_files(Some(&path), &[]).map_err(|e| error_chain(&e))?;
-    let (media_images, media_pdf) = s.media.map_or((true, true), ant_core::MediaSettings::flags);
-    let key_source = if s.api.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+fn parse_wire(name: &str) -> Result<ApiProvider, String> {
+    match name {
+        "anthropic" => Ok(ApiProvider::Anthropic),
+        "openai" => Ok(ApiProvider::Openai),
+        other => Err(format!("unknown provider type `{other}`")),
+    }
+}
+
+fn has_text(v: Option<&String>) -> bool {
+    v.is_some_and(|k| !k.trim().is_empty())
+}
+
+/// The old `api` section, when it holds anything worth keeping.
+fn legacy_view(s: &Settings) -> Option<ProviderView> {
+    let key_source = if has_text(s.api.api_key.as_ref()) {
         "file"
     } else if keychain::stored_api_key().is_some() {
         "keychain"
@@ -93,45 +137,188 @@ pub fn settings_get() -> Result<ModelSettings, String> {
     } else {
         "none"
     };
-    Ok(ModelSettings {
-        provider: match s.api.provider {
-            ApiProvider::Anthropic => "anthropic",
-            ApiProvider::Openai => "openai",
-        }
-        .to_owned(),
-        base_url: s.api.base_url.unwrap_or_default(),
-        model: s.model.unwrap_or_default(),
-        context_window: s.context_window,
-        media_images,
-        media_pdf,
+    let configured = has_text(s.api.base_url.as_ref()) || s.api.provider == ApiProvider::Openai || key_source != "none";
+    configured.then(|| ProviderView {
+        id: LEGACY_ID.into(),
+        name: String::new(),
+        provider: wire(s.api.provider),
+        base_url: s.api.base_url.clone().unwrap_or_default(),
+        models: s.model.clone().into_iter().collect(),
         key_source,
-        path,
+        legacy: true,
     })
 }
 
-fn provider(name: &str) -> Result<ApiProvider, String> {
-    match name {
-        "anthropic" => Ok(ApiProvider::Anthropic),
-        "openai" => Ok(ApiProvider::Openai),
-        other => Err(format!("unknown provider `{other}`")),
+#[tauri::command]
+pub fn settings_get() -> Result<ModelSettings, String> {
+    let path = settings_path()?;
+    let s = load(&path)?;
+    let (media_images, media_pdf) = s.media.map_or((true, true), ant_core::MediaSettings::flags);
+    let mut providers: Vec<ProviderView> = s
+        .providers
+        .iter()
+        .map(|p| ProviderView {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            provider: wire(p.provider),
+            base_url: p.base_url.clone().unwrap_or_default(),
+            models: p.models.clone(),
+            key_source: if has_text(p.api_key.as_ref()) {
+                "file"
+            } else if keychain::stored_provider_key(&p.id).is_some() {
+                "keychain"
+            } else {
+                "none"
+            },
+            legacy: false,
+        })
+        .collect();
+    let default_model = match s.active_provider() {
+        Some(p) => {
+            let model = s.model.clone().filter(|m| p.models.contains(m)).or_else(|| p.models.first().cloned());
+            model.map(|m| format!("{}::{m}", p.id)).unwrap_or_default()
+        }
+        None => match legacy_view(&s) {
+            Some(view) => {
+                let first = view.models.first().map(|m| format!("{LEGACY_ID}::{m}")).unwrap_or_default();
+                providers.push(view);
+                first
+            }
+            None => String::new(),
+        },
+    };
+    Ok(ModelSettings { providers, default_model, context_window: s.context_window, media_images, media_pdf, path })
+}
+
+/// A short id from the name, not yet used by another provider.
+fn new_id(name: &str, taken: &[String]) -> String {
+    let base: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let base = if base.is_empty() { "provider".to_owned() } else { base };
+    let mut id = base.clone();
+    let mut n = 2;
+    while taken.contains(&id) {
+        id = format!("{base}-{n}");
+        n += 1;
     }
+    id
+}
+
+fn providers_array(map: &mut Map<String, Value>) -> &mut Vec<Value> {
+    if !map.get("providers").is_some_and(Value::is_array) {
+        map.insert("providers".into(), json!([]));
+    }
+    map.get_mut("providers").and_then(Value::as_array_mut).expect("just inserted an array")
+}
+
+/// Adds or updates a provider; `key`, when given, goes to the credential
+/// store. Returns its id.
+#[tauri::command]
+pub fn provider_save(input: ProviderInput, key: Option<String>) -> Result<String, String> {
+    let kind = parse_wire(&input.provider)?;
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err("give the provider a name".into());
+    }
+    let mut models: Vec<String> = input.models.iter().map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect();
+    models.dedup();
+    if models.is_empty() {
+        return Err("add at least one model".into());
+    }
+    let base_url = input.base_url.trim();
+    if kind == ApiProvider::Openai && base_url.is_empty() {
+        return Err("enter the server's URL".into());
+    }
+    let path = settings_path()?;
+    let mut map = read_raw(&path)?;
+    let migrating = input.id == LEGACY_ID && map.get("providers").and_then(Value::as_array).is_none_or(|a| a.is_empty());
+    let list = providers_array(&mut map);
+    let taken: Vec<String> = list.iter().filter_map(|p| p["id"].as_str().map(str::to_owned)).collect();
+    let id = if input.id.trim().is_empty() { new_id(name, &taken) } else { input.id.trim().to_owned() };
+
+    let mut entry = Map::new();
+    entry.insert("id".into(), json!(id));
+    entry.insert("name".into(), json!(name));
+    entry.insert("provider".into(), json!(input.provider));
+    if !base_url.is_empty() {
+        entry.insert("base_url".into(), json!(base_url));
+    }
+    entry.insert("models".into(), json!(models));
+    // A key typed earlier into the file stays until a new one replaces it.
+    let old_file_key = list.iter().find(|p| p["id"] == json!(id)).and_then(|p| p.get("api_key").cloned());
+    match list.iter_mut().find(|p| p["id"] == json!(id)) {
+        Some(existing) => *existing = Value::Object(entry.clone()),
+        None => list.push(Value::Object(entry.clone())),
+    }
+
+    let typed = key.filter(|k| !k.trim().is_empty());
+    let mut legacy_key = None;
+    if migrating {
+        // The old `api` section becomes this provider; its key comes along.
+        let old = map.remove("api");
+        legacy_key = old.as_ref().and_then(|a| a["api_key"].as_str()).map(str::to_owned).or_else(keychain::stored_api_key);
+        map.insert("default_provider".into(), json!(id));
+    } else if let Some(file_key) = old_file_key.filter(|_| typed.is_none())
+        && let Some(e) = providers_array(&mut map).iter_mut().find(|p| p["id"] == json!(id)).and_then(Value::as_object_mut)
+    {
+        e.insert("api_key".into(), file_key);
+    }
+    if !map.contains_key("default_provider") {
+        map.insert("default_provider".into(), json!(id));
+    }
+    if let Some(k) = typed.or(legacy_key) {
+        keychain::store_provider_key(&id, &k).map_err(|e| error_chain(&e))?;
+    }
+    write_checked(&path, &map)?;
+    Ok(id)
 }
 
 #[tauri::command]
-pub fn settings_put(input: ModelInput) -> Result<(), String> {
-    provider(&input.provider)?;
+pub fn provider_remove(id: String) -> Result<(), String> {
     let path = settings_path()?;
     let mut map = read_raw(&path)?;
-    let api = obj(&mut map, "api");
-    api.insert("provider".into(), json!(input.provider));
-    match input.base_url.trim() {
-        "" => api.remove("base_url"),
-        url => api.insert("base_url".into(), json!(url)),
-    };
-    match input.model.trim() {
-        "" => map.remove("model"),
-        model => map.insert("model".into(), json!(model)),
-    };
+    if id == LEGACY_ID && map.get("providers").and_then(Value::as_array).is_none_or(|a| a.is_empty()) {
+        map.remove("api");
+        map.remove("model");
+        let _ = keychain::delete_api_key();
+    } else {
+        providers_array(&mut map).retain(|p| p["id"] != json!(id));
+        if map.get("default_provider") == Some(&json!(id)) {
+            map.remove("default_provider");
+            map.remove("model");
+        }
+    }
+    write_checked(&path, &map)?;
+    keychain::delete_provider_key(&id).map(|_| ()).map_err(|e| error_chain(&e))
+}
+
+/// Removes a provider's stored key (the provider stays).
+#[tauri::command]
+pub fn provider_key_remove(id: String) -> Result<(), String> {
+    if id == LEGACY_ID {
+        let _ = keychain::delete_api_key();
+    }
+    keychain::delete_provider_key(&id).map(|_| ()).map_err(|e| error_chain(&e))
+}
+
+/// The default model, context window and attachments.
+#[tauri::command]
+pub fn settings_put(input: GeneralInput) -> Result<(), String> {
+    let path = settings_path()?;
+    let mut map = read_raw(&path)?;
+    if let Some((provider, model)) = input.default_model.split_once("::") {
+        if provider != LEGACY_ID || map.get("providers").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+            map.insert("default_provider".into(), json!(provider));
+        }
+        map.insert("model".into(), json!(model));
+    }
     match input.context_window {
         Some(w) if w >= 1000 => map.insert("context_window".into(), json!(w)),
         Some(_) => return Err("the context window must be at least 1000 tokens".into()),
@@ -141,52 +328,48 @@ pub fn settings_put(input: ModelInput) -> Result<(), String> {
     write_checked(&path, &map)
 }
 
-/// Saves the key in the credential store and takes any plain-text copy out
-/// of `settings.json`.
-#[tauri::command]
-pub fn api_key_save(key: String) -> Result<(), String> {
-    if key.trim().is_empty() {
-        return Err("the key is empty".into());
+/// The key to use for a provider being edited: the one typed, else the
+/// one already saved for it.
+fn key_for(id: &str, typed: Option<String>, s: &Settings) -> Option<String> {
+    if let Some(k) = typed.filter(|k| !k.trim().is_empty()) {
+        return Some(k);
     }
-    keychain::store_api_key(&key).map_err(|e| error_chain(&e))?;
-    let path = settings_path()?;
-    let mut map = read_raw(&path)?;
-    if let Some(api) = map.get_mut("api").and_then(Value::as_object_mut)
-        && api.remove("api_key").is_some()
-    {
-        write_checked(&path, &map)?;
+    if id == LEGACY_ID && s.providers.is_empty() {
+        return s.api.api_key.clone().or_else(keychain::stored_api_key);
     }
-    Ok(())
+    s.providers
+        .iter()
+        .find(|p| p.id == id)
+        .and_then(|p| p.api_key.clone())
+        .or_else(|| keychain::stored_provider_key(id))
 }
 
-#[tauri::command]
-pub fn api_key_remove() -> Result<(), String> {
-    keychain::delete_api_key().map(|_| ()).map_err(|e| error_chain(&e))
+fn entry_from(input: &ProviderInput, key: Option<String>) -> Result<ProviderEntry, String> {
+    Ok(ProviderEntry {
+        id: input.id.clone(),
+        name: input.name.clone(),
+        provider: parse_wire(&input.provider)?,
+        base_url: Some(input.base_url.trim().to_owned()).filter(|u| !u.is_empty()),
+        api_key: key,
+        models: input.models.clone(),
+    })
 }
 
-/// Sends a tiny request with these settings (and `key`, or the saved key)
+/// Sends a tiny request to the provider being edited with its first model
 /// and returns the model's answer, or why it failed.
 #[tauri::command]
-pub async fn settings_test(input: ModelInput, key: Option<String>) -> Result<String, String> {
-    // A key typed in the form wins; otherwise the one the engine would use
-    // (settings.json, then the credential store, then the environment).
-    let saved_key = load_settings_files(Some(&settings_path()?), &[]).ok().and_then(|s| s.api.api_key);
-    let api = ApiSettings {
-        provider: provider(&input.provider)?,
-        api_key: key.filter(|k| !k.trim().is_empty()).or(saved_key),
-        base_url: Some(input.base_url.trim().to_owned()).filter(|u| !u.is_empty()),
+pub async fn settings_test(input: ProviderInput, key: Option<String>) -> Result<String, String> {
+    let s = load(&settings_path()?)?;
+    let key = key_for(&input.id, key, &s);
+    let entry = entry_from(&input, key)?;
+    let (client, _) = if entry.api_key.is_some() {
+        client_from_settings(&entry.api()).map_err(|e| explain(&e))?
+    } else {
+        provider_client(&entry).map_err(|e| explain(&e))?
     };
-    let (client, _) = client_from_settings(&api).map_err(|e| explain(&e))?;
-    let model = if input.model.trim().is_empty() { "claude-sonnet-5-5" } else { input.model.trim() };
+    let model = input.models.iter().map(|m| m.trim()).find(|m| !m.is_empty()).ok_or("add a model to test with")?;
     let messages = vec![Message::user_text("Reply with exactly: OK")];
-    let request = ModelRequest {
-        model,
-        max_tokens: 256,
-        system: "",
-        messages: &messages,
-        tools: &[],
-        thinking_budget: None,
-    };
+    let request = ModelRequest { model, max_tokens: 256, system: "", messages: &messages, tools: &[], thinking_budget: None };
     let response = client.send(&request, &|_: StreamDelta<'_>| {}).await.map_err(|e| explain(&e))?;
     let text: String = response
         .content
@@ -199,18 +382,13 @@ pub async fn settings_test(input: ModelInput, key: Option<String>) -> Result<Str
     Ok(if text.trim().is_empty() { "connected (the model sent no text)".into() } else { text.trim().chars().take(200).collect() })
 }
 
-/// The model ids the provider offers (`GET …/models`). The key is the one
-/// typed in the form, else the saved one; local servers need none.
+/// The model ids the provider offers (`GET …/models`).
 #[tauri::command]
-pub async fn models_list(provider: String, base_url: String, key: Option<String>) -> Result<Vec<String>, String> {
-    let kind = self::provider(&provider)?;
-    let key = key
-        .filter(|k| !k.trim().is_empty())
-        .or_else(|| load_settings_files(Some(&settings_path().ok()?), &[]).ok().and_then(|s| s.api.api_key))
-        .or_else(keychain::stored_api_key)
-        .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
-        .unwrap_or_default();
-    let base = base_url.trim().trim_end_matches('/');
+pub async fn models_list(input: ProviderInput, key: Option<String>) -> Result<Vec<String>, String> {
+    let s = load(&settings_path()?)?;
+    let kind = parse_wire(&input.provider)?;
+    let key = key_for(&input.id, key, &s).unwrap_or_default();
+    let base = input.base_url.trim().trim_end_matches('/');
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
@@ -269,19 +447,27 @@ mod tests {
         let path = dir.path().join("settings.json");
         std::fs::write(&path, r#"{"permissions":{"allow":["shell(cargo *)"]},"api":{"api_key":"x"},"hooks":{}}"#).unwrap();
         let mut map = read_raw(&path).unwrap();
-        obj(&mut map, "api").insert("provider".into(), json!("openai"));
+        providers_array(&mut map).push(json!({"id": "a", "models": ["m"]}));
         map.insert("model".into(), json!("m"));
         write_checked(&path, &map).unwrap();
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["permissions"]["allow"][0], "shell(cargo *)");
-        assert_eq!(saved["api"]["provider"], "openai");
+        assert_eq!(saved["providers"][0]["id"], "a");
         assert_eq!(saved["api"]["api_key"], "x");
 
         // A value ant would reject is never written.
-        map.insert("context_window".into(), json!("lots"));
+        providers_array(&mut map).push(json!({"id": "a"}));
         assert!(write_checked(&path, &map).is_err());
         let still: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(still.get("context_window").is_none());
+        assert_eq!(still["providers"].as_array().unwrap().len(), 1);
         assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn ids_come_from_the_name_and_stay_unique() {
+        assert_eq!(new_id("DeepSeek", &[]), "deepseek");
+        assert_eq!(new_id("LM Studio!", &[]), "lm-studio");
+        assert_eq!(new_id("DeepSeek", &["deepseek".into()]), "deepseek-2");
+        assert_eq!(new_id("ไทย", &[]), "provider");
     }
 }

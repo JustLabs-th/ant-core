@@ -81,7 +81,11 @@ impl AnthropicClient {
     /// Builds a client from user settings, falling back to the shell.
     /// See [`resolve_credentials`] for the rules.
     pub fn from_settings(api: &ApiSettings) -> Result<(Self, Credentials), LlmError> {
-        let creds = resolve_credentials(api, crate::keychain::stored_api_key(), |k| std::env::var(k).ok())?;
+        Self::from_credentials(resolve_credentials(api, crate::keychain::stored_api_key(), |k| std::env::var(k).ok())?)
+    }
+
+    /// A client for credentials already resolved.
+    pub fn from_credentials(creds: Credentials) -> Result<(Self, Credentials), LlmError> {
         let mut client = Self::new(&creds.api_key)?;
         if let Some(url) = &creds.base_url {
             client = client.with_base_url(url);
