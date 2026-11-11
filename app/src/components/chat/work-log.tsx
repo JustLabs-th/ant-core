@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ChevronRightIcon, CircleAlertIcon } from 'lucide-react';
+import antLoading from '@/assets/ant-loading.gif';
 import { clock } from '@/components/chat/turn-activity';
 
 /** What kind of thing a step did, for the one-line summary ("Read 2 files, ran a command"). */
@@ -112,19 +113,9 @@ export function WorkGroup({ steps }: { steps: WorkStep[] }) {
   );
 }
 
-/** Four dots that light up in turn, like Claude Code's. */
-function Dots() {
-  return (
-    <span className="grid size-3.5 shrink-0 grid-cols-2 gap-[3px]" aria-hidden="true">
-      {[0, 1, 3, 2].map((delay, index) => (
-        <span
-          key={index}
-          className="size-1.5 animate-pulse rounded-full bg-orange-500 motion-reduce:animate-none"
-          style={{ animationDelay: `${delay * 0.25}s`, animationDuration: '1s' }}
-        />
-      ))}
-    </span>
-  );
+/** The ant walking while the agent works. */
+function Ant() {
+  return <img src={antLoading} alt="" aria-hidden="true" className="h-5 w-[30px] shrink-0 object-contain" draggable={false} />;
 }
 
 /** The one line that says what the agent is doing right now, with the time it has been at it. */
@@ -138,7 +129,7 @@ export function LiveLine({ text, startedMs }: { text: string; startedMs?: number
   }, [startedMs]);
   return (
     <div role="status" className="flex min-w-0 items-center gap-2.5 py-0.5 text-sm text-muted-foreground">
-      <Dots />
+      <Ant />
       <span className="shimmer min-w-0 truncate">{text}</span>
       {startedMs !== undefined && <span className="shrink-0 tabular-nums">{clock(now - startedMs)}</span>}
     </div>
