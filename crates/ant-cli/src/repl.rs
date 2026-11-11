@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use ant_core::{
     Agent, AgentConfig, AgentError, AnthropicClient, CancellationToken, ContextLimits,
-    HookSettings, Hooks, McpManager, McpServerConfig, PermissionMode, expand_mentions, MediaSettings, MediaSupport, SkillLibrary, SkillSet, WebSearch, load_settings, skill_prompt,
+    CustomDefinitions, HookSettings, Hooks, McpManager, load_custom, McpServerConfig, PermissionMode, expand_mentions, MediaSettings, MediaSupport, SkillLibrary, SkillSet, WebSearch, load_settings_files, skill_prompt,
     PROJECT_FILE, PermissionDecision, PermissionHandler, PermissionRequest, Question, SessionStore,
     ToolContext, ToolRegistry, TurnOutcome, error_chain, load_context_files,
 };
@@ -36,8 +36,9 @@ const HELP: &str = "\
 @path           in a message, attaches that file (text, image or PDF)
 /rewind [n]     list turns that can be undone, or undo turn n and later
 /mcp            list MCP servers and their tools
+/commands       list your custom commands and subagents
 /skills         list installed skills (/skills reload re-reads them)
-/<skill> [text] run a skill directly
+/<name> [text]  run a custom command or a skill
 /exit           quit
 Ctrl+C          stop the current turn";
 
@@ -59,9 +60,14 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     }
 
     // Settings first: they hold deny rules and may hold the API key.
-    let settings = load_settings(
+    let json = match args.output.as_str() {
+        "text" => false,
+        "json" => true,
+        other => bail!("unknown --output `{other}`; use text or json"),
+    };
+    let settings = load_settings_files(
         Some(&home.join("settings.json")),
-        Some(&cwd.join(".ant").join("settings.json")),
+        &[&cwd.join(".ant").join("settings.json"), &cwd.join(".ant").join("settings.local.json")],
     )
     .context("fix or remove the settings file; it may contain deny rules, so it is not skipped")?;
     let (mut client, creds) = AnthropicClient::from_settings(&settings.api)?;
@@ -70,7 +76,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     }
     tracing::info!(source = ?creds.source, base_url = creds.base_url.as_deref(), "API credentials resolved");
     if creds.ignored_env_base_url {
-        println!(
+        eprintln!(
             "note: ignoring ANTHROPIC_BASE_URL from your shell; the API key comes from settings.json, \
              so its `api.base_url` (or the default) is used"
         );
@@ -88,7 +94,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     // Permission prompts travel to this task, which owns stdin. Even with
     // --yes some calls (secrets, destructive commands) still ask.
     let (prompt_tx, mut prompt_rx) = mpsc::channel::<PermissionPrompt>(1);
-    let permissions: Arc<dyn PermissionHandler> = Arc::new(CliPermissions { tx: prompt_tx });
+    let permissions: Arc<dyn PermissionHandler> = Arc::new(CliPermissions { tx: prompt_tx, headless: json });
 
     let (images, pdf) = settings.media.map_or((true, true), MediaSettings::flags);
     let media = MediaSupport { images, pdf };
@@ -101,6 +107,10 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         Some(cwd.join(".ant").join("skills")),
     ));
     for problem in &skills.snapshot().problems {
+        eprintln!("warning: {problem}");
+    }
+    let custom = load_custom(Some(&home), Some(&cwd.join(".ant")));
+    for problem in &custom.problems {
         eprintln!("warning: {problem}");
     }
     let mut config = AgentConfig::new(model.clone(), &cwd).with_project_context(&context_files);
@@ -135,7 +145,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let mut hook_settings = settings.hooks.clone();
     if !settings.project_hooks.is_empty()
-        && approve_project_hooks(&home, &cwd, &settings.project_hooks, &mut stdin).await
+        && approve_project_hooks(&home, &cwd, &settings.project_hooks, &mut stdin, !json).await
     {
         hook_settings.extend(settings.project_hooks.clone());
     }
@@ -143,7 +153,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
 
     let mut mcp_configs = settings.mcp_servers.clone();
     if !settings.project_mcp_servers.is_empty()
-        && approve_project_mcp(&home, &cwd, &settings.project_mcp_servers, &mut stdin).await
+        && approve_project_mcp(&home, &cwd, &settings.project_mcp_servers, &mut stdin, !json).await
     {
         // A project server replaces a user server with the same name.
         mcp_configs.extend(settings.project_mcp_servers.clone());
@@ -165,6 +175,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     agent.set_mode(mode);
     agent.set_hooks(Hooks::new(&hook_settings));
     agent.set_skills(skills.clone());
+    agent.set_agent_definitions(custom.agents.clone());
     // After rules, --yes and hooks: subagents copy them.
     agent.enable_subagents();
     match &settings.web_search {
@@ -193,10 +204,13 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     }
 
     if let Some(prompt) = &args.prompt {
-        let prompt = match expand_skill(&skills.snapshot(), prompt.trim()) {
+        let prompt = match expand_slash(&skills.snapshot(), &custom, prompt.trim()) {
             Some(expanded) => expanded?,
             None => prompt.clone(),
         };
+        if json {
+            return crate::headless::run(&mut agent, &prompt, pricing.as_ref()).await;
+        }
         if let Some(outcome) = drive_turn(&mut agent, &prompt, &mut prompt_rx, &mut stdin).await? {
             ui::print_outcome(&outcome, pricing.as_ref());
         }
@@ -211,6 +225,15 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         println!("session: {id}");
     }
     println!("skills: {} (see /skills)", skills.snapshot().skills.len());
+    if !custom.commands.is_empty() || !custom.agents.is_empty() {
+        println!(
+            "custom: {} command{}, {} subagent{} (see /commands)",
+            custom.commands.len(),
+            if custom.commands.len() == 1 { "" } else { "s" },
+            custom.agents.len(),
+            if custom.agents.len() == 1 { "" } else { "s" }
+        );
+    }
     if agent.mode() != PermissionMode::Default {
         println!("mode: {}", agent.mode().as_str());
     }
@@ -330,11 +353,12 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
             }
             "/skills" => ui::print_skills(&skills.snapshot()),
             "/mcp" => ui::print_mcp(&mcp),
-            c if c.starts_with('/') && expand_skill(&skills.snapshot(), input).is_none() => {
+            "/commands" => ui::print_custom(&custom),
+            c if c.starts_with('/') && expand_slash(&skills.snapshot(), &custom, input).is_none() => {
                 println!("unknown command {c}; type /help or /skills");
             }
             _ => {
-                let text = match expand_skill(&skills.snapshot(), input) {
+                let text = match expand_slash(&skills.snapshot(), &custom, input) {
                     Some(Ok(expanded)) => expanded,
                     Some(Err(err)) => {
                         ui::print_error(&err, log_dir);
@@ -384,10 +408,15 @@ async fn approve_project_hooks(
     cwd: &Path,
     hooks: &HookSettings,
     stdin: &mut StdinLines,
+    interactive: bool,
 ) -> bool {
     use crate::trust::Kind;
     if crate::trust::is_trusted(home, Kind::Hooks, cwd, hooks) {
         return true;
+    }
+    if !interactive {
+        eprintln!("note: this project's hooks are off: they were never approved (run ant once interactively to approve them)");
+        return false;
     }
     println!("This project's .ant/settings.json defines hooks: commands that run on your computer");
     println!("before or after the agent's tool calls. Only allow them if you trust this project.");
@@ -413,10 +442,15 @@ async fn approve_project_mcp(
     cwd: &Path,
     servers: &BTreeMap<String, McpServerConfig>,
     stdin: &mut StdinLines,
+    interactive: bool,
 ) -> bool {
     use crate::trust::Kind;
     if crate::trust::is_trusted(home, Kind::McpServers, cwd, servers) {
         return true;
+    }
+    if !interactive {
+        eprintln!("note: this project's MCP servers are off: they were never approved (run ant once interactively to approve them)");
+        return false;
     }
     println!("This project's .ant/settings.json defines MCP servers: programs or services that give");
     println!("the agent extra tools. Only allow them if you trust this project.");
@@ -433,11 +467,15 @@ async fn approve_project_mcp(
     true
 }
 
-/// `/name args` for an installed skill becomes a prompt carrying the
-/// skill's instructions. `None` when the input is not a skill command.
-fn expand_skill(skills: &SkillSet, input: &str) -> Option<Result<String>> {
+/// `/name args` for a custom command or an installed skill becomes the
+/// prompt to send. A custom command wins over a skill of the same name.
+/// `None` when the input is neither.
+fn expand_slash(skills: &SkillSet, custom: &CustomDefinitions, input: &str) -> Option<Result<String>> {
     let rest = input.strip_prefix('/')?;
     let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    if let Some(command) = custom.command(name) {
+        return Some(Ok(command.prompt(args)));
+    }
     let skill = skills.get(name)?;
     Some(
         skill
@@ -655,11 +693,17 @@ enum PermissionPrompt {
 /// Forwards permission requests to the REPL task, which owns the terminal.
 struct CliPermissions {
     tx: mpsc::Sender<PermissionPrompt>,
+    /// Nobody to ask (`--output json`): refuse what would ask.
+    headless: bool,
 }
 
 #[async_trait]
 impl PermissionHandler for CliPermissions {
     async fn decide(&self, request: &PermissionRequest) -> PermissionDecision {
+        if self.headless {
+            tracing::info!(tool = %request.tool, reason = %request.reason, "refused: nobody to ask in json mode");
+            return PermissionDecision::Unavailable;
+        }
         let (reply, answer) = oneshot::channel();
         let prompt = PermissionPrompt::Permission {
             request: request.clone(),
@@ -672,7 +716,7 @@ impl PermissionHandler for CliPermissions {
     }
 
     fn can_ask(&self) -> bool {
-        true
+        !self.headless
     }
 
     async fn ask(&self, question: &Question) -> Option<String> {

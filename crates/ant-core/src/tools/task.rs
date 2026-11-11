@@ -41,9 +41,14 @@ struct Input {
     /// include every detail it needs and say what to report back.
     prompt: String,
     /// Let the subagent edit files and run commands (asks permission as
-    /// usual). Default false: it can only read and search.
+    /// usual). Default false: it can only read and search. Ignored when
+    /// `agent` names a subagent with its own tool list.
     #[serde(default)]
     allow_edits: bool,
+    /// Name of a subagent listed under "Subagents" in the system prompt,
+    /// to use its instructions and tools.
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 /// What a subagent is built from; copied from the parent agent.
@@ -61,6 +66,7 @@ pub(crate) struct SubagentSpec {
     pub grants: crate::policy::SharedGrants,
     /// Tokens every subagent spent, added up for the parent's total.
     pub usage: Arc<std::sync::Mutex<crate::types::Usage>>,
+    pub agents: Vec<crate::custom::AgentDefinition>,
     pub thinking_budget: Option<u32>,
 }
 
@@ -79,6 +85,23 @@ impl std::fmt::Debug for Task {
 impl Task {
     pub(crate) fn new(spec: SubagentSpec) -> Self {
         Self { spec }
+    }
+
+    /// Only the named tools, from the full set a subagent can have.
+    /// Unknown names are reported.
+    fn registry_named(names: &[String]) -> Result<ToolRegistry, String> {
+        let all = Self::registry(true);
+        let mut r = ToolRegistry::new();
+        for name in names {
+            match all.get(name) {
+                Some(tool) => r.register_arc(tool),
+                None => {
+                    let known: Vec<_> = all.names().collect();
+                    return Err(format!("unknown tool `{name}`; subagents can use: {}", known.join(", ")));
+                }
+            }
+        }
+        Ok(r)
     }
 
     /// Tools for the subagent. Never `task` (no nesting) or `ask_user`.
@@ -128,13 +151,16 @@ impl Tool for Task {
     }
 
     fn is_read_only_call(&self, input: &Value) -> bool {
-        // Read-only subagents may run side by side.
+        // Read-only subagents may run side by side. A named agent may have
+        // any tools, so it runs on its own.
         input.get("allow_edits").and_then(Value::as_bool) != Some(true)
+            && input.get("agent").and_then(Value::as_str).is_none_or(str::is_empty)
     }
 
     fn summarize(&self, input: &Value) -> String {
+        let who = input.get("agent").and_then(Value::as_str).map(|a| format!("[{a}] ")).unwrap_or_default();
         let edits = if input.get("allow_edits").and_then(Value::as_bool) == Some(true) { " (may edit)" } else { "" };
-        format!("{}{edits}", truncate_chars(str_field(input, "description"), 100))
+        format!("{who}{}{edits}", truncate_chars(str_field(input, "description"), 100))
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {
@@ -143,14 +169,41 @@ impl Tool for Task {
             return Err(ToolError::InvalidInput { tool: "task", message: "prompt is empty".into() });
         }
         let spec = &self.spec;
-        let mut config = AgentConfig::new(spec.model.clone(), &ctx.cwd);
-        config.system_prompt = format!("{}{SUBAGENT_PROMPT}", spec.system_prompt);
+        let def = match input.agent.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            None => None,
+            Some(name) => Some(spec.agents.iter().find(|a| a.name == name).ok_or_else(|| {
+                let known: Vec<_> = spec.agents.iter().map(|a| a.name.as_str()).collect();
+                ToolError::InvalidInput {
+                    tool: "task",
+                    message: if known.is_empty() {
+                        format!("no subagent named `{name}`; none are defined")
+                    } else {
+                        format!("no subagent named `{name}`; available: {}", known.join(", "))
+                    },
+                }
+            })?),
+        };
+        let model = def.and_then(|d| d.model.clone()).unwrap_or_else(|| spec.model.clone());
+        let mut config = AgentConfig::new(model, &ctx.cwd);
+        config.system_prompt = match def {
+            Some(d) => format!(
+                "{}{SUBAGENT_PROMPT}\n\n# Your role: {}\n{}",
+                spec.system_prompt, d.name, d.instructions
+            ),
+            None => format!("{}{SUBAGENT_PROMPT}", spec.system_prompt),
+        };
         config.max_steps = SUBAGENT_MAX_STEPS;
         config.max_tokens = spec.max_tokens;
         config.thinking_budget = spec.thinking_budget;
         let mut agent = Agent::new(
             spec.client.clone(),
-            Self::registry(input.allow_edits),
+            match def.and_then(|d| d.tools.as_ref()) {
+                Some(names) => Self::registry_named(names).map_err(|message| ToolError::Failed(format!(
+                    "subagent `{}` can't start: {message}",
+                    def.map_or("", |d| d.name.as_str())
+                )))?,
+                None => Self::registry(input.allow_edits),
+            },
             spec.permissions.clone(),
             ctx.clone(),
             config,

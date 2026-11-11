@@ -27,6 +27,9 @@ pub enum PermissionDecision {
     /// Treated as `Allow` when the request offered nothing to remember.
     AllowAlways,
     Deny,
+    /// Nobody can answer (a non-interactive run): refused, and the model
+    /// is told it can't be approved here rather than that the user said no.
+    Unavailable,
 }
 
 /// A question the model asks the user (the `ask_user` tool).

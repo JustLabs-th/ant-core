@@ -131,6 +131,7 @@ pub struct Agent {
     checkpoints: std::sync::Mutex<Checkpoints>,
     hooks: Hooks,
     subagents: bool,
+    agents: Vec<crate::custom::AgentDefinition>,
     /// Tokens spent by subagents (shared with the `task` tool).
     subagent_usage: Arc<std::sync::Mutex<Usage>>,
     /// Every token spent since the agent was created (or `clear`).
@@ -187,6 +188,7 @@ impl Agent {
             checkpoints: std::sync::Mutex::default(),
             hooks: Hooks::default(),
             subagents: false,
+            agents: Vec::new(),
             subagent_usage: Arc::default(),
             total_usage: Usage::default(),
         }
@@ -233,6 +235,13 @@ impl Agent {
         let mut total = self.total_usage;
         total.add(&self.subagent_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         total
+    }
+
+    /// Named subagents the model may run with `task` (listed in the system
+    /// prompt). Takes effect once subagents are enabled.
+    pub fn set_agent_definitions(&mut self, agents: Vec<crate::custom::AgentDefinition>) {
+        self.agents = agents;
+        self.refresh_subagents();
     }
 
     /// Shares another agent's "always allow" answers (used for subagents).
@@ -438,6 +447,7 @@ impl Agent {
             mode: self.policy.mode(),
             grants: self.policy.shared_grants(),
             usage: self.subagent_usage.clone(),
+            agents: self.agents.clone(),
             thinking_budget: self.config.thinking_budget,
         };
         self.tools.register(crate::tools::Task::new(spec));
@@ -467,6 +477,9 @@ impl Agent {
         let mut prompt = self.config.system_prompt.clone();
         if let Some(lib) = &self.skills {
             prompt.push_str(&render_skills(&lib.snapshot()));
+        }
+        if self.subagents {
+            prompt.push_str(&crate::custom::render_agents(&self.agents));
         }
         if self.policy.mode() == crate::policy::PermissionMode::Plan {
             prompt.push_str(PLAN_MODE_PROMPT);
@@ -850,6 +863,21 @@ impl Agent {
                             "The user denied permission for this tool call. Do not retry it; ask \
                              the user how they would like to proceed."
                                 .to_owned(),
+                        ))
+                    }
+                    PermissionDecision::Unavailable => {
+                        info!(tool = name, %summary, "tool call refused: nobody to approve it");
+                        Err(denied(
+                            events,
+                            id.clone(),
+                            name,
+                            "needs approval, and nobody can approve it in this run",
+                            format!(
+                                "This call needs the user's approval ({}), but this run is \
+                                 non-interactive, so it was refused. Do not retry it. Finish what \
+                                 you can without it and say what was not done.",
+                                ask.reason
+                            ),
                         ))
                     }
                 }

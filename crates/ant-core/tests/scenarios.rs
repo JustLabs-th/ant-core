@@ -703,3 +703,46 @@ async fn mentioned_files_travel_with_the_message() {
     assert!(user.asked().is_empty());
     assert_eq!(agent.list_checkpoints()[0].title, "what is wrong in @src/lib.rs?");
 }
+
+/// A named subagent gets its own instructions and only its listed tools.
+#[tokio::test]
+async fn named_subagent_uses_its_role_and_tools() {
+    use ant_core::load_custom;
+
+    let dir = project();
+    let root = root(&dir);
+    std::fs::create_dir_all(root.join(".ant/agents")).unwrap();
+    std::fs::write(
+        root.join(".ant/agents/counter.md"),
+        "---\ndescription: Counts lines in files\ntools: read_file\n---\nOnly count lines. ROLE-MARKER-42",
+    )
+    .unwrap();
+    let defs = load_custom(None, Some(&root.join(".ant")));
+    assert!(defs.problems.is_empty(), "{:?}", defs.problems);
+
+    let model = Arc::new(ScriptedClient::new([
+        calls(vec![tool("t1", "task", json!({"description": "count", "prompt": "count lib.rs", "agent": "counter"}))]),
+        // subagent: grep is not in its tool list, read_file is
+        calls(vec![tool("g", "grep", json!({"pattern": "fn"}))]),
+        calls(vec![tool("r", "read_file", json!({"path": "src/lib.rs"}))]),
+        text_response("7 lines"),
+        calls(vec![tool("t2", "task", json!({"description": "x", "prompt": "y", "agent": "ghost"}))]),
+        text_response("done"),
+    ]));
+    let user = ScriptedUser::answering([]);
+    let mut agent = agent(&root, model.clone(), user);
+    agent.enable_subagents();
+    agent.set_agent_definitions(defs.agents);
+    assert!(agent.system_prompt().contains("- counter: Counts lines in files"));
+
+    run(&mut agent, "count").await.result.unwrap();
+    let requests = model.requests();
+    // Request 2 is the subagent's first; its tool list is in the request
+    // the mock records only as messages, so check behaviour instead.
+    let sub_after_grep = serde_json::to_string(&requests[2]).unwrap();
+    assert!(sub_after_grep.contains("unknown tool `grep`") || sub_after_grep.contains("Unknown tool") || sub_after_grep.contains("unknown tool"), "{sub_after_grep}");
+    let (report, is_error) = result_for(&model, "t1");
+    assert!(!is_error && report.contains("7 lines"), "{report}");
+    let (ghost, is_error) = result_for(&model, "t2");
+    assert!(is_error && ghost.contains("available: counter"), "{ghost}");
+}

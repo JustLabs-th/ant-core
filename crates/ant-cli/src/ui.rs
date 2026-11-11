@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ant_core::{
-    AgentError, AgentEvent, CheckpointInfo, ContextUsage, McpManager, Pricing, Usage, RewindReport, LlmError, SessionSummary, SkillSet, StopReason, TodoStatus,
+    AgentError, AgentEvent, CheckpointInfo, ContextUsage, CustomDefinitions, McpManager, Pricing, Usage, RewindReport, LlmError, SessionSummary, SkillSet, StopReason, TodoStatus,
     TurnOutcome,
 };
 
@@ -321,6 +321,28 @@ pub fn print_cost(u: &Usage, pricing: Option<&Pricing>) {
             "cost: unknown. Add your provider's prices per million tokens to ~/.ant/settings.json, e.g. \
              \"pricing\": {{\"input\": 3.0, \"output\": 15.0, \"cache_read\": 0.3}}"
         ),
+    }
+}
+
+pub fn print_custom(custom: &CustomDefinitions) {
+    let s = style();
+    if custom.commands.is_empty() && custom.agents.is_empty() {
+        println!(
+            "no custom commands or subagents. Add Markdown files to ~/.ant/commands/ or .ant/commands/ \
+             (use $ARGUMENTS for the text after the command), and to ~/.ant/agents/ or .ant/agents/ \
+             (with a `description:` in frontmatter)"
+        );
+    }
+    for c in &custom.commands {
+        let d = if c.description.is_empty() { c.body.lines().next().unwrap_or("") } else { &c.description };
+        println!("{}/{}{}  {}({}){}  {d}", s.bold, c.name, s.reset, s.dim, c.source, s.reset);
+    }
+    for a in &custom.agents {
+        let tools = a.tools.as_ref().map_or_else(|| "default tools".to_owned(), |t| t.join(", "));
+        println!("{}{}{} {}(subagent, {}; {tools}){}  {}", s.bold, a.name, s.reset, s.dim, a.source, s.reset, a.description);
+    }
+    for p in &custom.problems {
+        println!("{}warning:{} {p}", s.yellow, s.reset);
     }
 }
 

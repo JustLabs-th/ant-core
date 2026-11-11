@@ -238,6 +238,10 @@ impl ToolRegistry {
         r
     }
 
+    pub(crate) fn register_arc(&mut self, tool: Arc<dyn Tool>) {
+        self.tools.insert(tool.name(), tool);
+    }
+
     pub fn register(&mut self, tool: impl Tool + 'static) {
         self.tools.insert(tool.name(), Arc::new(tool));
     }

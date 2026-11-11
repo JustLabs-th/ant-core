@@ -1,5 +1,6 @@
 //! `ant` — terminal front-end for Ant Code.
 
+mod headless;
 mod logging;
 mod paths;
 mod repl;
@@ -54,6 +55,13 @@ pub struct Args {
     /// Approve every tool call without asking. Dangerous.
     #[arg(long)]
     pub yes: bool,
+
+    /// With --prompt: `text` (default) or `json`, which prints one JSON
+    /// event per line and a final `result` line, for scripts and CI.
+    /// Nothing asks in json mode: calls that would ask are refused, so use
+    /// --yes or allow rules for what the run needs.
+    #[arg(long, value_name = "FORMAT", default_value = "text", requires = "prompt")]
+    pub output: String,
 
     /// Run a single prompt and exit instead of starting the REPL.
     #[arg(short, long)]

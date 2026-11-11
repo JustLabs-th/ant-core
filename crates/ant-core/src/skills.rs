@@ -216,14 +216,14 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     }
 }
 
-fn unquote(v: &str) -> String {
+pub(crate) fn unquote(v: &str) -> String {
     let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
     let v = v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(v);
     v.to_owned()
 }
 
 /// Splits `---\n<front>\n---\n<body>`. Tolerates a BOM and CRLF.
-fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
     let text = text.trim_start_matches('\u{feff}');
     let rest = text.strip_prefix("---")?;
     let rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n'))?;
