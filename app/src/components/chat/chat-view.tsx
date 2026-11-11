@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { copyText } from '@/lib/clipboard';
-import { CheckIcon, CopyIcon, FileIcon } from 'lucide-react';
+import { CheckIcon, CopyIcon, FileIcon, Undo2 } from 'lucide-react';
 import { ChainOfThought, type ChainStep } from '@/components/chat/chain-of-thought';
 import { type ConfirmationRequest } from '@/components/chat/confirmation';
 import { ConfirmationQueue } from '@/components/chat/confirmation-queue';
@@ -12,7 +12,7 @@ import { type SandboxRunData } from '@/components/chat/sandbox-run';
 import { Sources, type Source } from '@/components/chat/sources';
 import { StackTrace } from '@/components/chat/stack-trace';
 import { ActivityLine, TurnSummary } from '@/components/chat/turn-activity';
-import type { TokenBreakdown } from '@/lib/codex';
+import type { TokenBreakdown, Decision } from '@/lib/codex';
 
 export interface Message {
   id: string;
@@ -52,7 +52,12 @@ interface ChatViewProps {
   messages: Message[];
   onSend: (text: string, files: File[]) => void | boolean | Promise<boolean | void>;
   controls?: ReactNode;
-  onResolveConfirmation: (messageId: string, confirmationId: string, approved: boolean) => void;
+  onResolveConfirmation: (messageId: string, confirmationId: string, decision: Decision) => void;
+  /** Undo from this user message on (files and conversation). */
+  onRewind?: (messageId: string) => void;
+  onShiftTab?: () => void;
+  /** Text to put back in the box. */
+  draft?: { text: string; key: number } | null;
   connection?: { status: string; error: string; label: string; onReconnect: () => void; onDismiss: () => void };
   running?: boolean;
   loading?: boolean;
@@ -94,6 +99,9 @@ export function ChatView({
   onSend,
   controls,
   onResolveConfirmation,
+  onRewind,
+  onShiftTab,
+  draft,
   connection,
   running = false,
   loading = false,
@@ -214,7 +222,20 @@ export function ChatView({
                       <TurnSummary outcome={message.outcome} elapsedMs={message.elapsedMs} tokens={message.tokens} />
                     )}
                   </div>
-                  {message.text && <CopyMessageButton text={message.text} />}
+                  <div className="flex items-center gap-0.5">
+                    {message.text && <CopyMessageButton text={message.text} />}
+                    {message.role === 'user' && onRewind && !running && (
+                      <button
+                        type="button"
+                        aria-label="Rewind to here"
+                        title="Rewind to here: undo this request and everything after it (files and conversation)"
+                        onClick={() => onRewind(message.id)}
+                        className="w-fit rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/message:opacity-100 hover:bg-muted hover:text-foreground focus-visible:opacity-100"
+                      >
+                        <Undo2 className="size-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             ))}
@@ -238,6 +259,8 @@ export function ChatView({
             onSend={onSend}
             placeholder="พิมพ์ข้อความถึง ant..."
             controls={controls}
+            onShiftTab={onShiftTab}
+            draft={draft}
             disabled={connection ? connection.status !== 'ready' || loading : false}
             running={running}
             onStop={onStop}

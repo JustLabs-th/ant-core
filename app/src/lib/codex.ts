@@ -23,7 +23,13 @@ interface RawMcpServer { name: string; runtimeStatus?: string | null; authStatus
 export interface PublishNote { status: 'saved' | 'open' | 'skipped' | 'error'; message: string; url?: string }
 export interface Connector { id: string; name: string; description?: string; logoUrl?: string; connected: boolean; enabled: boolean }
 interface RawApp { id: string; name: string; description?: string | null; logoUrl?: string | null; isAccessible: boolean; isEnabled: boolean }
-export interface CodexThread { id: string; name?: string | null; preview: string; cwd: string; updatedAt?: number; turns?: WireTurn[] }
+export interface CodexThread { id: string; name?: string | null; preview: string; cwd: string; updatedAt?: number; turns?: WireTurn[]; mode?: Mode }
+/** How much ant may do without asking. */
+export type Mode = 'default' | 'accept-edits' | 'plan';
+/** An answer to an approval card. */
+export type Decision = 'approve' | 'always' | 'deny';
+/** What a rewind put back. */
+export interface RewindResult { prompt: string; restored: string[]; deleted: string[]; failed: { path: string; reason: string }[]; conversationRestored: boolean }
 interface Input { type: string; text?: string; url?: string; path?: string }
 interface Item {
   id: string; type: string; text?: string; content?: Input[]; summary?: string[];
@@ -113,7 +119,7 @@ interface RpcMessage {
     item?: Item; turn?: WireTurn; thread?: CodexThread; error?: { message: string }; willRetry?: boolean;
     tokenUsage?: { total?: RawBreakdown; last?: RawBreakdown; modelContextWindow?: number | null };
     explanation?: string; plan?: { step: string; status: string }[];
-    command?: string; reason?: string; cwd?: string; kind?: string; requestId?: string | number;
+    command?: string; reason?: string; cwd?: string; kind?: string; requestId?: string | number; remember?: string | null;
   };
 }
 interface Envelope { connectionId: number; message: RpcMessage }
@@ -129,6 +135,8 @@ interface Snapshot {
   running: Record<string, string>; loading: Record<string, boolean>;
   /** Tokens each chat has used, from the engine's reports (empty until the first model call). */
   usage: Record<string, ThreadUsage>;
+  /** Each chat's permission mode. */
+  modes: Record<string, Mode>;
 }
 
 export function samePath(left: string, right: string) {
@@ -245,7 +253,7 @@ async function inputs(text: string, files: File[]): Promise<Input[]> {
 }
 
 class CodexClient {
-  private snapshot: Snapshot = { status: isTauri() ? 'connecting' : 'browser', info: null, error: '', account: '', models: [], defaultModel: '', threads: {}, messages: {}, running: {}, loading: {}, usage: {} };
+  private snapshot: Snapshot = { status: isTauri() ? 'connecting' : 'browser', info: null, error: '', account: '', models: [], defaultModel: '', threads: {}, messages: {}, running: {}, loading: {}, usage: {}, modes: {} };
   private listeners = new Set<() => void>();
   private unlisten: UnlistenFn[] = [];
   private connecting: Promise<EngineInfo> | null = null;
@@ -396,7 +404,7 @@ class CodexClient {
     const confirmation: ConfirmationRequest = {
       id: key, command: p.command || item?.command || changes || 'File changes', state: 'requested',
       kind: message.method === 'item/fileChange/requestApproval' ? 'files' : 'command',
-      reason: p.reason, cwd: p.cwd || this.snapshot.threads[p.threadId]?.cwd,
+      reason: p.reason, cwd: p.cwd || this.snapshot.threads[p.threadId]?.cwd, remember: p.remember || undefined,
     };
     turn.approvals = [...(turn.approvals || []).filter(a => a.id !== key), confirmation];
     this.running(p.threadId, p.turnId);
@@ -538,7 +546,7 @@ class CodexClient {
     if (!samePath(result.thread.cwd, path)) throw new Error(`ant ใช้โฟลเดอร์ ${result.thread.cwd} ซึ่งไม่ตรงกับ ${path}; ยังไม่ได้ส่งข้อความ`);
     this.loaded.add(result.thread.id);
     this.turns.set(result.thread.id, []);
-    this.update({ threads: { ...this.snapshot.threads, [result.thread.id]: result.thread } });
+    this.update({ threads: { ...this.snapshot.threads, [result.thread.id]: result.thread }, modes: { ...this.snapshot.modes, [result.thread.id]: result.thread.mode || 'default' } });
     return result.thread;
   };
 
@@ -574,7 +582,7 @@ class CodexClient {
       }
       this.turns.set(threadId, (thread.turns || []).map(turn => ({ ...turn, items: turn.items || [] })));
       this.loaded.add(threadId);
-      this.update({ threads: { ...this.snapshot.threads, [threadId]: thread } });
+      this.update({ threads: { ...this.snapshot.threads, [threadId]: thread }, modes: { ...this.snapshot.modes, [threadId]: this.snapshot.modes[threadId] || thread.mode || 'default' } });
       const live = thread.turns?.find(turn => isActive(turn.status));
       this.running(threadId, live?.id || null);
       const queued = this.buffered.get(threadId) || [];
@@ -597,7 +605,7 @@ class CodexClient {
     this.running(threadId, 'starting');
     try {
       const accepted = rpc<{ turn: WireTurn }>('turn/start', {
-        threadId, input,
+        threadId, input, mode: this.snapshot.modes[threadId] || 'default',
         ...(this.snapshot.models.some(m => m.id === model) ? { model, effort } : {}),
       });
       this.starting.set(threadId, accepted);
@@ -615,10 +623,32 @@ class CodexClient {
     const turnId = this.snapshot.running[threadId];
     if (turnId && turnId !== 'starting') await rpc('turn/interrupt', { threadId, turnId });
   };
-  respond = async (key: string, approved: boolean) => {
+  /** Sets a chat's mode; it applies from the next message on. */
+  setMode = (threadId: string, mode: Mode) => {
+    this.update({ modes: { ...this.snapshot.modes, [threadId]: mode } });
+  };
+
+  /**
+   * Undoes the turn that starts with this user message and every turn after it: files ant changed go
+   * back and the conversation is cut there. Returns the prompt, so it can be edited and sent again.
+   */
+  rewind = async (threadId: string, userMessageId: string): Promise<RewindResult> => {
+    if (this.snapshot.running[threadId]) throw new Error('Stop the session before rewinding');
+    const turns = this.turns.get(threadId) || [];
+    const index = turns.findIndex(turn => turn.items.some(item => item.id === userMessageId));
+    if (index < 0) throw new Error('That message is not in this session');
+    const prompt = (turns[index].items.find(item => item.id === userMessageId)?.content || []).find(input => input.type === 'text')?.text || '';
+    const result = await rpc<{ thread: CodexThread } & Omit<RewindResult, 'prompt'>>('thread/rewind', { threadId, turnsBack: turns.length - index });
+    this.turns.set(threadId, (result.thread.turns || []).map(turn => ({ ...turn, items: turn.items || [] })));
+    this.publish(threadId);
+    return { prompt, restored: result.restored, deleted: result.deleted, failed: result.failed, conversationRestored: result.conversationRestored };
+  };
+
+  respond = async (key: string, decision: Decision) => {
     const request = this.approvals.get(key);
     if (!request) throw new Error('คำขออนุมัตินี้หมดอายุแล้ว');
-    await invoke('codex_respond', { id: request.id, decision: approved ? 'accept' : 'decline' });
+    const approved = decision !== 'deny';
+    await invoke('codex_respond', { id: request.id, decision: decision === 'always' ? 'acceptForSession' : approved ? 'accept' : 'decline' });
     this.approvals.delete(key);
     const { threadId, turnId } = request.params;
     const turn = this.turn(threadId!, turnId!);

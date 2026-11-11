@@ -77,6 +77,7 @@ export function ModelSelector({
         </DropdownMenuContent>
       </DropdownMenu>
 
+      {current.efforts.length > 0 && (
       <DropdownMenu>
         <DropdownMenuTrigger
           render={
@@ -84,7 +85,7 @@ export function ModelSelector({
               type="button"
               variant="ghost"
               size="xs"
-              disabled={disabled || !current.efforts.length}
+              disabled={disabled}
               aria-label={`Effort: ${effortLabels[effort]}`}
             />
           }
@@ -105,6 +106,7 @@ export function ModelSelector({
           </DropdownMenuRadioGroup>
         </DropdownMenuContent>
       </DropdownMenu>
+      )}
     </div>
   );
 }

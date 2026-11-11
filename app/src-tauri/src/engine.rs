@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use ant_core::{
-    Agent, AgentConfig, AgentEvent, ApiProvider, ContentBlock, ContextLimits, Hooks, McpManager, MediaSettings,
+    Agent, AgentConfig, AgentEvent, ApiProvider, PermissionMode, ContentBlock, ContextLimits, Hooks, McpManager, MediaSettings,
     MediaSource, MediaSupport, Message, ModelClient, PROJECT_FILE, PermissionDecision, PermissionHandler,
     PermissionRequest, Role, SessionStore, SkillLibrary, TodoStatus, ToolContext, ToolRegistry, Usage,
     client_from_settings, error_chain, load_context_files, load_custom, load_settings_files,
@@ -145,6 +145,8 @@ impl PermissionHandler for UiPermissions {
             "params": {
                 "threadId": self.thread_id, "turnId": turn, "itemId": request.tool_use_id,
                 "command": command, "reason": request.reason,
+                // What "always allow" would cover; absent when this call must be asked every time.
+                "remember": request.remember,
             },
         });
         let (tx, rx) = oneshot::channel();
@@ -227,7 +229,11 @@ pub async fn codex_respond(app: AppHandle, bridge: State<'_, Bridge>, id: Value,
     let key = id.as_u64().ok_or("unknown approval")?;
     let entry = bridge.pending.lock().map_err(|e| e.to_string())?.remove(&key);
     let (message, tx) = entry.ok_or("This approval request has expired")?;
-    let _ = tx.send(if decision == "accept" { PermissionDecision::Allow } else { PermissionDecision::Deny });
+    let _ = tx.send(match decision.as_str() {
+        "accept" => PermissionDecision::Allow,
+        "acceptForSession" => PermissionDecision::AllowAlways,
+        _ => PermissionDecision::Deny,
+    });
     let c = bridge.connection.lock().await.clone();
     if let Some(c) = c {
         let p = &message["params"];
@@ -261,6 +267,7 @@ pub async fn codex_request(app: AppHandle, bridge: State<'_, Bridge>, method: St
             Ok(json!({}))
         }
         "thread/compact/start" => compact(&app, &c, &params).await,
+        "thread/rewind" => rewind(&c, &params).await,
         "thread/name/set" => {
             let mut meta = load_meta(&c.home);
             meta.names.insert(str_param(&params, "threadId")?.to_owned(), str_param(&params, "name")?.to_owned());
@@ -398,8 +405,8 @@ async fn build_agent(
     Ok(agent)
 }
 
-fn thread_json(id: &str, cwd: &Path, name: Option<&String>, preview: &str, turns: Value) -> Value {
-    json!({"id": id, "name": name, "preview": preview, "cwd": cwd, "updatedAt": now_secs(), "turns": turns})
+fn thread_json(id: &str, cwd: &Path, name: Option<&String>, preview: &str, turns: Value, mode: PermissionMode) -> Value {
+    json!({"id": id, "name": name, "preview": preview, "cwd": cwd, "updatedAt": now_secs(), "turns": turns, "mode": mode.as_str()})
 }
 
 async fn start_thread(app: &AppHandle, bridge: &Bridge, c: &Connection, params: &Value) -> Result<Value, String> {
@@ -416,11 +423,12 @@ async fn start_thread(app: &AppHandle, bridge: &Bridge, c: &Connection, params: 
     agent.attach_session(writer);
     let _ = agent.set_checkpoint_dir(c.home.join("checkpoints").join(&id));
     remember_dir(&id, &cwd);
+    let mode = agent.mode();
     c.threads.lock().await.insert(
         id.clone(),
         Thread { agent: Arc::new(Mutex::new(agent)), cwd: cwd.clone(), cancel: None, turn, usage: Arc::default(), turns_done: 0 },
     );
-    Ok(json!({"thread": thread_json(&id, &cwd, None, "", json!([]))}))
+    Ok(json!({"thread": thread_json(&id, &cwd, None, "", json!([]), mode)}))
 }
 
 async fn resume_thread(app: &AppHandle, bridge: &Bridge, c: &Connection, params: &Value) -> Result<Value, String> {
@@ -452,7 +460,11 @@ async fn resume_thread(app: &AppHandle, bridge: &Bridge, c: &Connection, params:
             Thread { agent: Arc::new(Mutex::new(agent)), cwd: cwd.clone(), cancel: None, turn, usage: Arc::default(), turns_done: count },
         );
     }
-    Ok(json!({"thread": thread_json(&id, &cwd, name.as_ref(), &preview.chars().take(80).collect::<String>(), turns)}))
+    let mode = match threads.get(&id) {
+        Some(t) => t.agent.lock().await.mode(),
+        None => PermissionMode::Default,
+    };
+    Ok(json!({"thread": thread_json(&id, &cwd, name.as_ref(), &preview.chars().take(80).collect::<String>(), turns, mode)}))
 }
 
 // ---- turning saved history into the page's turns ----
@@ -631,8 +643,14 @@ async fn start_turn(app: &AppHandle, c: &Arc<Connection>, params: &Value) -> Res
         t.cancel = Some(cancel.clone());
         (t.agent.clone(), cancel, turn_id, t.usage.clone(), t.cwd.clone())
     };
-    if let Some(model) = params.get("model").and_then(Value::as_str) {
-        agent.lock().await.set_model(model);
+    {
+        let mut a = agent.lock().await;
+        if let Some(model) = params.get("model").and_then(Value::as_str) {
+            a.set_model(model);
+        }
+        if let Some(mode) = params.get("mode").and_then(Value::as_str) {
+            a.set_mode(PermissionMode::parse(mode).ok_or_else(|| format!("unknown mode `{mode}`"))?);
+        }
     }
     crate::changes::note_baseline(&thread_id, &cwd);
 
@@ -717,6 +735,44 @@ async fn compact(app: &AppHandle, c: &Arc<Connection>, params: &Value) -> Result
         emit(&app, c.id, "turn/completed", json!({"threadId": thread_id, "turn": {"id": turn_id, "status": status, "items": [], "error": error, "startedAt": started, "completedAt": now_secs()}}));
     });
     Ok(json!({}))
+}
+
+/// Undoes the last `turnsBack` turns: files go back and the conversation is
+/// cut. Returns the chat as it is now, and what was restored.
+async fn rewind(c: &Arc<Connection>, params: &Value) -> Result<Value, String> {
+    let id = str_param(params, "threadId")?.to_owned();
+    let back = params.get("turnsBack").and_then(Value::as_u64).filter(|n| *n > 0).ok_or("missing `turnsBack`")? as usize;
+    let agent = {
+        let threads = c.threads.lock().await;
+        let t = threads.get(&id).ok_or("open the chat first")?;
+        if t.cancel.is_some() {
+            return Err("stop the chat before rewinding".to_owned());
+        }
+        t.agent.clone()
+    };
+    let (report, mode) = {
+        let mut a = agent.lock().await;
+        let undoable = a.list_checkpoints().len();
+        if back > undoable {
+            return Err(if undoable == 0 {
+                "nothing in this chat can be rewound (its changes were made before undo history was kept)".to_owned()
+            } else {
+                format!("only the last {undoable} request(s) of this chat can be rewound")
+            });
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let report = a.rewind(undoable - back + 1, &tx).ok_or("nothing to rewind")?;
+        (report, a.mode())
+    };
+    let loaded = c.store.load(&id).map_err(|e| error_chain(&e))?;
+    let name = load_meta(&c.home).names.get(&id).cloned();
+    let thread = thread_json(&id, &loaded.meta.cwd, name.as_ref(), "", history_turns(&loaded.messages), mode);
+    Ok(json!({
+        "thread": thread,
+        "restored": report.restored, "deleted": report.deleted,
+        "failed": report.failed.iter().map(|(p, why)| json!({"path": p, "reason": why})).collect::<Vec<_>>(),
+        "conversationRestored": report.conversation_restored,
+    }))
 }
 
 /// Turns agent events into the page's notifications.

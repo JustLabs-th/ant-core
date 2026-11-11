@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { ArrowUpIcon, FileIcon, PlusIcon, SquareIcon, XIcon } from 'lucide-react';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from '@/components/ui/input-group';
 
@@ -7,6 +7,10 @@ interface PromptInputProps {
   placeholder?: string;
   disabled?: boolean;
   controls?: ReactNode;
+  /** Shift+Tab in the box (switches the permission mode). */
+  onShiftTab?: () => void;
+  /** Text to put in the box (e.g. a rewound prompt); applied when it changes. */
+  draft?: { text: string; key: number } | null;
   sending?: boolean;
   running?: boolean;
   onStop?: () => void;
@@ -17,6 +21,8 @@ export function PromptInput({
   placeholder = 'พิมพ์ข้อความ...',
   disabled = false,
   controls,
+  onShiftTab,
+  draft,
   sending = false,
   running = false,
   onStop,
@@ -27,6 +33,10 @@ export function PromptInput({
   const inputRef = useRef<HTMLInputElement>(null);
   const [submitting, setSubmitting] = useState(false);
   const canSend = !disabled && !sending && !running && !submitting && text.trim().length > 0;
+  // A draft handed in from outside (a rewound prompt) replaces the text.
+  useEffect(() => {
+    if (draft) setText(draft.text);
+  }, [draft]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -46,6 +56,11 @@ export function PromptInput({
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === 'Tab' && event.shiftKey && onShiftTab) {
+      event.preventDefault();
+      onShiftTab();
+      return;
+    }
     // Enter sends, Shift+Enter adds a line. Ignore Enter while an IME (e.g. Thai) is composing.
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();

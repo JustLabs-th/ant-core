@@ -11,18 +11,22 @@ export interface ConfirmationRequest {
   kind?: 'command' | 'files';
   reason?: string;
   cwd?: string;
+  /** What "always allow" would cover this session; absent when the call must be asked every time. */
+  remember?: string;
 }
 
 interface ConfirmationProps {
   request: ConfirmationRequest;
   onApprove: () => void;
   onDeny: () => void;
+  /** Allow, and stop asking about `request.remember` for this session. */
+  onAlways?: () => void;
   /** Where this request is in the queue ("1 จาก 3"), shown when several are waiting. */
   position?: string;
   className?: string;
 }
 
-export function Confirmation({ request, onApprove, onDeny, position, className }: ConfirmationProps) {
+export function Confirmation({ request, onApprove, onDeny, onAlways, position, className }: ConfirmationProps) {
   if (request.state === 'requested') {
     return (
       <Item size="sm" variant="outline" className={className}>
@@ -37,11 +41,19 @@ export function Confirmation({ request, onApprove, onDeny, position, className }
           <ItemDescription>{request.reason || 'ant is waiting for your decision.'}</ItemDescription>
           <pre className="mt-2 max-h-52 overflow-auto whitespace-pre-wrap break-all text-xs">{request.command}</pre>
           {request.cwd && <p className="mt-1 break-all text-xs text-muted-foreground">{request.cwd}</p>}
+          {request.remember && onAlways && (
+            <p className="mt-1 text-xs text-muted-foreground">Always allow covers {request.remember} for this session.</p>
+          )}
         </ItemContent>
         <ItemActions>
           <Button onClick={onDeny} size="sm" variant="outline">
             Deny
           </Button>
+          {request.remember && onAlways && (
+            <Button onClick={onAlways} size="sm" variant="outline" title={`Also allow ${request.remember} for this session`}>
+              Always allow
+            </Button>
+          )}
           <Button onClick={onApprove} size="sm">
             Approve
           </Button>

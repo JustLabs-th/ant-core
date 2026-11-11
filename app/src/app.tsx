@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
-import { codex, samePath, useCodex } from '@/lib/codex';
+import { codex, samePath, useCodex, type Decision, type Mode } from '@/lib/codex';
 import { AppSidebar, type Session } from '@/components/layout/app-sidebar';
 import { NewProjectDialog, type Project } from '@/components/dialogs/new-project-dialog';
 import { AppBar } from '@/components/layout/app-bar';
@@ -11,6 +11,7 @@ import { SaveSkillDialog } from '@/components/dialogs/save-skill-dialog';
 import { ConfirmDeleteDialog, type ItemTarget } from '@/components/dialogs/confirm-delete-dialog';
 import { buildSkillDraft, type SkillDraft } from '@/lib/skills';
 import { ModelSelector } from '@/components/chat/model-selector';
+import { ModeSelector, nextMode } from '@/components/chat/mode-selector';
 import { RenameDialog } from '@/components/dialogs/rename-dialog';
 import { SearchDialog } from '@/components/dialogs/search-dialog';
 import { SettingsDialog } from '@/components/dialogs/settings-dialog';
@@ -105,6 +106,8 @@ export function App() {
     startingSession.current = true;
     try {
       const thread = await codex.start(project.path, project.prompt);
+      // A new session keeps the mode shown when it was started (or changed while it was starting).
+      codex.setMode(thread.id, modeRef.current);
       setActiveProjectId(project.id);
       setActiveSessionId(thread.id);
       nav.navigate('home');
@@ -159,6 +162,7 @@ export function App() {
       if (!id) {
         const thread = await codex.start(activeProject.path, activeProject.prompt);
         id = thread.id;
+        codex.setMode(id, modeRef.current);
         setActiveSessionId(id);
       }
       await codex.send(id, text, files, model.modelId, model.effort);
@@ -168,8 +172,32 @@ export function App() {
       return false;
     }
   }
-  function resolveConfirmation(_messageId: string, confirmationId: string, approved: boolean) {
-    void codex.respond(confirmationId, approved).catch(codex.report);
+  function resolveConfirmation(_messageId: string, confirmationId: string, decision: Decision) {
+    void codex.respond(confirmationId, decision).catch(codex.report);
+  }
+  // The mode for a chat not started yet; applied to the session once it exists.
+  const [draftMode, setDraftMode] = useState<Mode>('default');
+  const mode: Mode = activeSessionId ? (engine.modes[activeSessionId] ?? 'default') : draftMode;
+  const modeRef = useRef<Mode>(mode);
+  modeRef.current = mode;
+  function chooseMode(next: Mode) {
+    if (activeSessionId) codex.setMode(activeSessionId, next);
+    else setDraftMode(next);
+  }
+  const [draft, setDraft] = useState<{ text: string; key: number } | null>(null);
+  async function rewindTo(messageId: string) {
+    if (!activeSessionId) return;
+    const ok = window.confirm('Rewind to here? This request and everything after it are undone: files ant changed go back, and the conversation is cut. Changes made by shell commands are not undone.');
+    if (!ok) return;
+    try {
+      const result = await codex.rewind(activeSessionId, messageId);
+      setDraft({ text: result.prompt, key: Date.now() });
+      if (result.failed.length) {
+        codex.report(`Rewound, but some files could not be put back: ${result.failed.map(f => `${f.path} (${f.reason})`).join('; ')}`);
+      }
+    } catch (error) {
+      codex.report(error);
+    }
   }
   const reconnect = () => {
     void codex.connect().catch(codex.report);
@@ -245,6 +273,9 @@ export function App() {
                     messages={activeSession ? (messages[activeSession.id] ?? []) : []}
                     onSend={sendMessage}
                     onResolveConfirmation={resolveConfirmation}
+                    onRewind={messageId => void rewindTo(messageId)}
+                    onShiftTab={() => chooseMode(nextMode(mode))}
+                    draft={draft}
                     running={sessionRunning}
                     loading={!!(activeSessionId && engine.loading[activeSessionId])}
                     onStop={() => {
@@ -258,6 +289,8 @@ export function App() {
                       onDismiss: codex.clearError,
                     }}
                     controls={
+                      <div className="flex items-center gap-1">
+                      <ModeSelector mode={mode} onChange={chooseMode} disabled={engine.status !== 'ready'} />
                       <ModelSelector
                         models={needsSignIn ? [] : engine.models}
                         disabled={needsSignIn || engine.status !== 'ready' || sessionRunning}
@@ -266,6 +299,7 @@ export function App() {
                         onModelChange={model.chooseModel}
                         onEffortChange={model.setEffort}
                       />
+                      </div>
                     }
                   />
                 ) : (

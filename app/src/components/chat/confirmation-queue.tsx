@@ -1,4 +1,5 @@
 import { Confirmation, type ConfirmationRequest } from '@/components/chat/confirmation';
+import type { Decision } from '@/lib/codex';
 
 export interface QueuedConfirmation {
   messageId: string;
@@ -14,7 +15,7 @@ export function ConfirmationQueue({
   onResolve,
 }: {
   items: QueuedConfirmation[];
-  onResolve: (messageId: string, confirmationId: string, approved: boolean) => void;
+  onResolve: (messageId: string, confirmationId: string, decision: Decision) => void;
 }) {
   if (items.length === 0) return null;
   const [first] = items;
@@ -34,8 +35,9 @@ export function ConfirmationQueue({
         className="relative bg-background shadow-sm"
         position={items.length > 1 ? `รอ ${items.length} รายการ` : undefined}
         request={first.request}
-        onApprove={() => onResolve(first.messageId, first.request.id, true)}
-        onDeny={() => onResolve(first.messageId, first.request.id, false)}
+        onApprove={() => onResolve(first.messageId, first.request.id, 'approve')}
+        onAlways={() => onResolve(first.messageId, first.request.id, 'always')}
+        onDeny={() => onResolve(first.messageId, first.request.id, 'deny')}
       />
     </div>
   );
