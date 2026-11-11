@@ -800,15 +800,15 @@ async fn start_turn(app: &AppHandle, c: &Arc<Connection>, params: &Value) -> Res
     }
     {
         let mut a = agent.lock().await;
-        if let Some(model) = params.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
-            if let Err(e) = choose_model(c, &mut a, model) {
-                drop(a);
-                if let Some(t) = c.threads.lock().await.get_mut(&thread_id) {
-                    t.cancel = None;
-                    t.turns_done -= 1;
-                }
-                return Err(e);
+        if let Some(model) = params.get("model").and_then(Value::as_str).filter(|m| !m.is_empty())
+            && let Err(e) = choose_model(c, &mut a, model)
+        {
+            drop(a);
+            if let Some(t) = c.threads.lock().await.get_mut(&thread_id) {
+                t.cancel = None;
+                t.turns_done -= 1;
             }
+            return Err(e);
         }
         if let Some(mode) = params.get("mode").and_then(Value::as_str) {
             a.set_mode(PermissionMode::parse(mode).ok_or_else(|| format!("unknown mode `{mode}`"))?);

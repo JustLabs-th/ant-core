@@ -3,7 +3,8 @@ name = "ant-app"
 description = "Desktop app for Ant Code"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# Tauri 2.12 needs Rust 1.90; the engine crates still build on 1.85.
+rust-version = "1.90"
 license.workspace = true
 
 [[bin]]

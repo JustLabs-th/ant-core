@@ -6,6 +6,8 @@ export interface StepItem {
   type: string;
   status?: string;
   text?: string;
+  /** Reasoning items: what the model thought. */
+  summary?: string[];
   command?: string;
   aggregatedOutput?: string;
   exitCode?: number | null;
@@ -93,7 +95,15 @@ export function toStep(item: StepItem, turnActive: boolean): (WorkStep & { live:
 export function segments(items: StepItem[], turnActive: boolean): { segments: Segment[]; live?: string } {
   const out: Segment[] = [];
   let live: string | undefined;
-  for (const item of items) {
+  for (const [index, item] of items.entries()) {
+    if (item.type === 'reasoning') {
+      const text = (item.summary || []).join('\n\n').trim();
+      // Still thinking while it is the newest thing in a running turn.
+      const running = turnActive && index === items.length - 1;
+      if (text || running) out.push({ kind: 'thinking', id: item.id, text, running });
+      if (running) live = 'Thinking';
+      continue;
+    }
     if (item.type === 'agentMessage') {
       if (item.text?.trim()) out.push({ kind: 'text', id: item.id, text: item.text });
       continue;

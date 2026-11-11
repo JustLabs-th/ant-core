@@ -191,6 +191,8 @@ export function ChatView({
                         {message.segments.map(segment =>
                           segment.kind === 'text' ? (
                             <Markdown key={segment.id}>{segment.text}</Markdown>
+                          ) : segment.kind === 'thinking' ? (
+                            <Reasoning key={segment.id} reasoning={{ text: segment.text, running: segment.running }} />
                           ) : (
                             <WorkGroup key={segment.id} steps={segment.steps} />
                           ),

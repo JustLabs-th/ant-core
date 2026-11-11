@@ -45,6 +45,8 @@ pub struct ModelSettings {
     context_window: Option<u64>,
     media_images: bool,
     media_pdf: bool,
+    /// Tokens the model may think with before answering; `None` is off.
+    thinking_budget: Option<u32>,
     /// The settings file, for people who want to edit the rest by hand.
     path: PathBuf,
 }
@@ -68,6 +70,8 @@ pub struct GeneralInput {
     context_window: Option<u64>,
     media_images: bool,
     media_pdf: bool,
+    #[serde(default)]
+    thinking_budget: Option<u32>,
 }
 
 fn settings_path() -> Result<PathBuf, String> {
@@ -187,7 +191,7 @@ pub fn settings_get() -> Result<ModelSettings, String> {
             None => String::new(),
         },
     };
-    Ok(ModelSettings { providers, default_model, context_window: s.context_window, media_images, media_pdf, path })
+    Ok(ModelSettings { providers, default_model, context_window: s.context_window, media_images, media_pdf, thinking_budget: s.thinking_budget, path })
 }
 
 /// A short id from the name, not yet used by another provider.
@@ -325,6 +329,11 @@ pub fn settings_put(input: GeneralInput) -> Result<(), String> {
         None => map.remove("context_window"),
     };
     map.insert("media".into(), json!({"images": input.media_images, "pdf": input.media_pdf}));
+    match input.thinking_budget {
+        Some(b) if b >= 1024 => map.insert("thinking_budget".into(), json!(b)),
+        Some(_) => return Err("the thinking budget must be at least 1024 tokens".into()),
+        None => map.remove("thinking_budget"),
+    };
     write_checked(&path, &map)
 }
 

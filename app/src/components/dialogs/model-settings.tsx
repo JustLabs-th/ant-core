@@ -23,6 +23,7 @@ interface ModelSettings {
   contextWindow: number | null;
   mediaImages: boolean;
   mediaPdf: boolean;
+  thinkingBudget: number | null;
   path: string;
 }
 
@@ -310,14 +311,14 @@ function ProviderEditor({ draft: initial, onDone, onCancel }: { draft: Draft; on
 export function ModelSettingsPanel({ onSaved }: { onSaved?: () => void }) {
   const [s, setS] = useState<ModelSettings | null>(null);
   const [editing, setEditing] = useState<Draft | null>(null);
-  const [general, setGeneral] = useState<Pick<ModelSettings, 'defaultModel' | 'contextWindow' | 'mediaImages' | 'mediaPdf'> | null>(null);
+  const [general, setGeneral] = useState<Pick<ModelSettings, 'defaultModel' | 'contextWindow' | 'mediaImages' | 'mediaPdf' | 'thinkingBudget'> | null>(null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
 
   async function load() {
     const next = await invoke<ModelSettings>('settings_get');
     setS(next);
-    setGeneral({ defaultModel: next.defaultModel, contextWindow: next.contextWindow, mediaImages: next.mediaImages, mediaPdf: next.mediaPdf });
+    setGeneral({ defaultModel: next.defaultModel, contextWindow: next.contextWindow, mediaImages: next.mediaImages, mediaPdf: next.mediaPdf, thinkingBudget: next.thinkingBudget });
   }
   useEffect(() => {
     if (isTauri()) void load().catch(error => setNote({ ok: false, text: String(error) }));
@@ -416,6 +417,32 @@ export function ModelSettingsPanel({ onSaved }: { onSaved?: () => void }) {
           ))}
         </select>
         <span className="text-xs text-muted-foreground">New sessions start with it. Switch any time from the model menu under the input.</span>
+      </Section>
+
+      <Section title="Thinking">
+        <select
+          aria-label="Thinking"
+          value={general.thinkingBudget ?? 0}
+          onChange={e => setGeneral({ ...general, thinkingBudget: Number(e.target.value) || null })}
+          className="h-9 w-fit rounded-md border bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-ring/50 dark:bg-input/30"
+        >
+          {[
+            [0, 'Off'],
+            [4096, 'Light — 4k tokens'],
+            [16384, 'Medium — 16k tokens'],
+            [32768, 'Deep — 32k tokens'],
+          ].map(([value, label]) => (
+            <option key={value} value={value} className="bg-popover text-popover-foreground">
+              {label}
+            </option>
+          ))}
+          {general.thinkingBudget !== null && ![4096, 16384, 32768].includes(general.thinkingBudget) && (
+            <option value={general.thinkingBudget}>{general.thinkingBudget} tokens</option>
+          )}
+        </select>
+        <span className="text-xs text-muted-foreground">
+          How much Anthropic-compatible models may think before answering; the thinking shows in the chat. Models that always reason (such as many local ones) show theirs either way.
+        </span>
       </Section>
 
       <Section title="Context window">

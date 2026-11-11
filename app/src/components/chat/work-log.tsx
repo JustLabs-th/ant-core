@@ -19,7 +19,10 @@ export interface WorkStep {
 }
 
 /** A turn as it happened: the agent's words and, between them, what it did. */
-export type Segment = { kind: 'text'; id: string; text: string } | { kind: 'work'; id: string; steps: WorkStep[] };
+export type Segment =
+  | { kind: 'text'; id: string; text: string }
+  | { kind: 'work'; id: string; steps: WorkStep[] }
+  | { kind: 'thinking'; id: string; text: string; running: boolean };
 
 const PHRASES: Record<StepKind, [string, string]> = {
   read: ['read a file', 'read {n} files'],
