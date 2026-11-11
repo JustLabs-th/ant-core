@@ -301,7 +301,6 @@ export function App() {
             projectName={activeProject.name}
             projectPath={activeProject.path || null}
             onClose={() => setSkillDraft(null)}
-            onSchedule={() => {}}
           />
         )}
         <SearchDialog

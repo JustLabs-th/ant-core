@@ -165,7 +165,7 @@ function ProjectGroup({
       {open && (
         <SidebarMenu className="gap-px">
           {visible.map(session => (
-            <SidebarMenuItem key={session.id} className="group/session">
+            <SidebarMenuItem key={session.id} className="group/session" data-session-id={session.id}>
               <SidebarMenuButton
                 isActive={session.id === activeSessionId}
                 onClick={() => onSelectSession(session, project)}

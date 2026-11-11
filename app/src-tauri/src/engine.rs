@@ -25,6 +25,8 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
+/// What ant-core puts after a compaction summary (see `Agent::compact`).
+const COMPACTION_ACK: &str = "Understood. I'll continue from that summary.";
 
 /// Where ant keeps its settings, sessions and logs (same as the CLI).
 pub fn ant_home() -> Result<PathBuf, String> {
@@ -427,7 +429,14 @@ async fn resume_thread(app: &AppHandle, bridge: &Bridge, c: &Connection, params:
     let cwd = loaded.meta.cwd.clone();
     let turns = history_turns(&loaded.messages);
     let count = turns.as_array().map_or(0, Vec::len) as u64;
-    let preview = loaded.messages.iter().find(|m| m.role == Role::User).map(Message::text).unwrap_or_default();
+    // The session's own title (its first prompt), even after a compaction replaced that message.
+    let preview = c
+        .store
+        .list()
+        .ok()
+        .and_then(|all| all.into_iter().find(|s| s.id == id))
+        .map(|s| s.title)
+        .unwrap_or_default();
     let name = load_meta(&c.home).names.get(&id).cloned();
 
     let mut threads = c.threads.lock().await;
@@ -527,12 +536,23 @@ fn history_turns(messages: &[Message]) -> Value {
     };
     for m in messages {
         let is_prompt = m.role == Role::User && m.content.iter().any(|b| matches!(b, ContentBlock::Text { .. }));
+        // A compaction summary is shown as a note, not as something the user typed.
+        if is_prompt && m.text().starts_with("[ant] The earlier part of this conversation") {
+            flush(&mut items, &mut turns, n);
+            n += 1;
+            items.push(json!({"id": format!("c{n}"), "type": "contextCompaction"}));
+            continue;
+        }
         if is_prompt {
             flush(&mut items, &mut turns, n);
             n += 1;
             let text = m.text();
-            let shown = text.split("\n\n[ant] Files the user mentioned:").next().unwrap_or(&text).to_owned();
-            let mut content = vec![json!({"type": "text", "text": shown})];
+            let typed = text.split("\n\n[ant] Files the user mentioned:").next().unwrap_or(&text);
+            // Files attached in the page were saved inline as "Attached file: <name>" blocks;
+            // give them back as separate inputs so the page shows a file chip, not the content.
+            let mut parts = typed.split("\n\nAttached file: ");
+            let mut content = vec![json!({"type": "text", "text": parts.next().unwrap_or("")})];
+            content.extend(parts.map(|f| json!({"type": "text", "text": format!("Attached file: {f}")})));
             for b in &m.content {
                 if matches!(b, ContentBlock::Image { .. }) {
                     content.push(json!({"type": "image"}));
@@ -544,6 +564,8 @@ fn history_turns(messages: &[Message]) -> Value {
         if m.role == Role::Assistant {
             for (i, b) in m.content.iter().enumerate() {
                 match b {
+                    // The reply ant adds after a compaction summary is scaffolding, not an answer.
+                    ContentBlock::Text { text } if text == COMPACTION_ACK => {}
                     ContentBlock::Text { text } if !text.trim().is_empty() => {
                         items.push(json!({"id": format!("a{n}-{}-{i}", items.len()), "type": "agentMessage", "text": text}));
                     }
@@ -594,6 +616,8 @@ fn parse_input(params: &Value) -> Result<Vec<ContentBlock>, String> {
 async fn start_turn(app: &AppHandle, c: &Arc<Connection>, params: &Value) -> Result<Value, String> {
     let thread_id = str_param(params, "threadId")?.to_owned();
     let content = parse_input(params)?;
+    // The page shows the prompt from a `userMessage` item, as it was typed.
+    let shown_input = params.get("input").cloned().unwrap_or_else(|| json!([]));
     let (agent, cancel, turn_id, usage, cwd) = {
         let mut threads = c.threads.lock().await;
         let t = threads.get_mut(&thread_id).ok_or("open the chat first")?;
@@ -616,6 +640,19 @@ async fn start_turn(app: &AppHandle, c: &Arc<Connection>, params: &Value) -> Res
     let started = now_secs();
     let (tid, uid) = (thread_id.clone(), turn_id.clone());
     emit(&app, c.id, "turn/started", json!({"threadId": tid, "turn": {"id": uid, "status": "inProgress", "items": [], "startedAt": started}}));
+    // Images are shown as a marker, not their data, to keep the event small.
+    let shown: Vec<Value> = shown_input
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|i| if i["type"] == "image" { json!({"type": "image"}) } else { i.clone() })
+                .collect()
+        })
+        .unwrap_or_default();
+    let user_item = json!({"id": format!("{uid}-user"), "type": "userMessage", "content": shown});
+    emit(&app, c.id, "item/started", json!({"threadId": tid, "turnId": uid, "item": user_item}));
+    emit(&app, c.id, "item/completed", json!({"threadId": tid, "turnId": uid, "item": user_item}));
     tauri::async_runtime::spawn(async move {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let window = agent.lock().await.context_usage().window;
@@ -912,6 +949,22 @@ mod tests {
         assert_eq!(items[2]["exitCode"], 1);
         assert_eq!(items[3]["changes"][0]["diff"], "-a - b\n+a + b");
         assert_eq!(turns[1]["items"][0]["content"][0]["text"], "thanks", "attached file text is not shown again");
+    }
+
+    #[test]
+    fn a_compaction_summary_is_not_shown_as_a_prompt() {
+        let messages = vec![
+            Message::user_text("[ant] The earlier part of this conversation was replaced by this summary to save context.\n\n<summary>x</summary>"),
+            Message { role: Role::Assistant, content: vec![ContentBlock::Text { text: COMPACTION_ACK.into() }] },
+            Message::user_text("next question\n\nAttached file: a.txt\n\nhello"),
+        ];
+        let turns = history_turns(&messages);
+        let first = &turns[0]["items"];
+        assert_eq!(first[0]["type"], "contextCompaction");
+        assert!(first.as_array().unwrap().iter().all(|i| i["type"] != "userMessage"));
+        assert_eq!(first.as_array().unwrap().len(), 1, "the acknowledgement is not shown");
+        assert_eq!(turns[1]["items"][0]["content"][0]["text"], "next question");
+        assert_eq!(turns[1]["items"][0]["content"][1]["text"], "Attached file: a.txt\n\nhello");
     }
 
     #[test]

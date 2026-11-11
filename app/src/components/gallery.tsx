@@ -420,7 +420,6 @@ export function Gallery() {
             projectName="harness"
             projectPath="E:\\Projects\\harness"
             onClose={() => setSkillOpen(false)}
-            onSchedule={() => undefined}
           />
         )}
         <NewProjectDialog open={projectOpen} onOpenChange={setProjectOpen} onCreate={() => undefined} />

@@ -1,5 +1,4 @@
 import { useState, type FormEvent } from 'react';
-import { CalendarClock } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -27,12 +26,10 @@ interface SaveSkillDialogProps {
   projectName: string;
   projectPath: string | null;
   onClose: () => void;
-  /** Called after saving when the person chose to schedule the skill. */
-  onSchedule: (skill: SavedSkill, projectPath: string | null) => void;
 }
 
 // Mount this only while saving, so the fields start from a fresh draft each time.
-export function SaveSkillDialog({ draft, projectName, projectPath, onClose, onSchedule }: SaveSkillDialogProps) {
+export function SaveSkillDialog({ draft, projectName, projectPath, onClose }: SaveSkillDialogProps) {
   const [name, setName] = useState(draft.name);
   const [description, setDescription] = useState(draft.description);
   const [body, setBody] = useState(draft.body);
@@ -45,7 +42,7 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, onSc
   const ready = available && nameOk && description.trim().length > 0 && body.trim().length > 0;
   const exists = error.includes('already exists');
 
-  async function save(overwrite: boolean, thenSchedule: boolean) {
+  async function save(overwrite: boolean) {
     setBusy(true);
     setError('');
     try {
@@ -56,12 +53,7 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, onSc
         content: composeSkill({ name, description, body }),
         overwrite,
       });
-      if (thenSchedule) {
-        onSchedule(result, projectPath);
-        onClose();
-      } else {
-        setSaved(result);
-      }
+      setSaved(result);
     } catch (cause) {
       setError(String(cause));
     } finally {
@@ -71,7 +63,7 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, onSc
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (ready && !busy) void save(false, false);
+    if (ready && !busy) void save(false);
   }
 
   return (
@@ -95,7 +87,7 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, onSc
               </p>
               <p className="break-all rounded-lg border bg-muted/40 p-3 font-mono text-xs">{saved.path}</p>
               <p className="text-xs text-muted-foreground">
-                เรียกใช้ใน session ถัดไปได้โดยพิมพ์ชื่อ skill หรือตั้งเวลาให้รันอัตโนมัติ
+                ant จะใช้ skill นี้เองเมื่องานตรงกับคำอธิบาย หรือเรียกตรงๆ ด้วย /ชื่อ skill ใน CLI
               </p>
             </div>
           ) : (
@@ -156,7 +148,7 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, onSc
                   >
                     <span>โปรเจกต์นี้</span>
                     <span className="text-xs font-normal opacity-70">
-                      {projectPath ? `${projectName} · .agents/skills` : 'โปรเจกต์นี้ยังไม่มีโฟลเดอร์'}
+                      {projectPath ? `${projectName} · .ant/skills` : 'โปรเจกต์นี้ยังไม่มีโฟลเดอร์'}
                     </span>
                   </Button>
                   <Button
@@ -167,7 +159,7 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, onSc
                     className="h-auto flex-col items-start gap-0.5 py-2"
                   >
                     <span>ทุกโปรเจกต์</span>
-                    <span className="text-xs font-normal opacity-70">~/.agents/skills</span>
+                    <span className="text-xs font-normal opacity-70">~/.ant/skills</span>
                   </Button>
                 </div>
               </fieldset>
@@ -184,7 +176,7 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, onSc
                       size="sm"
                       className="w-fit"
                       disabled={busy}
-                      onClick={() => void save(true, false)}
+                      onClick={() => void save(true)}
                     >
                       เขียนทับ skill เดิม
                     </Button>
@@ -200,28 +192,14 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, onSc
                 <Button type="button" variant="outline" onClick={onClose}>
                   เสร็จสิ้น
                 </Button>
-                <Button
-                  type="button"
-                  onClick={() => {
-                    onSchedule(saved, projectPath);
-                    onClose();
-                  }}
-                >
-                  <CalendarClock aria-hidden="true" />
-                  ตั้งเวลารัน
-                </Button>
               </>
             ) : (
               <>
                 <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
                   ยกเลิก
                 </Button>
-                <Button type="submit" variant="outline" disabled={!ready || busy}>
+                <Button type="submit" disabled={!ready || busy}>
                   {busy ? 'กำลังบันทึก…' : 'บันทึก'}
-                </Button>
-                <Button type="button" disabled={!ready || busy} onClick={() => void save(false, true)}>
-                  <CalendarClock aria-hidden="true" />
-                  บันทึกและตั้งเวลา
                 </Button>
               </>
             )}
