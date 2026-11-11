@@ -12,9 +12,14 @@ import { type SandboxRunData } from '@/components/chat/sandbox-run';
 import { Sources, type Source } from '@/components/chat/sources';
 import { StackTrace } from '@/components/chat/stack-trace';
 import { ActivityLine, TurnSummary } from '@/components/chat/turn-activity';
+import { LiveLine, WorkGroup, type Segment } from '@/components/chat/work-log';
 import type { TokenBreakdown, Decision } from '@/lib/codex';
 
 export interface Message {
+  /** The turn in order: text, and the steps taken between pieces of text. */
+  segments?: Segment[];
+  /** While the turn runs: what the agent is doing right now. */
+  live?: string;
   id: string;
   role: 'user' | 'assistant';
   text: string;
@@ -177,6 +182,28 @@ export function ChatView({
                   <div
                     className={`text-sm leading-relaxed ${message.role === 'user' ? 'rounded-2xl bg-muted px-4 py-2.5' : 'flex w-full min-w-0 flex-col gap-3 px-1'}`}
                   >
+                    {message.role === 'assistant' && message.segments ? (
+                      <>
+                        {message.plan && <Plan plan={message.plan} />}
+                        {message.segments.map(segment =>
+                          segment.kind === 'text' ? (
+                            <Markdown key={segment.id}>{segment.text}</Markdown>
+                          ) : (
+                            <WorkGroup key={segment.id} steps={segment.steps} />
+                          ),
+                        )}
+                        {message.running && (
+                          <LiveLine text={message.live || message.activity || 'Working'} startedMs={message.startedMs} />
+                        )}
+                        {message.errors?.map((stack, index) => (
+                          <StackTrace key={index} stack={stack} defaultOpen />
+                        ))}
+                        {!message.running && message.outcome && (
+                          <TurnSummary outcome={message.outcome} elapsedMs={message.elapsedMs} tokens={message.tokens} />
+                        )}
+                      </>
+                    ) : (
+                    <>
                     {/* While it works, what the agent is doing sits above the plan, so it is seen first. */}
                     {message.role === 'assistant' && message.running && message.activity && (
                       <ActivityLine
@@ -221,9 +248,11 @@ export function ChatView({
                     {message.role === 'assistant' && !message.running && message.outcome && (
                       <TurnSummary outcome={message.outcome} elapsedMs={message.elapsedMs} tokens={message.tokens} />
                     )}
+                    </>
+                    )}
                   </div>
                   <div className="flex items-center gap-0.5">
-                    {message.text && <CopyMessageButton text={message.text} />}
+                    {message.text && !message.running && <CopyMessageButton text={message.text} />}
                     {message.role === 'user' && onRewind && !running && (
                       <button
                         type="button"

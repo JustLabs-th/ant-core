@@ -4,7 +4,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { Message } from '@/components/chat/chat-view';
 import type { ConfirmationRequest } from '@/components/chat/confirmation';
 import type { PlanData } from '@/components/chat/plan';
-import { derivePlan } from '@/lib/work-plan';
+import { segments } from '@/lib/steps';
 import type { ModelInfo, Effort } from '@/lib/models';
 
 export interface EngineInfo { connectionId: number; binary: string; cwd: string; server: { userAgent?: string } }
@@ -184,8 +184,9 @@ function renderTurns(turns: Turn[]): Message[] {
       text: turn.items.filter(item => item.type === 'agentMessage').map(item => item.text || '').filter(Boolean).join('\n\n')
         || (compaction && turn.status === 'completed' ? 'Context compacted.' : ''),
       reasoning: reasoning.length ? { text: reasoning.flatMap(item => item.summary || []).join('\n\n'), running: isActive(turn.status) && !turn.items.some(item => item.type === 'agentMessage') } : undefined,
-      // The model's own plan when it made one; otherwise one built from what it actually did.
-      plan: turn.plan || derivePlan(turn.items, (users[users.length - 1]?.text || ''), isActive(turn.status)),
+      // Only the model's own plan (todo_write); what it did shows as steps instead.
+      plan: turn.plan,
+      ...(() => { const s = segments(turn.items, isActive(turn.status)); return { segments: s.segments, live: s.live }; })(),
       publish: turn.publish,
       running: isActive(turn.status) || undefined,
       // What the agent is doing now, how long this turn has gone on and what it has cost in tokens.
@@ -200,7 +201,10 @@ function renderTurns(turns: Turn[]): Message[] {
       confirmations: turn.approvals,
       errors: turn.error ? [turn.error.message] : undefined,
     };
-    return [...users, ...(assistant.text || compaction || reasoning.length || runs.length || steps.length || turn.plan || turn.error || turn.approvals?.length || turn.publish ? [assistant] : [])];
+    const shown = assistant.text || compaction || (assistant.segments?.length ?? 0) > 0 || isActive(turn.status) || turn.plan || turn.error || turn.approvals?.length;
+    // A compaction has no text of its own: say it happened.
+    if (compaction && !assistant.segments?.some(s => s.kind === 'text')) assistant.segments = [...(assistant.segments || []), { kind: 'text', id: `compact-${turn.id}`, text: 'Context compacted.' }];
+    return [...users, ...(shown ? [assistant] : [])];
   });
 }
 
