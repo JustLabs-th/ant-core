@@ -68,7 +68,16 @@ export function App() {
       Object.values(engine.threads)
         .filter(thread => samePath(thread.cwd, project.path))
         .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-        .map(thread => ({ id: thread.id, title: thread.name || thread.preview || 'New session' })),
+        .map(thread => ({
+          id: thread.id,
+          title: thread.name || thread.preview || 'New session',
+          // What the sidebar marks: waiting for an approval, or working.
+          status: (messages[thread.id] ?? []).some(m => m.confirmations?.some(c => c.state === 'requested'))
+            ? ('approval' as const)
+            : engine.running[thread.id]
+              ? ('running' as const)
+              : undefined,
+        })),
     ]),
   );
   const activeSession =
@@ -197,6 +206,9 @@ export function App() {
           <AppSidebar
             onNavigate={nav.navigate}
             onOpenSettings={() => setSettingsOpen(true)}
+            onOpenSearch={() => setSearchOpen(true)}
+            onNew={() => (activeProject ? void startNewSession(activeProject) : setNewProjectOpen(true))}
+            footerDetail={engine.models.find(m => m.id === model.modelId)?.name || model.modelId || undefined}
             projects={projects}
             sessions={sessions}
             activeProjectId={activeProjectId}
