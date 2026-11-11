@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { codex, type useCodex } from '@/lib/codex';
 
@@ -26,41 +26,13 @@ type Engine = Pick<ReturnType<typeof useCodex>, 'status' | 'info'>;
 
 /**
  * The projects Ant Code knows about and which one is open. They are kept in local storage; ant owns
- * the sessions. On the very first start (nothing stored) the folder ant was started in, if any, becomes the first project.
+ * the sessions. Projects are only ever added by the user (Add project): none appear on their own.
  */
 export function useProjects(engine: Engine) {
   const [projects, setProjects] = useState<Project[]>(readProjects);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(() => readProjects()[0]?.id || null);
-  const configuredAtMount = useRef(false);
-  const startupComplete = useRef(false);
 
   useEffect(() => {
-    try {
-      configuredAtMount.current = localStorage.getItem(PROJECTS_KEY) !== null;
-    } catch {
-      /* unavailable storage */
-    }
-  }, []);
-
-  useEffect(() => {
-    if (engine.status !== 'ready' || !engine.info || startupComplete.current) return;
-    startupComplete.current = true;
-    // ant reports a folder only when it was started inside a project.
-    if (!projects.length && !configuredAtMount.current && engine.info.cwd) {
-      const path = engine.info.cwd;
-      const project = {
-        id: crypto.randomUUID(),
-        name: path.split(/[\\/]/).filter(Boolean).pop() || 'ant',
-        path,
-        prompt: '',
-      };
-      setProjects([project]);
-      setActiveProjectId(project.id);
-    }
-  }, [engine.status, engine.info, projects.length]);
-
-  useEffect(() => {
-    if (!projects.length && !startupComplete.current) return;
     try {
       localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects));
     } catch {

@@ -188,15 +188,8 @@ pub async fn codex_connect(bridge: State<'_, Bridge>) -> Result<Value, String> {
 }
 
 fn info(c: &Connection) -> Value {
-    // The folder the app was started in, when that looks like a project (not the
-    // home folder or the app's own folder); the page offers it as the first project.
-    let cwd = std::env::current_dir()
-        .ok()
-        .filter(|d| d.join(".git").exists() || d.join(".ant").is_dir() || d.join(PROJECT_FILE).is_file())
-        .filter(|d| !same_dir(d, &c.home))
-        .map(|d| d.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    json!({"connectionId": c.id, "binary": "ant-core", "cwd": cwd, "server": {"userAgent": concat!("ant/", env!("CARGO_PKG_VERSION"))}})
+    // No folder: the page never adds a project by itself.
+    json!({"connectionId": c.id, "binary": "ant-core", "cwd": "", "server": {"userAgent": concat!("ant/", env!("CARGO_PKG_VERSION"))}})
 }
 
 pub async fn disconnect(bridge: &Bridge) {
