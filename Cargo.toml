@@ -9,6 +9,8 @@ rust-version = "1.85"
 license = "MIT"
 
 [workspace.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+croner = "2"
 ant-core = { path = "crates/ant-core" }
 anyhow = "1"
 async-trait = "0.1"

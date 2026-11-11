@@ -7,6 +7,8 @@ import { AppBar } from '@/components/layout/app-bar';
 import { NoProject } from '@/components/layout/no-project';
 import { ChatView } from '@/components/chat/chat-view';
 import { ConnectorsPage } from '@/components/connectors/connectors-page';
+import { SchedulesPage, type ScheduleFire } from '@/components/schedules/schedules-page';
+import { listen } from '@tauri-apps/api/event';
 import { SaveSkillDialog } from '@/components/dialogs/save-skill-dialog';
 import { ConfirmDeleteDialog, type ItemTarget } from '@/components/dialogs/confirm-delete-dialog';
 import { buildSkillDraft, type SkillDraft } from '@/lib/skills';
@@ -88,7 +90,8 @@ export function App() {
   const activeRuns = (activeSessionId ? (messages[activeSessionId] ?? []) : []).flatMap(message => message.runs ?? []);
   const sessionRunning = !!(activeSessionId && engine.running[activeSessionId]);
   const connectorsPage = nav.page === 'connectors';
-  const sidePage = connectorsPage;
+  const schedulesPage = nav.page === 'schedules';
+  const sidePage = connectorsPage || schedulesPage;
 
   function selectProject(project: Project) {
     setActiveProjectId(project.id);
@@ -195,6 +198,27 @@ export function App() {
         return false;
     }
   }
+
+  // A scheduled task is due: run it in a new session of its project, like a typed message.
+  const runScheduled = useRef<(s: ScheduleFire) => Promise<void>>(async () => {});
+  runScheduled.current = async (s: ScheduleFire) => {
+    try {
+      const project = projects.find(p => samePath(p.path, s.cwd));
+      const thread = await codex.start(s.cwd, project?.prompt || '');
+      codex.setMode(thread.id, s.mode);
+      await codex.rename(thread.id, `${s.name} · ${new Date().toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}`).catch(() => {});
+      await codex.send(thread.id, s.prompt, [], model.modelId, model.effort);
+    } catch (error) {
+      codex.report(`Scheduled task ${s.name} could not start: ${String(error)}`);
+    }
+  };
+  useEffect(() => {
+    if (!isTauri()) return;
+    const off = listen<ScheduleFire>('schedule-fire', event => void runScheduled.current(event.payload));
+    return () => {
+      void off.then(stop => stop());
+    };
+  }, []);
 
   async function sendMessage(text: string, files: File[]) {
     if (!activeProject || needsSignIn) return false;
@@ -305,6 +329,8 @@ export function App() {
               <main className="flex min-h-0 min-w-0 flex-1 flex-col" aria-labelledby="page-title">
                 {connectorsPage ? (
                   <ConnectorsPage engineReady={engine.status === 'ready'} />
+                ) : schedulesPage ? (
+                  <SchedulesPage projects={projects} defaultCwd={activeProject?.path} />
                 ) : activeProject ? (
                   <ChatView
                     title={activeSession?.title ?? activeProject.name}

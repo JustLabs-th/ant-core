@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  CalendarClock,
   ChevronDown,
   ChevronRight,
   Ellipsis,
@@ -33,7 +34,7 @@ import {
 } from '@/components/ui/sidebar';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 
-export type Page = 'home' | 'connectors';
+export type Page = 'home' | 'connectors' | 'schedules';
 
 export interface Session {
   id: string;
@@ -292,6 +293,7 @@ export function AppSidebar({
     { label: 'Search', icon: Search, onClick: onOpenSearch },
     { label: 'Add project', icon: FolderPlus, onClick: onNewProject },
     { label: 'Connectors', icon: Plug, onClick: () => navigate('connectors') },
+    { label: 'Scheduled', icon: CalendarClock, onClick: () => navigate('schedules') },
   ];
 
   return (
