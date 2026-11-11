@@ -4,7 +4,6 @@ import {
   ChevronRight,
   Ellipsis,
   FolderPlus,
-  Loader2,
   Pencil,
   Plug,
   Plus,
@@ -31,6 +30,7 @@ import {
   SidebarRail,
   useSidebar,
 } from '@/components/ui/sidebar';
+import antLoading from '@/assets/ant-loading.gif';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 
 export type Page = 'home' | 'connectors';
@@ -57,7 +57,7 @@ function readCollapsed(): string[] {
 /** What a session is doing, as a small mark at the end of its row. */
 function StatusMark({ status }: { status?: Session['status'] }) {
   if (status === 'running') {
-    return <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" aria-label="Working" />;
+    return <img src={antLoading} alt="Working" className="h-3.5 w-[21px] shrink-0 object-contain" draggable={false} />;
   }
   if (status === 'approval') {
     return (

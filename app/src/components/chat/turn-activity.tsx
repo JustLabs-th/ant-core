@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ChevronRightIcon } from 'lucide-react';
+import antLoading from '@/assets/ant-loading.gif';
 import type { TokenBreakdown } from '@/lib/codex';
 
 /** 12.3k, 812, 1.2M. */
@@ -30,23 +31,13 @@ export function words(ms: number) {
   return parts.join(' ');
 }
 
-/** Four dots in a square that light up one after another. */
-function DotsSpinner() {
-  return (
-    <span className="grid size-3.5 shrink-0 grid-cols-2 gap-[3px]" role="img" aria-label="Working">
-      {[0, 1, 3, 2].map((delay, index) => (
-        <span
-          key={index}
-          className="size-1.5 animate-pulse rounded-full bg-violet-500 motion-reduce:animate-none"
-          style={{ animationDelay: `${delay * 0.25}s`, animationDuration: '1s' }}
-        />
-      ))}
-    </span>
-  );
+/** The ant walking while the agent works. */
+function AntSpinner() {
+  return <img src={antLoading} alt="Working" className="h-5 w-[30px] shrink-0 object-contain" draggable={false} />;
 }
 
 /**
- * The bar shown while the agent works: a dots spinner, what it is working on (the plan's current step, else what
+ * The bar shown while the agent works: a walking ant, what it is working on (the plan's current step, else what
  * it is doing), and the time; the arrow opens the details (what it is doing, time, tokens so far).
  */
 export function ActivityLine({
@@ -83,7 +74,7 @@ export function ActivityLine({
         aria-expanded={open}
         className="flex w-full min-w-0 items-center gap-3 rounded-md py-1 text-left"
       >
-        <DotsSpinner />
+        <AntSpinner />
         <span className="shimmer min-w-0 flex-1 truncate" title={title}>
           {title}
         </span>
@@ -94,7 +85,7 @@ export function ActivityLine({
         />
       </button>
       {open && (
-        <dl className="ml-[26px] grid grid-cols-[auto_1fr] gap-x-4 gap-y-0.5 text-xs text-muted-foreground">
+        <dl className="ml-[42px] grid grid-cols-[auto_1fr] gap-x-4 gap-y-0.5 text-xs text-muted-foreground">
           <dt>Doing</dt>
           <dd className="text-foreground">{activity}</dd>
           {time && (
