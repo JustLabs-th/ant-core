@@ -22,6 +22,11 @@ const MarkdownChart = lazy(() =>
   import('@/components/chat/markdown-chart').then(module => ({ default: module.MarkdownChart })),
 );
 
+// mermaid is larger still; same idea. A diagram that fails to parse shows as code.
+const MarkdownMermaid = lazy(() =>
+  import('@/components/chat/markdown-mermaid').then(module => ({ default: module.MarkdownMermaid })),
+);
+
 function textOf(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
   if (Array.isArray(node)) return node.map(textOf).join('');
@@ -76,6 +81,14 @@ const components: Components = {
           </Suspense>
         );
       }
+    }
+    if (language === 'mermaid') {
+      const block = <CodeBlock language={language}>{inner}</CodeBlock>;
+      return (
+        <Suspense fallback={<div className="my-3 h-40 animate-pulse rounded-lg border bg-muted/30" />}>
+          <MarkdownMermaid source={textOf(inner)} fallback={block} />
+        </Suspense>
+      );
     }
     return <CodeBlock language={language}>{inner}</CodeBlock>;
   },

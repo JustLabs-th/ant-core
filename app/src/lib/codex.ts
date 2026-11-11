@@ -28,6 +28,7 @@ export interface CodexThread { id: string; name?: string | null; preview: string
 export type Mode = 'default' | 'accept-edits' | 'plan';
 /** An answer to an approval card. */
 export type Decision = 'approve' | 'always' | 'deny';
+import type { ProjectTrust } from '@/components/chat/project-trust';
 
 /** Something `/name` runs: an app command, a custom command or a skill. */
 export interface SlashCommand {
@@ -430,6 +431,16 @@ class CodexClient {
     turn.approvals = [...(turn.approvals || []).filter(a => a.id !== key), confirmation];
     this.running(p.threadId, p.turnId);
     this.publish(p.threadId);
+  };
+
+  /** A project's own hooks and MCP servers, and whether they were approved. */
+  projectTrust = async (cwd: string): Promise<ProjectTrust> => {
+    await this.connect();
+    return rpc<ProjectTrust>('project/trust/read', { cwd });
+  };
+  trustProject = async (cwd: string, what: { hooks: boolean; mcp: boolean }): Promise<ProjectTrust> => {
+    await this.connect();
+    return rpc<ProjectTrust>('project/trust/set', { cwd, ...what });
   };
 
   /** Custom commands and skills that `/name` runs in this folder. */

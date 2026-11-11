@@ -8,6 +8,7 @@ import { NoProject } from '@/components/layout/no-project';
 import { ChatView } from '@/components/chat/chat-view';
 import { ConnectorsPage } from '@/components/connectors/connectors-page';
 import { SchedulesPage, type ScheduleFire } from '@/components/schedules/schedules-page';
+import { ProjectTrustCard, needsTrust, type ProjectTrust } from '@/components/chat/project-trust';
 import { listen } from '@tauri-apps/api/event';
 import { SaveSkillDialog } from '@/components/dialogs/save-skill-dialog';
 import { ConfirmDeleteDialog, type ItemTarget } from '@/components/dialogs/confirm-delete-dialog';
@@ -174,6 +175,34 @@ export function App() {
       live = false;
     };
   }, [projectPath, engine.status, activeSessionId]);
+  // A project's own hooks and MCP servers wait for the user's approval.
+  const [trust, setTrust] = useState<ProjectTrust | null>(null);
+  const [trustBusy, setTrustBusy] = useState(false);
+  const [trustDismissed, setTrustDismissed] = useState<string[]>([]);
+  useEffect(() => {
+    setTrust(null);
+    if (!projectPath || engine.status !== 'ready') return;
+    let live = true;
+    codex.projectTrust(projectPath).then(t => live && setTrust(t), () => {});
+    return () => {
+      live = false;
+    };
+  }, [projectPath, engine.status]);
+  async function allowProject() {
+    if (!trust || !projectPath) return;
+    setTrustBusy(true);
+    try {
+      setTrust(await codex.trustProject(projectPath, { hooks: !trust.hooksTrusted, mcp: !trust.mcpTrusted }));
+    } catch (error) {
+      codex.report(error);
+    } finally {
+      setTrustBusy(false);
+    }
+  }
+  const trustNotice =
+    needsTrust(trust) && !trustDismissed.includes(projectPath) ? (
+      <ProjectTrustCard trust={trust!} busy={trustBusy} onAllow={() => void allowProject()} onDismiss={() => setTrustDismissed(list => [...list, projectPath])} />
+    ) : null;
   const slashCommands = [...appCommands, ...engineCommands.filter(c => !appCommands.some(a => a.name === c.name))];
 
   /** Runs an app command; false when `text` is not one. */
@@ -342,6 +371,7 @@ export function App() {
                     onSend={sendMessage}
                     onResolveConfirmation={resolveConfirmation}
                     commands={slashCommands}
+                    notice={trustNotice}
                     onRewind={messageId => void rewindTo(messageId)}
                     onShiftTab={() => chooseMode(nextMode(mode))}
                     draft={draft}

@@ -57,7 +57,7 @@ pub fn remember(home: &Path, kind: Kind, cwd: &Path, value: &impl Serialize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ant_core::{HookSettings, HookSpec};
+    use crate::{HookSettings, HookSpec};
 
     #[test]
     fn approval_is_per_folder_kind_and_exact() {

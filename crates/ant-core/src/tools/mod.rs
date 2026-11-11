@@ -6,6 +6,7 @@ mod grep;
 mod html;
 mod multi_edit;
 mod notebook;
+mod office;
 mod read_file;
 mod search;
 mod ask_user;

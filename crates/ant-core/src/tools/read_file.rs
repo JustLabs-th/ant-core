@@ -28,6 +28,8 @@ fn media_type(path: &std::path::Path) -> Option<&'static str> {
 
 const DEFAULT_LIMIT: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
+/// Office files hold pictures, so they may be larger; only their text is read.
+const MAX_OFFICE_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -55,7 +57,8 @@ impl Tool for ReadFile {
         "Read a UTF-8 text file. Each output line is prefixed with its 1-based line number and a tab \
          (the prefix is not part of the file). Use offset and limit to page through large files. \
          Images (png, jpg, gif, webp) and PDFs are shown to you as they are, when the model \
-         supports it."
+         supports it. Word (.docx), PowerPoint (.pptx) and spreadsheets (.xlsx, .xls, .ods) are \
+         returned as text: headings, lists and tables; slides with their notes; sheets as tables."
     }
 
     fn input_schema(&self) -> Value {
@@ -124,28 +127,39 @@ impl Tool for ReadFile {
                 path.display()
             )));
         }
-        if meta.len() > MAX_FILE_BYTES {
+        let office = super::office::kind(&path);
+        let max = if office.is_some() { MAX_OFFICE_BYTES } else { MAX_FILE_BYTES };
+        if meta.len() > max {
             return Err(ToolError::Failed(format!(
-                "`{}` is {} bytes, over the {MAX_FILE_BYTES} byte limit; use the shell tool to inspect parts of it",
+                "`{}` is {} bytes, over the {max} byte limit; use the shell tool to inspect parts of it",
                 path.display(),
                 meta.len()
             )));
         }
 
-        let bytes = tokio::fs::read(&path)
-            .await
-            .map_err(|e| ToolError::io("read", &path, e))?;
-        if super::notebook::is_notebook(&path) {
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                return super::notebook::render(text, &path);
+        let text = if let Some(kind) = office {
+            // Word, PowerPoint and spreadsheets come back as text, paged like any file.
+            let p = path.clone();
+            tokio::task::spawn_blocking(move || super::office::to_text(&p, kind))
+                .await
+                .map_err(|e| ToolError::Failed(e.to_string()))?
+                .map_err(|why| ToolError::Failed(format!("`{}`: {why}", path.display())))?
+        } else {
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|e| ToolError::io("read", &path, e))?;
+            if super::notebook::is_notebook(&path) {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    return super::notebook::render(text, &path);
+                }
             }
-        }
-        let text = String::from_utf8(bytes).map_err(|_| {
-            ToolError::Failed(format!(
-                "`{}` is not valid UTF-8 text (it may be a binary file)",
-                path.display()
-            ))
-        })?;
+            String::from_utf8(bytes).map_err(|_| {
+                ToolError::Failed(format!(
+                    "`{}` is not valid UTF-8 text (it may be a binary file)",
+                    path.display()
+                ))
+            })?
+        };
         if text.is_empty() {
             return Ok("(file is empty)".to_owned());
         }

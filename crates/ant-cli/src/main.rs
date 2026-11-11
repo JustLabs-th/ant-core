@@ -4,7 +4,6 @@ mod headless;
 mod logging;
 mod paths;
 mod repl;
-mod trust;
 mod ui;
 
 use std::path::PathBuf;

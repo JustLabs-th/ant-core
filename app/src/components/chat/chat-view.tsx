@@ -51,6 +51,8 @@ export interface Message {
 }
 
 interface ChatViewProps {
+  /** Shown above the input, e.g. the project's settings to approve. */
+  notice?: ReactNode;
   /** What typing `/` in the box offers. */
   commands?: SlashCommand[];
   title: string;
@@ -107,6 +109,7 @@ export function ChatView({
   controls,
   onResolveConfirmation,
   commands,
+  notice,
   onRewind,
   onShiftTab,
   draft,
@@ -288,6 +291,7 @@ export function ChatView({
       <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[5] h-28 bg-gradient-to-t from-background/90 to-transparent" />
       <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10">
         <div className="pointer-events-auto mx-auto w-full max-w-3xl px-6 pb-4">
+          {notice}
           <ConfirmationQueue items={pendingConfirmations} onResolve={onResolveConfirmation} />
           <PromptInput
             onSend={onSend}

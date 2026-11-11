@@ -419,8 +419,8 @@ async fn approve_project_hooks(
     stdin: &mut StdinLines,
     interactive: bool,
 ) -> bool {
-    use crate::trust::Kind;
-    if crate::trust::is_trusted(home, Kind::Hooks, cwd, hooks) {
+    use ant_core::trust::Kind;
+    if ant_core::trust::is_trusted(home, Kind::Hooks, cwd, hooks) {
         return true;
     }
     if !interactive {
@@ -438,7 +438,7 @@ async fn approve_project_hooks(
         println!("project hooks are off for this run");
         return false;
     }
-    if let Err(err) = crate::trust::remember(home, Kind::Hooks, cwd, hooks) {
+    if let Err(err) = ant_core::trust::remember(home, Kind::Hooks, cwd, hooks) {
         eprintln!("warning: could not remember this choice: {err}");
     }
     true
@@ -453,8 +453,8 @@ async fn approve_project_mcp(
     stdin: &mut StdinLines,
     interactive: bool,
 ) -> bool {
-    use crate::trust::Kind;
-    if crate::trust::is_trusted(home, Kind::McpServers, cwd, servers) {
+    use ant_core::trust::Kind;
+    if ant_core::trust::is_trusted(home, Kind::McpServers, cwd, servers) {
         return true;
     }
     if !interactive {
@@ -470,7 +470,7 @@ async fn approve_project_mcp(
         println!("project MCP servers are off for this run");
         return false;
     }
-    if let Err(err) = crate::trust::remember(home, Kind::McpServers, cwd, servers) {
+    if let Err(err) = ant_core::trust::remember(home, Kind::McpServers, cwd, servers) {
         eprintln!("warning: could not remember this choice: {err}");
     }
     true

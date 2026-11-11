@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+use ant_core::trust;
 use ant_core::{
     Agent, AgentConfig, AgentEvent, ApiProvider, PermissionMode, ContentBlock, ContextLimits, Hooks, McpManager, MediaSettings,
     MediaSource, MediaSupport, Message, ModelClient, PROJECT_FILE, PermissionDecision, PermissionHandler,
@@ -94,6 +95,8 @@ struct Connection {
     home: PathBuf,
     store: SessionStore,
     mcp: Arc<McpManager>,
+    /// MCP servers from a project's settings, started once it was approved.
+    project_mcp: Mutex<HashMap<PathBuf, Arc<McpManager>>>,
     threads: Mutex<HashMap<String, Thread>>,
 }
 
@@ -217,7 +220,7 @@ pub async fn codex_connect(bridge: State<'_, Bridge>) -> Result<Value, String> {
         }
         other => error_chain(&other),
     })?;
-    // Only the user's own MCP servers: project ones need an approval this page can't ask for yet.
+    // The user's own MCP servers; a project's start per folder once approved (see build_agent).
     let mcp = if settings.mcp_servers.is_empty() {
         McpManager::default()
     } else {
@@ -229,6 +232,7 @@ pub async fn codex_connect(bridge: State<'_, Bridge>) -> Result<Value, String> {
         store: SessionStore::new(home.join("sessions")),
         home,
         mcp: Arc::new(mcp),
+        project_mcp: Mutex::new(HashMap::new()),
         threads: Mutex::new(HashMap::new()),
     });
     let out = info(&c);
@@ -319,6 +323,8 @@ pub async fn codex_request(app: AppHandle, bridge: State<'_, Bridge>, method: St
         "thread/resume" | "thread/read" => resume_thread(&app, &bridge, &c, &params).await,
         "turn/start" => start_turn(&app, &c, &params).await,
         "command/list" => list_commands(&c, &params),
+        "project/trust/read" => trust_read(&c, &params),
+        "project/trust/set" => trust_set(&c, &params),
         "turn/interrupt" => {
             let id = str_param(&params, "threadId")?;
             if let Some(cancel) = c.threads.lock().await.get(id).and_then(|t| t.cancel.clone()) {
@@ -455,6 +461,19 @@ fn list_threads(c: &Connection, params: &Value) -> Result<Value, String> {
 }
 
 /// Builds an agent for `cwd` with the user's settings, project instructions, skills and subagents.
+/// What the app's chat can draw, so the model uses it when it helps. The
+/// CLI prints plain text, so this is only for the app.
+const CHAT_FORMATTING: &str = "\n\n# Formatting in this chat\n\
+Replies are shown as Markdown: headings, lists, tables and fenced code blocks with a language render properly. \
+To show numbers as a chart, write a fenced block with the language `chart` holding one JSON object, e.g.\n\
+```chart\n{\"type\": \"bar\", \"title\": \"Build time\", \"x\": \"day\", \"series\": [\"debug\", \"release\"], \
+\"data\": [{\"day\": \"Mon\", \"debug\": 12, \"release\": 40}]}\n```\n\
+`type` is bar, line, area or pie; a pie uses `nameKey` and `valueKey` instead of `x` and `series`. \
+Use a chart only when comparing several numbers; never for one or two values. \
+For flows, sequences, state machines or architecture, write a fenced block with the language `mermaid` \
+holding Mermaid syntax (flowchart, sequenceDiagram, stateDiagram-v2, classDiagram, erDiagram, gantt); \
+it is drawn as a diagram. Keep labels short and quote any label with punctuation.";
+
 async fn build_agent(
     app: &AppHandle,
     bridge: &Bridge,
@@ -473,6 +492,7 @@ async fn build_agent(
     if let Some(extra) = extra_instructions.filter(|t| !t.trim().is_empty()) {
         config.system_prompt.push_str(&format!("\n\n# Instructions for this project\n{extra}"));
     }
+    config.system_prompt.push_str(CHAT_FORMATTING);
     config.thinking_budget = s.thinking_budget;
     if let Some(window) = s.context_window {
         config.context = ContextLimits { window, ..ContextLimits::default() };
@@ -497,15 +517,67 @@ async fn build_agent(
     if let Some(mode) = s.mode {
         agent.set_mode(mode);
     }
-    // The user's own hooks only; project hooks need an approval this page can't ask for yet.
-    agent.set_hooks(Hooks::new(&s.hooks));
+    // The project's hooks and MCP servers run only once the user approved them (see `project/trust`).
+    let mut hooks = s.hooks.clone();
+    if !s.project_hooks.is_empty() && trust::is_trusted(&c.home, trust::Kind::Hooks, cwd, &s.project_hooks) {
+        hooks.extend(s.project_hooks.clone());
+    }
+    agent.set_hooks(Hooks::new(&hooks));
     agent.set_skills(Arc::new(SkillLibrary::load(Some(c.home.join("skills")), Some(cwd.join(".ant").join("skills")))));
     agent.set_agent_definitions(load_custom(Some(&c.home), Some(&cwd.join(".ant"))).agents);
     agent.enable_subagents();
     for tool in c.mcp.tools() {
         agent.register_tool(tool);
     }
+    if !s.project_mcp_servers.is_empty() && trust::is_trusted(&c.home, trust::Kind::McpServers, cwd, &s.project_mcp_servers) {
+        let mut started = c.project_mcp.lock().await;
+        let manager = match started.get(cwd) {
+            Some(m) => m.clone(),
+            None => {
+                let m = Arc::new(McpManager::connect(&s.project_mcp_servers, cwd).await);
+                started.insert(cwd.to_owned(), m.clone());
+                m
+            }
+        };
+        for tool in manager.tools() {
+            agent.register_tool(tool);
+        }
+    }
     Ok(agent)
+}
+
+/// A project's hooks and MCP servers, and whether each set was approved.
+fn trust_read(c: &Connection, params: &Value) -> Result<Value, String> {
+    let cwd = PathBuf::from(str_param(params, "cwd")?);
+    let s = settings_for(c, &cwd)?;
+    let mut hooks = Vec::new();
+    for (when, list) in [("before", &s.project_hooks.pre_tool), ("after", &s.project_hooks.post_tool)] {
+        for h in list {
+            hooks.push(json!({"when": when, "matcher": h.matcher.as_deref().unwrap_or("every tool"), "command": h.command}));
+        }
+    }
+    let mcp: Vec<Value> = s.project_mcp_servers.iter().map(|(name, cfg)| json!({"name": name, "command": cfg.describe()})).collect();
+    Ok(json!({
+        "hooks": hooks,
+        "hooksTrusted": s.project_hooks.is_empty() || trust::is_trusted(&c.home, trust::Kind::Hooks, &cwd, &s.project_hooks),
+        "mcp": mcp,
+        "mcpTrusted": s.project_mcp_servers.is_empty() || trust::is_trusted(&c.home, trust::Kind::McpServers, &cwd, &s.project_mcp_servers),
+    }))
+}
+
+/// Approves the project's hooks and/or MCP servers exactly as they are now;
+/// any later change to them asks again. Shared with the CLI.
+fn trust_set(c: &Connection, params: &Value) -> Result<Value, String> {
+    let cwd = PathBuf::from(str_param(params, "cwd")?);
+    let s = settings_for(c, &cwd)?;
+    let want = |key: &str| params.get(key).and_then(Value::as_bool).unwrap_or(false);
+    if want("hooks") && !s.project_hooks.is_empty() {
+        trust::remember(&c.home, trust::Kind::Hooks, &cwd, &s.project_hooks).map_err(|e| format!("could not save the approval: {e}"))?;
+    }
+    if want("mcp") && !s.project_mcp_servers.is_empty() {
+        trust::remember(&c.home, trust::Kind::McpServers, &cwd, &s.project_mcp_servers).map_err(|e| format!("could not save the approval: {e}"))?;
+    }
+    trust_read(c, params)
 }
 
 fn thread_json(id: &str, cwd: &Path, name: Option<&String>, preview: &str, turns: Value, mode: PermissionMode) -> Value {

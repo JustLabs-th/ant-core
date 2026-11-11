@@ -22,6 +22,7 @@ pub mod session;
 pub mod settings;
 pub mod skills;
 pub mod tools;
+pub mod trust;
 pub mod types;
 pub mod workspace;
 
