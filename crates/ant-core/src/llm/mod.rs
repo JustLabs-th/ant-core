@@ -19,6 +19,9 @@ pub struct ModelRequest<'a> {
     pub system: &'a str,
     pub messages: &'a [Message],
     pub tools: &'a [ToolSpec],
+    /// Tokens the model may spend reasoning before it answers; `None`
+    /// leaves the provider's default.
+    pub thinking_budget: Option<u32>,
 }
 
 /// A piece of streamed output.

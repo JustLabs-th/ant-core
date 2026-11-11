@@ -56,6 +56,9 @@ pub(crate) struct SubagentSpec {
     pub system_prompt: String,
     pub rules: PermissionRules,
     pub auto_approve: bool,
+    pub hooks: crate::hooks::Hooks,
+    pub mode: crate::policy::PermissionMode,
+    pub thinking_budget: Option<u32>,
 }
 
 /// Runs a self-contained task in a separate agent.
@@ -141,6 +144,7 @@ impl Tool for Task {
         config.system_prompt = format!("{}{SUBAGENT_PROMPT}", spec.system_prompt);
         config.max_steps = SUBAGENT_MAX_STEPS;
         config.max_tokens = spec.max_tokens;
+        config.thinking_budget = spec.thinking_budget;
         let mut agent = Agent::new(
             spec.client.clone(),
             Self::registry(input.allow_edits),
@@ -150,6 +154,8 @@ impl Tool for Task {
         );
         agent.set_permission_rules(spec.rules.clone());
         agent.set_auto_approve(spec.auto_approve);
+        agent.set_hooks(spec.hooks.clone());
+        agent.set_mode(spec.mode);
 
         // Count what the subagent does; its events are not shown directly.
         let (tx, mut rx) = mpsc::unbounded_channel();

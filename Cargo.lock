@@ -69,6 +69,8 @@ dependencies = [
  "anyhow",
  "async-trait",
  "clap",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",

@@ -3,6 +3,7 @@
 mod logging;
 mod paths;
 mod repl;
+mod trust;
 mod ui;
 
 use std::path::PathBuf;
@@ -41,6 +42,14 @@ pub struct Args {
     /// Resume the most recent session started in this directory.
     #[arg(short = 'c', long = "continue")]
     pub continue_last: bool,
+
+    /// Permission mode: default, accept-edits or plan.
+    #[arg(long, value_name = "MODE")]
+    pub mode: Option<String>,
+
+    /// Reasoning tokens per request, for models with extended thinking.
+    #[arg(long, value_name = "TOKENS")]
+    pub thinking: Option<u32>,
 
     /// Approve every tool call without asking. Dangerous.
     #[arg(long)]

@@ -23,6 +23,8 @@ pub struct ContextLimits {
     pub warn_at: f64,
     /// The most recent tool results are never pruned.
     pub keep_recent_results: usize,
+    /// When pruning is not enough, summarize the older conversation.
+    pub auto_compact: bool,
 }
 
 impl Default for ContextLimits {
@@ -33,6 +35,7 @@ impl Default for ContextLimits {
             prune_to: 0.60,
             warn_at: 0.90,
             keep_recent_results: 4,
+            auto_compact: true,
         }
     }
 }
@@ -86,6 +89,8 @@ pub fn estimate_block(block: &ContentBlock) -> u64 {
                 estimate_text(thinking) + estimate_text(signature)
             }
             ContentBlock::RedactedThinking { data } => estimate_text(data),
+            ContentBlock::Image { .. } => 1_600,
+            ContentBlock::Document { source } => (source.data.len() as u64 * 3 / 4 / 50_000 + 1) * 1_500,
         }
 }
 
@@ -174,6 +179,24 @@ pub(crate) fn prune_tool_results(
         pruned += 1;
     }
     (pruned, freed)
+}
+
+/// A message the user typed (not tool results).
+fn is_user_prompt(m: &Message) -> bool {
+    m.role == crate::types::Role::User
+        && m.content.iter().any(|b| matches!(b, ContentBlock::Text { .. }))
+        && !m.content.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+}
+
+/// Where to cut history for compaction: everything before the returned
+/// index is summarized, the rest is kept word for word. The kept part
+/// starts at the last user prompt when that fits in `max_tail` tokens;
+/// otherwise everything is summarized.
+pub(crate) fn compaction_split(messages: &[Message], max_tail: u64) -> usize {
+    match messages.iter().rposition(is_user_prompt) {
+        Some(i) if i > 0 && estimate_messages(&messages[i..]) <= max_tail => i,
+        _ => messages.len(),
+    }
 }
 
 /// Tools whose inputs carry file contents that are already on disk once the
@@ -312,6 +335,17 @@ mod tests {
                 attachments: Vec::new(),
             }],
         }
+    }
+
+    #[test]
+    fn compaction_keeps_the_last_turn_when_it_fits() {
+        let user = |t: &str| Message::user_text(t);
+        let asst = |t: &str| Message { role: Role::Assistant, content: vec![ContentBlock::Text { text: t.into() }] };
+        let msgs = vec![user("one"), asst("a"), result("r"), asst("b"), user("two"), asst("c")];
+        assert_eq!(compaction_split(&msgs, 1000), 4);
+        assert_eq!(compaction_split(&msgs, 1), 6, "tail too big: summarize everything");
+        // One long turn: no later prompt to keep.
+        assert_eq!(compaction_split(&msgs[..4], 1000), 4);
     }
 
     #[test]

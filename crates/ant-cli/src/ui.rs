@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ant_core::{
-    AgentError, AgentEvent, ContextUsage, LlmError, SessionSummary, SkillSet, StopReason, TodoStatus,
+    AgentError, AgentEvent, CheckpointInfo, ContextUsage, Pricing, Usage, RewindReport, LlmError, SessionSummary, SkillSet, StopReason, TodoStatus,
     TurnOutcome,
 };
 
@@ -230,6 +230,14 @@ impl Renderer {
                     s.reset
                 )
             }
+            AgentEvent::ContextCompacted { messages, tokens_before, tokens_after } => {
+                self.break_line(&mut out);
+                writeln!(
+                    out,
+                    "{}(summarized {messages} earlier messages to save context: ~{tokens_before} → ~{tokens_after} tokens){}",
+                    s.dim, s.reset
+                )
+            }
             AgentEvent::Warning { message } => {
                 self.break_line(&mut out);
                 writeln!(out, "{}warning:{} {message}", s.yellow, s.reset)
@@ -261,11 +269,17 @@ impl Renderer {
     }
 }
 
-pub fn print_outcome(outcome: &TurnOutcome) {
+/// `1.2345` for small amounts, `12.35` for larger ones.
+fn money(amount: f64) -> String {
+    if amount < 1.0 { format!("{amount:.4}") } else { format!("{amount:.2}") }
+}
+
+pub fn print_outcome(outcome: &TurnOutcome, pricing: Option<&Pricing>) {
     let s = style();
     let u = &outcome.usage;
+    let cost = pricing.map(|p| format!(" · cost {}", money(p.cost(u)))).unwrap_or_default();
     println!(
-        "{}[{} step{} · {} in / {} out tokens · context {}%]{}",
+        "{}[{} step{} · {} in / {} out tokens{cost} · context {}%]{}",
         s.dim,
         outcome.steps,
         if outcome.steps == 1 { "" } else { "s" },
@@ -291,6 +305,65 @@ pub fn print_context(usage: ContextUsage) {
         usage.window,
         usage.percent()
     );
+}
+
+pub fn print_cost(u: &Usage, pricing: Option<&Pricing>) {
+    println!(
+        "tokens: {} input ({} from cache, {} written to cache) · {} output",
+        u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens,
+        u.cache_read_input_tokens,
+        u.cache_creation_input_tokens,
+        u.output_tokens
+    );
+    match pricing {
+        Some(p) => println!("cost: {} (from the prices in settings.json; subagents not included)", money(p.cost(u))),
+        None => println!(
+            "cost: unknown. Add your provider's prices per million tokens to ~/.ant/settings.json, e.g. \
+             \"pricing\": {{\"input\": 3.0, \"output\": 15.0, \"cache_read\": 0.3}}"
+        ),
+    }
+}
+
+pub fn print_checkpoints(list: &[CheckpointInfo]) {
+    if list.is_empty() {
+        println!("nothing to rewind yet");
+        return;
+    }
+    let s = style();
+    for c in list {
+        let files = match c.files_changed {
+            0 => "no files changed".to_owned(),
+            1 => "1 file changed".to_owned(),
+            n => format!("{n} files changed"),
+        };
+        let note = if c.restores_conversation { "" } else { " · files only (conversation was summarized)" };
+        println!("{}{:>3}{}  {}  {}({files}{note}){}", s.bold, c.index, s.reset, c.title, s.dim, s.reset);
+    }
+    println!(
+        "{}/rewind <n> undoes turn n and every turn after it (files changed by tools, and the conversation). \
+         Changes made by shell commands are not undone.{}",
+        s.dim, s.reset
+    );
+}
+
+pub fn print_rewind(r: &RewindReport) {
+    let s = style();
+    println!("rewound {} turn{}", r.turns, if r.turns == 1 { "" } else { "s" });
+    for p in &r.restored {
+        println!("  {}restored{} {}", s.dim, s.reset, p.display());
+    }
+    for p in &r.deleted {
+        println!("  {}deleted{}  {}", s.dim, s.reset, p.display());
+    }
+    for (p, why) in &r.failed {
+        println!("  {}not restored{} {}: {why}", s.red, s.reset, p.display());
+    }
+    if !r.conversation_restored {
+        println!(
+            "  {}the conversation was left as it is (that part was summarized earlier){}",
+            s.yellow, s.reset
+        );
+    }
 }
 
 pub fn print_skills(skills: &SkillSet) {

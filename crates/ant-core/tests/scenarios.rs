@@ -517,3 +517,189 @@ async fn subagent_reports_back_without_flooding_context() {
     let sent = serde_json::to_string(&parent_last).unwrap();
     assert!(!sent.contains("g1"), "subagent tool calls leaked into the parent context");
 }
+
+/// Compaction replaces old messages with the model's summary, and the next
+/// request carries the summary instead of the original text.
+#[tokio::test]
+async fn compaction_replaces_history_with_a_summary() {
+    let dir = project();
+    let root = root(&dir);
+    let model = Arc::new(ScriptedClient::new([
+        text_response("first answer with LONG-DETAIL-123"),
+        text_response("SUMMARY: the user greeted; nothing changed."),
+        text_response("second answer"),
+    ]));
+    let user = ScriptedUser::answering([]);
+    let mut agent = agent(&root, model.clone(), user);
+    let store = SessionStore::new(dir.path().join("sessions"));
+    agent.attach_session(store.create(&root, "scripted").unwrap());
+    let id = agent.session_id().unwrap().to_owned();
+
+    run(&mut agent, "hello one").await.result.unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let c = agent.compact(&tx).await.unwrap().expect("two messages are enough to compact");
+    assert_eq!(c.messages, 2);
+    assert!(matches!(rx.try_recv().unwrap(), AgentEvent::ContextCompacted { messages: 2, .. }));
+
+    run(&mut agent, "hello two").await.result.unwrap();
+    let last = serde_json::to_string(&model.requests().pop().unwrap()).unwrap();
+    assert!(last.contains("<summary>") && last.contains("SUMMARY: the user greeted"), "{last}");
+    assert!(!last.contains("LONG-DETAIL-123"), "the original text should be gone: {last}");
+    assert!(last.contains("hello two"));
+
+    // A restart sees the compacted conversation, not the original.
+    let loaded = store.load(&id).unwrap();
+    let saved = serde_json::to_string(&loaded.messages).unwrap();
+    assert!(saved.contains("<summary>") && !saved.contains("LONG-DETAIL-123"), "{saved}");
+    assert!(saved.contains("second answer"));
+}
+
+/// Rewinding a turn puts changed files back, deletes created ones, and
+/// drops the turn from the conversation and the saved session.
+#[tokio::test]
+async fn rewind_undoes_a_turns_file_changes_and_messages() {
+    let dir = project();
+    let root = root(&dir);
+    let original = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    let model = Arc::new(ScriptedClient::new([
+        text_response("hi"),
+        calls(vec![
+            tool("w1", "write_file", json!({"path": "new.txt", "content": "created"})),
+            tool("e1", "edit_file", json!({"path": "src/lib.rs", "old_string": "a - b", "new_string": "a + b"})),
+        ]),
+        text_response("fixed"),
+    ]));
+    let user = ScriptedUser::answering([PermissionDecision::AllowAlways]);
+    let mut agent = agent(&root, model.clone(), user);
+    let store = SessionStore::new(dir.path().join("sessions"));
+    agent.attach_session(store.create(&root, "scripted").unwrap());
+    let id = agent.session_id().unwrap().to_owned();
+
+    run(&mut agent, "say hi").await.result.unwrap();
+    run(&mut agent, "fix add").await.result.unwrap();
+    assert!(root.join("new.txt").exists());
+    assert!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap().contains("a + b"));
+
+    let list = agent.list_checkpoints();
+    assert_eq!(list.len(), 2);
+    assert_eq!((list[0].files_changed, list[1].files_changed), (0, 2));
+    assert_eq!(list[1].title, "fix add");
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let report = agent.rewind(2, &tx).unwrap();
+    assert_eq!((report.turns, report.restored.len(), report.deleted.len(), report.failed.len()), (1, 1, 1, 0));
+    assert!(!root.join("new.txt").exists());
+    assert_eq!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap(), original);
+    assert_eq!(agent.list_checkpoints().len(), 1);
+
+    // Only the first turn is left, in memory and on disk.
+    let loaded = store.load(&id).unwrap();
+    let saved = serde_json::to_string(&loaded.messages).unwrap();
+    assert_eq!(loaded.messages.len(), 2, "{saved}");
+    assert!(saved.contains("say hi") && !saved.contains("fix add"));
+    assert!(agent.rewind(5, &tx).is_none());
+}
+
+/// A pre hook can block a call; a post hook's feedback reaches the model.
+#[tokio::test]
+async fn hooks_block_calls_and_send_feedback() {
+    use ant_core::{HookSettings, HookSpec, Hooks};
+
+    let dir = project();
+    let root = root(&dir);
+    let spec = |matcher: &str, command: &str| HookSpec {
+        matcher: Some(matcher.to_owned()),
+        command: command.to_owned(),
+        timeout_secs: Some(20),
+    };
+    let hooks = Hooks::new(&HookSettings {
+        pre_tool: vec![spec(
+            "shell",
+            shell_cmd("echo 'shell is off today' >&2; exit 2", "[Console]::Error.WriteLine('shell is off today'); exit 2"),
+        )],
+        post_tool: vec![spec(
+            "write_file|edit_file",
+            shell_cmd("echo 'lint: missing newline' >&2; exit 2", "[Console]::Error.WriteLine('lint: missing newline'); exit 2"),
+        )],
+    });
+    let model = Arc::new(ScriptedClient::new([
+        calls(vec![tool("s1", "shell", json!({"command": "echo hi > hooked.txt"}))]),
+        calls(vec![tool("w1", "write_file", json!({"path": "a.txt", "content": "x"}))]),
+        text_response("done"),
+    ]));
+    let user = ScriptedUser::answering([PermissionDecision::Allow, PermissionDecision::Allow]);
+    let mut agent = agent(&root, model.clone(), user);
+    agent.set_hooks(hooks);
+
+    let r = run(&mut agent, "go").await;
+    r.result.unwrap();
+    let (blocked, is_error) = result_for(&model, "s1");
+    assert!(is_error && blocked.contains("shell is off today"), "{blocked}");
+    assert!(!root.join("hooked.txt").exists(), "a blocked command must not run");
+    let (written, is_error) = result_for(&model, "w1");
+    assert!(!is_error && written.contains("lint: missing newline"), "{written}");
+    assert!(root.join("a.txt").exists());
+    assert!(r.events.iter().any(|e| matches!(e, AgentEvent::ToolCallDenied { reason, .. } if reason.contains("hook"))));
+}
+
+/// Plan mode refuses writes and commands without asking, even for a
+/// subagent, and tells the model why. Leaving plan mode lets the same call run.
+#[tokio::test]
+async fn plan_mode_is_read_only_until_turned_off() {
+    use ant_core::PermissionMode;
+
+    let dir = project();
+    let root = root(&dir);
+    let write = || calls(vec![tool("w", "write_file", json!({"path": "plan.txt", "content": "x"}))]);
+    let model = Arc::new(ScriptedClient::new([
+        calls(vec![
+            tool("r", "read_file", json!({"path": "README.md"})),
+            tool("w", "write_file", json!({"path": "plan.txt", "content": "x"})),
+            tool("s", "shell", json!({"command": "echo hi"})),
+        ]),
+        text_response("Here is my plan."),
+        write(),
+        text_response("done"),
+    ]));
+    let user = ScriptedUser::answering([PermissionDecision::Allow]);
+    let mut agent = agent(&root, model.clone(), user.clone());
+    agent.set_mode(PermissionMode::Plan);
+    assert!(agent.system_prompt().contains("Plan mode is on"));
+
+    run(&mut agent, "plan a change").await.result.unwrap();
+    assert!(!result_for(&model, "r").1, "reading is allowed");
+    let (w, w_err) = result_for(&model, "w");
+    assert!(w_err && w.contains("plan mode is on"), "{w}");
+    assert!(result_for(&model, "s").1);
+    assert!(!root.join("plan.txt").exists());
+    assert!(user.asked().is_empty(), "plan mode refuses without asking");
+
+    agent.set_mode(PermissionMode::Default);
+    assert!(!agent.system_prompt().contains("Plan mode is on"));
+    run(&mut agent, "go ahead").await.result.unwrap();
+    assert!(root.join("plan.txt").exists());
+    assert_eq!(user.asked().len(), 1);
+}
+
+/// `@file` mentions put the file in the user's message, so the model needs
+/// no tool call to see it.
+#[tokio::test]
+async fn mentioned_files_travel_with_the_message() {
+    use ant_core::{MediaSupport, expand_mentions};
+
+    let dir = project();
+    let root = root(&dir);
+    let model = Arc::new(ScriptedClient::new([text_response("add() subtracts; that's the bug.")]));
+    let user = ScriptedUser::answering([]);
+    let mut agent = agent(&root, model.clone(), user.clone());
+
+    let expanded = expand_mentions("what is wrong in @src/lib.rs?", &root, MediaSupport::default());
+    assert_eq!(expanded.attached.len(), 1);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let outcome = agent.run_turn_with(expanded.content, &tx, &CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome.steps, 1);
+    let sent = everything_sent(&model);
+    assert!(sent.contains("a - b") && sent.contains("what is wrong in @src/lib.rs?"), "{sent}");
+    assert!(user.asked().is_empty());
+    assert_eq!(agent.list_checkpoints()[0].title, "what is wrong in @src/lib.rs?");
+}

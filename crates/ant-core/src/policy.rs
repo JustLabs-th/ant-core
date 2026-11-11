@@ -227,8 +227,42 @@ const DESTRUCTIVE: &[&str] = &[
     r"\bnpm\s+publish\b|\bcargo\s+publish\b",
 ];
 
+/// How much the agent may do without asking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    /// Ask before changing files or running commands.
+    #[default]
+    Default,
+    /// File edits inside the workspace don't ask; commands still do.
+    AcceptEdits,
+    /// Read-only: changing files and running commands are refused, so the
+    /// model can only investigate and propose a plan.
+    Plan,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "accept-edits",
+            Self::Plan => "plan",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "default" | "ask" => Self::Default,
+            "accept-edits" | "acceptedits" | "edits" => Self::AcceptEdits,
+            "plan" => Self::Plan,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Policy {
+    mode: PermissionMode,
     workspace: Workspace,
     rules: PermissionRules,
     grants: HashSet<Grant>,
@@ -249,6 +283,7 @@ impl Policy {
             })
             .collect();
         Self {
+            mode: PermissionMode::Default,
             workspace,
             rules: PermissionRules::default(),
             grants: HashSet::new(),
@@ -271,6 +306,14 @@ impl Policy {
 
     pub fn auto_approve(&self) -> bool {
         self.auto_approve
+    }
+
+    pub fn mode(&self) -> PermissionMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: PermissionMode) {
+        self.mode = mode;
     }
 
     /// `--yes`: approve everything that would normally ask *and* could be
@@ -309,6 +352,13 @@ impl Policy {
     }
 
     pub fn check(&self, op: &Operation) -> Verdict {
+        if self.mode == PermissionMode::Plan && matches!(op, Operation::Write(_) | Operation::Execute(_)) {
+            return Verdict::Deny(
+                "plan mode is on: files can't be changed and commands can't be run. Finish \
+                 investigating, then present your plan and wait for the user to approve it"
+                    .to_owned(),
+            );
+        }
         match op {
             Operation::Read(p) => self.check_read(self.resolve(p)),
             Operation::Write(p) => self.check_write(self.resolve(p)),
@@ -403,6 +453,7 @@ impl Policy {
         }
         if self.allowed_by_rule(&op)
             || self.grants.contains(&Grant::WriteInWorkspace)
+            || self.mode == PermissionMode::AcceptEdits
             || self.auto_approve
         {
             return Verdict::Allow;
@@ -616,6 +667,27 @@ mod tests {
         });
         assert_eq!(policy.check(&Operation::Fetch("api.github.com".into())), Verdict::Allow);
         assert!(matches!(policy.check(&Operation::Fetch("x.evil.example".into())), Verdict::Deny(_)));
+    }
+
+    #[test]
+    fn modes_change_what_is_allowed() {
+        let (_dir, root, mut policy) = setup();
+        let write = Operation::Write(root.join("src/a.rs"));
+        let run = Operation::Execute("cargo build".into());
+        let read = Operation::Read(root.join("src/a.rs"));
+
+        policy.set_mode(PermissionMode::AcceptEdits);
+        assert_eq!(policy.check(&write), Verdict::Allow);
+        assert!(is_ask(&policy.check(&run), true), "commands still ask");
+        assert!(is_ask(&policy.check(&Operation::Write(root.join(".env"))), false), "secrets still ask");
+
+        policy.set_mode(PermissionMode::Plan);
+        policy.set_auto_approve(true);
+        assert!(matches!(policy.check(&write), Verdict::Deny(_)), "even --yes can't write in plan mode");
+        assert!(matches!(policy.check(&run), Verdict::Deny(_)));
+        assert_eq!(policy.check(&read), Verdict::Allow);
+        assert_eq!(PermissionMode::parse("Accept-Edits"), Some(PermissionMode::AcceptEdits));
+        assert_eq!(PermissionMode::parse("nope"), None);
     }
 
     #[test]

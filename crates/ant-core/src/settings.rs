@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::hooks::HookSettings;
 use crate::policy::{PermissionRules, Rule, RuleError};
 
 #[derive(Debug, Error)]
@@ -41,6 +42,8 @@ pub enum SettingsError {
         path.display()
     )]
     ApiInProject { path: PathBuf, section: &'static str },
+    #[error("settings file `{}` has a bad hook: {message}", path.display())]
+    Hook { path: PathBuf, message: String },
 }
 
 /// API credentials. The key is never shown by `Debug`.
@@ -111,6 +114,29 @@ impl MediaSettings {
     }
 }
 
+/// Prices in your currency per million tokens, as your provider lists
+/// them. Cache prices default to the input price when left out.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pricing {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+}
+
+impl Pricing {
+    /// Cost of `usage`.
+    pub fn cost(&self, usage: &crate::types::Usage) -> f64 {
+        #[allow(clippy::cast_precision_loss)] // token counts are far below 2^52
+        let m = |tokens: u64| tokens as f64 / 1_000_000.0;
+        m(usage.input_tokens) * self.input
+            + m(usage.output_tokens) * self.output
+            + m(usage.cache_read_input_tokens) * self.cache_read.unwrap_or(self.input)
+            + m(usage.cache_creation_input_tokens) * self.cache_write.unwrap_or(self.input)
+    }
+}
+
 /// Merged settings. `None` means "not set", so callers can fall back to
 /// flags, environment variables or defaults.
 #[derive(Debug, Clone, Default)]
@@ -123,6 +149,18 @@ pub struct Settings {
     pub web_search: Option<WebSearchSettings>,
     /// What the model can view; both default to true.
     pub media: Option<MediaSettings>,
+    /// Price per million tokens, to show what a session costs.
+    pub pricing: Option<Pricing>,
+    /// Reasoning tokens per request (`thinking_budget`).
+    pub thinking_budget: Option<u32>,
+    /// Permission mode to start in.
+    pub mode: Option<crate::policy::PermissionMode>,
+    /// Hooks from the user's own settings. Safe to run.
+    pub hooks: HookSettings,
+    /// Hooks from the project's settings. They run arbitrary commands
+    /// chosen by whoever wrote the repository, so ask the user before
+    /// adding them to `hooks`.
+    pub project_hooks: HookSettings,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -136,6 +174,10 @@ struct SettingsFile {
     prompt_cache: Option<bool>,
     web_search: Option<WebSearchSettings>,
     media: Option<MediaSettings>,
+    hooks: Option<HookSettings>,
+    pricing: Option<Pricing>,
+    thinking_budget: Option<u32>,
+    mode: Option<crate::policy::PermissionMode>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -204,6 +246,19 @@ fn merge(settings: &mut Settings, path: &Path, is_user: bool) -> Result<(), Sett
     settings.context_window = file.context_window.or(settings.context_window);
     settings.prompt_cache = file.prompt_cache.or(settings.prompt_cache);
     settings.media = file.media.or(settings.media);
+    settings.pricing = file.pricing.or(settings.pricing);
+    settings.thinking_budget = file.thinking_budget.or(settings.thinking_budget);
+    settings.mode = file.mode.or(settings.mode);
+    if let Some(hooks) = file.hooks {
+        hooks
+            .validate()
+            .map_err(|message| SettingsError::Hook { path: path.to_owned(), message })?;
+        if is_user {
+            settings.hooks.extend(hooks);
+        } else {
+            settings.project_hooks.extend(hooks);
+        }
+    }
     tracing::info!(path = %path.display(), "loaded settings file");
     Ok(())
 }
@@ -243,6 +298,39 @@ mod tests {
         assert_eq!(load_settings(Some(&a), None).unwrap().media.unwrap().flags(), (false, false));
         let b = write(dir.path(), "b.json", r#"{"media": {"pdf": false}}"#);
         assert_eq!(load_settings(Some(&b), None).unwrap().media.unwrap().flags(), (true, false));
+    }
+
+    #[test]
+    fn hooks_are_split_by_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write(dir.path(), "u.json", r#"{"hooks":{"post_tool":[{"command":"fmt"}]}}"#);
+        let project = write(dir.path(), "p.json", r#"{"hooks":{"pre_tool":[{"matcher":"shell","command":"check"}]}}"#);
+        let s = load_settings(Some(&user), Some(&project)).unwrap();
+        assert_eq!((s.hooks.post_tool.len(), s.hooks.pre_tool.len()), (1, 0));
+        assert_eq!(s.project_hooks.pre_tool[0].command, "check");
+        let bad = write(dir.path(), "b.json", r#"{"hooks":{"pre_tool":[{"matcher":"(","command":"x"}]}}"#);
+        assert!(matches!(load_settings(Some(&bad), None).unwrap_err(), SettingsError::Hook { .. }));
+    }
+
+    #[test]
+    fn pricing_mode_and_thinking_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = write(
+            dir.path(),
+            "s.json",
+            r#"{"pricing":{"input":1.0,"output":4.0,"cache_read":0.1},"thinking_budget":4000,"mode":"accept-edits"}"#,
+        );
+        let s = load_settings(Some(&f), None).unwrap();
+        assert_eq!(s.thinking_budget, Some(4000));
+        assert_eq!(s.mode, Some(crate::policy::PermissionMode::AcceptEdits));
+        let usage = crate::types::Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 500_000,
+            cache_read_input_tokens: 2_000_000,
+            cache_creation_input_tokens: 0,
+        };
+        let cost = s.pricing.unwrap().cost(&usage);
+        assert!((cost - (1.0 + 2.0 + 0.2)).abs() < 1e-9, "{cost}");
     }
 
     #[test]

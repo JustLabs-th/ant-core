@@ -91,6 +91,30 @@ pub enum ContentBlock {
     RedactedThinking {
         data: String,
     },
+    /// An image the user attached.
+    Image {
+        source: MediaSource,
+    },
+    /// A PDF the user attached.
+    Document {
+        source: MediaSource,
+    },
+}
+
+/// Base64 data of an attached image or PDF, in the API's own shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSource {
+    /// Always `base64`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub media_type: String,
+    pub data: String,
+}
+
+impl MediaSource {
+    pub fn base64(media_type: &str, data: String) -> Self {
+        Self { kind: "base64".to_owned(), media_type: media_type.to_owned(), data }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

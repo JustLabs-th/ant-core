@@ -62,7 +62,7 @@ impl Shell {
 /// Credentials for the agent itself; commands the model runs never see them.
 const HIDDEN_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "BRAVE_API_KEY"];
 
-fn command_for(script: &str) -> Command {
+pub(crate) fn command_for(script: &str) -> Command {
     let mut c = base_command(script);
     for key in HIDDEN_ENV {
         c.env_remove(key);
@@ -231,14 +231,14 @@ async fn read_all<R: tokio::io::AsyncRead + Unpin>(pipe: &mut Option<R>, ctx: &T
 /// Kills a process and everything it started when dropped, unless disarmed.
 /// `kill_on_drop` alone only kills the shell itself, leaving e.g. a dev
 /// server it launched running forever.
-pub(super) struct KillTreeOnDrop(Option<u32>);
+pub(crate) struct KillTreeOnDrop(Option<u32>);
 
 impl KillTreeOnDrop {
-    pub(super) fn new(pid: Option<u32>) -> Self {
+    pub(crate) fn new(pid: Option<u32>) -> Self {
         Self(pid)
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.0 = None;
     }
 }

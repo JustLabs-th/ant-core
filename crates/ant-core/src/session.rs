@@ -1,7 +1,9 @@
 //! Session persistence as append-only JSONL.
 //!
 //! File layout (`<dir>/<id>.jsonl`): the first line is a `meta` record, every
-//! following line is one committed `message`. Lines are appended after each
+//! following line is one committed `message`, or a `replace` record holding
+//! the whole conversation as it is from that point (written when history is
+//! compacted into a summary or rewound). Lines are appended after each
 //! completed agent step, so a crash loses at most the step in progress. A
 //! truncated last line is skipped on load.
 
@@ -62,6 +64,8 @@ pub struct SessionMeta {
 enum Record {
     Meta(SessionMeta),
     Message { message: Message },
+    /// Everything before this line is superseded by `messages`.
+    Replace { messages: Vec<Message> },
 }
 
 /// A row for session pickers.
@@ -168,6 +172,7 @@ impl SessionStore {
             match serde_json::from_str::<Record>(&line) {
                 Ok(Record::Meta(m)) => meta = Some(m),
                 Ok(Record::Message { message }) => push_merged(&mut messages, message),
+                Ok(Record::Replace { messages: all }) => messages = all,
                 Err(e) => {
                     warn!(path = %path.display(), line = n + 1, error = %e, "skipping unreadable session line");
                     skipped_lines += 1;
@@ -237,6 +242,12 @@ impl SessionWriter {
         self.write_records(&records)
     }
 
+    /// Records that the conversation is now exactly `messages` (after a
+    /// compaction or a rewind). Earlier lines stay in the file as history.
+    pub fn replace(&mut self, messages: &[Message]) -> Result<(), SessionError> {
+        self.write_records(&[Record::Replace { messages: messages.to_vec() }])
+    }
+
     /// Writes all records with a single `write_all` so a step lands whole.
     fn write_records(&mut self, records: &[Record]) -> Result<(), SessionError> {
         let mut buf = Vec::new();
@@ -280,6 +291,7 @@ fn summarize(path: &Path) -> Result<SessionSummary, SessionError> {
         let line = line.map_err(|e| SessionError::io("read session file", path, e))?;
         match serde_json::from_str::<Record>(&line) {
             Ok(Record::Meta(m)) => meta = Some(m),
+            Ok(Record::Replace { messages }) => message_count = messages.len(),
             Ok(Record::Message { message }) => {
                 message_count += 1;
                 if title.is_empty() && message.role == Role::User {

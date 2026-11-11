@@ -5,10 +5,13 @@
 //! implementing [`PermissionHandler`].
 
 pub mod agent;
+pub mod checkpoint;
 pub mod context;
 pub mod error;
 pub mod event;
+pub mod hooks;
 pub mod llm;
+pub mod mentions;
 pub mod permission;
 pub mod policy;
 pub mod project;
@@ -19,7 +22,7 @@ pub mod tools;
 pub mod types;
 pub mod workspace;
 
-pub use agent::{Agent, AgentConfig, TurnOutcome, default_system_prompt};
+pub use agent::{Agent, AgentConfig, Compaction, TurnOutcome, default_system_prompt};
 pub use context::{ContextLimits, ContextUsage};
 pub use error::{AgentError, LlmError, ToolError, error_chain};
 pub use event::{AgentEvent, EventSender, TodoItem, TodoStatus};
@@ -27,13 +30,16 @@ pub use llm::{AnthropicClient, CredentialSource, Credentials, ModelClient, resol
 pub use permission::{
     PermissionDecision, PermissionHandler, PermissionRequest, Question, QuestionOption,
 };
-pub use policy::PermissionRules;
+pub use mentions::{Expanded, expand_mentions};
+pub use policy::{PermissionMode, PermissionRules};
 pub use skills::{
     SKILL_FILE, Skill, SkillLibrary, SkillProblem, SkillSet, SkillSource, load_skills, skill_prompt,
 };
-pub use settings::{ApiSettings, MediaSettings, WebSearchSettings, Settings, SettingsError, load_permission_rules, load_settings};
+pub use settings::{ApiSettings, MediaSettings, Pricing, WebSearchSettings, Settings, SettingsError, load_permission_rules, load_settings};
 pub use tokio_util::sync::CancellationToken;
+pub use checkpoint::{CheckpointInfo, RewindReport};
+pub use hooks::{HookSettings, HookSpec, Hooks};
 pub use project::{ContextFile, PROJECT_FILE, load_context_files};
 pub use session::{SessionError, SessionStore, SessionSummary};
 pub use tools::{CreateSkill, LoadSkill, MediaSupport, Task, Tool, ToolContext, ToolOutput, ToolRegistry, WebSearch};
-pub use types::{Attachment, ContentBlock, Message, Role, StopReason, Usage};
+pub use types::{Attachment, ContentBlock, MediaSource, Message, Role, StopReason, Usage};

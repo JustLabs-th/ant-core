@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use ant_core::{
     Agent, AgentConfig, AgentError, AnthropicClient, CancellationToken, ContextLimits,
-    MediaSettings, MediaSupport, SkillLibrary, SkillSet, WebSearch, load_settings, skill_prompt,
+    HookSettings, Hooks, PermissionMode, expand_mentions, MediaSettings, MediaSupport, SkillLibrary, SkillSet, WebSearch, load_settings, skill_prompt,
     PROJECT_FILE, PermissionDecision, PermissionHandler, PermissionRequest, Question, SessionStore,
     ToolContext, ToolRegistry, TurnOutcome, error_chain, load_context_files,
 };
@@ -27,6 +27,13 @@ const HELP: &str = "\
 /sessions       list saved sessions
 /resume <id>    switch to a saved session
 /context        show how full the context window is
+/compact        summarize the older conversation to free context
+/mode [name]    show or set the permission mode: default, accept-edits, plan
+/model [name]   show or switch the model (the conversation is kept)
+/thinking [n]   show or set reasoning tokens per request (off to disable)
+/cost           tokens used in this conversation, and the cost if pricing is set
+@path           in a message, attaches that file (text, image or PDF)
+/rewind [n]     list turns that can be undone, or undo turn n and later
 /skills         list installed skills (/skills reload re-reads them)
 /<skill> [text] run a skill directly
 /exit           quit
@@ -92,6 +99,13 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     let mut config = AgentConfig::new(model.clone(), &cwd).with_project_context(&context_files);
     config.max_steps = args.max_steps;
     config.max_tokens = args.max_tokens;
+    config.thinking_budget = args.thinking.or(settings.thinking_budget);
+    let mode = match &args.mode {
+        Some(name) => PermissionMode::parse(name)
+            .with_context(|| format!("unknown --mode `{name}`; use default, accept-edits or plan"))?,
+        None => settings.mode.unwrap_or_default(),
+    };
+    let pricing = settings.pricing;
     config.context = ContextLimits {
         window: context_window,
         ..ContextLimits::default()
@@ -111,8 +125,21 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         ToolContext::new(&cwd).with_media(media),
         config,
     );
+    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    let mut hook_settings = settings.hooks.clone();
+    if !settings.project_hooks.is_empty()
+        && approve_project_hooks(&home, &cwd, &settings.project_hooks, &mut stdin).await
+    {
+        hook_settings.extend(settings.project_hooks.clone());
+    }
+    let hook_count = hook_settings.pre_tool.len() + hook_settings.post_tool.len();
+
     agent.set_permission_rules(rules);
+    agent.set_auto_approve(args.yes);
+    agent.set_mode(mode);
+    agent.set_hooks(Hooks::new(&hook_settings));
     agent.set_skills(skills.clone());
+    // After rules, --yes and hooks: subagents copy them.
     agent.enable_subagents();
     match &settings.web_search {
         Some(ws) if ws.provider == "brave" => agent.register_tool(WebSearch::brave(&ws.api_key)),
@@ -122,7 +149,6 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         ),
         None => {}
     }
-    agent.set_auto_approve(args.yes);
 
     let resume_id = match (&args.resume, args.continue_last) {
         (Some(id), _) => Some(id.clone()),
@@ -140,15 +166,13 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         None => start_session(&mut agent, &store, &cwd, &model),
     }
 
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-
     if let Some(prompt) = &args.prompt {
         let prompt = match expand_skill(&skills.snapshot(), prompt.trim()) {
             Some(expanded) => expanded?,
             None => prompt.clone(),
         };
         if let Some(outcome) = drive_turn(&mut agent, &prompt, &mut prompt_rx, &mut stdin).await? {
-            ui::print_outcome(&outcome);
+            ui::print_outcome(&outcome, pricing.as_ref());
         }
         return Ok(());
     }
@@ -161,6 +185,12 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         println!("session: {id}");
     }
     println!("skills: {} (see /skills)", skills.snapshot().skills.len());
+    if agent.mode() != PermissionMode::Default {
+        println!("mode: {}", agent.mode().as_str());
+    }
+    if hook_count > 0 {
+        println!("hooks: {hook_count}");
+    }
     if rule_counts != (0, 0) {
         println!("permission rules: {} allow, {} deny", rule_counts.0, rule_counts.1);
     }
@@ -172,7 +202,10 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     println!("Type /help for commands, /exit to quit.\n");
 
     loop {
-        print!("> ");
+        match agent.mode() {
+            PermissionMode::Default => print!("> "),
+            other => print!("[{}] > ", other.as_str()),
+        }
         std::io::stdout().flush().context("could not write to the terminal")?;
         let Some(line) = stdin.next_line().await.context("could not read from stdin")? else {
             break; // EOF (Ctrl+D / Ctrl+Z)
@@ -190,6 +223,67 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
                 println!("conversation cleared");
             }
             "/context" => ui::print_context(agent.context_usage()),
+            "/mode" if arg.is_empty() => println!(
+                "mode: {} (choices: default, accept-edits, plan)",
+                agent.mode().as_str()
+            ),
+            "/mode" => match PermissionMode::parse(arg) {
+                Some(m) => {
+                    agent.set_mode(m);
+                    println!("{}", match m {
+                        PermissionMode::Default => "mode: default — asks before changing files or running commands",
+                        PermissionMode::AcceptEdits => "mode: accept-edits — file edits in the workspace don't ask; commands still do",
+                        PermissionMode::Plan => "mode: plan — read-only; the agent investigates and proposes a plan. /mode default to let it start",
+                    });
+                }
+                None => println!("unknown mode `{arg}`; use default, accept-edits or plan"),
+            },
+            "/model" if arg.is_empty() => println!("model: {}", agent.model()),
+            "/model" => {
+                agent.set_model(arg);
+                println!("model: {} (from the next message on)", agent.model());
+            }
+            "/thinking" if arg.is_empty() => match agent.thinking_budget() {
+                Some(n) => println!("thinking: up to {n} tokens per request"),
+                None => println!("thinking: provider default (set with /thinking <tokens>)"),
+            },
+            "/thinking" => match arg {
+                "off" | "none" | "0" => {
+                    agent.set_thinking_budget(None);
+                    println!("thinking: provider default");
+                }
+                n => match n.parse::<u32>() {
+                    Ok(n) if n >= 1024 => {
+                        agent.set_thinking_budget(Some(n));
+                        println!("thinking: up to {n} tokens per request");
+                    }
+                    _ => println!("usage: /thinking <tokens, at least 1024>  or  /thinking off"),
+                },
+            },
+            "/cost" => ui::print_cost(&agent.total_usage(), pricing.as_ref()),
+            "/compact" => {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                println!("summarizing the conversation…");
+                match agent.compact(&tx).await {
+                    Ok(Some(c)) => println!(
+                        "compacted {} messages: ~{} → ~{} tokens",
+                        c.messages, c.tokens_before, c.tokens_after
+                    ),
+                    Ok(None) => println!("nothing to compact yet"),
+                    Err(err) => ui::print_error(&err.into(), log_dir),
+                }
+            }
+            "/rewind" if arg.is_empty() => ui::print_checkpoints(&agent.list_checkpoints()),
+            "/rewind" => match arg.parse::<usize>() {
+                Ok(n) => {
+                    let (tx, _rx) = mpsc::unbounded_channel();
+                    match agent.rewind(n, &tx) {
+                        Some(report) => ui::print_rewind(&report),
+                        None => println!("no turn {n}; /rewind lists the turns that can be undone"),
+                    }
+                }
+                Err(_) => println!("usage: /rewind <number>  (/rewind alone lists the turns)"),
+            },
             "/sessions" => match store.list() {
                 Ok(list) => ui::print_sessions(&list, agent.session_id()),
                 Err(err) => ui::print_error(&err.into(), log_dir),
@@ -219,7 +313,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
                     None => input.to_owned(),
                 };
                 match drive_turn(&mut agent, &text, &mut prompt_rx, &mut stdin).await {
-                    Ok(Some(outcome)) => ui::print_outcome(&outcome),
+                    Ok(Some(outcome)) => ui::print_outcome(&outcome, pricing.as_ref()),
                     Ok(None) => println!("(interrupted; the unfinished step was discarded)"),
                     Err(err) => {
                         tracing::error!(error = %error_chain(&err), "turn failed");
@@ -231,6 +325,50 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Shows a project's hooks and asks whether to run them. The answer is
+/// remembered until the hooks change. No answer (EOF) means no.
+async fn approve_project_hooks(
+    home: &Path,
+    cwd: &Path,
+    hooks: &HookSettings,
+    stdin: &mut StdinLines,
+) -> bool {
+    if crate::trust::is_trusted(home, cwd, hooks) {
+        return true;
+    }
+    println!("This project's .ant/settings.json defines hooks: commands that run on your computer");
+    println!("before or after the agent's tool calls. Only allow them if you trust this project.");
+    for (label, list) in [("before", &hooks.pre_tool), ("after", &hooks.post_tool)] {
+        for h in list {
+            println!("  {label} {}: {}", h.matcher.as_deref().unwrap_or("every tool"), h.command);
+        }
+    }
+    loop {
+        print!("run these hooks? [y]es / [n]o: ");
+        let _ = std::io::stdout().flush();
+        let answer = match stdin.next_line().await {
+            Ok(Some(line)) => line.trim_start_matches('\u{feff}').trim().to_ascii_lowercase(),
+            Ok(None) | Err(_) => {
+                println!("\nno answer; project hooks are off for this run");
+                return false;
+            }
+        };
+        match answer.as_str() {
+            "y" | "yes" => {
+                if let Err(err) = crate::trust::remember(home, cwd, hooks) {
+                    eprintln!("warning: could not remember this choice: {err}");
+                }
+                return true;
+            }
+            "n" | "no" => {
+                println!("project hooks are off for this run");
+                return false;
+            }
+            _ => println!("please answer y or n"),
+        }
+    }
 }
 
 /// `/name args` for an installed skill becomes a prompt carrying the
@@ -302,7 +440,21 @@ async fn drive_turn(
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut renderer = Renderer::default();
     let cancel = CancellationToken::new();
-    let turn = agent.run_turn(input, &tx, &cancel);
+    // `@file` mentions become attachments. Skill prompts are sent as they are.
+    let content = if input.starts_with("The user invoked the `") {
+        vec![ant_core::ContentBlock::Text { text: input.to_owned() }]
+    } else {
+        let ctx = agent.tool_context();
+        let expanded = expand_mentions(input, &ctx.cwd, ctx.media);
+        for path in &expanded.attached {
+            println!("  attached {}", path.display());
+        }
+        for note in &expanded.notes {
+            println!("  note: {note}");
+        }
+        expanded.content
+    };
+    let turn = agent.run_turn_with(content, &tx, &cancel);
     tokio::pin!(turn);
 
     // Ctrl+C cancels through the token, then the turn is awaited so it can

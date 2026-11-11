@@ -10,7 +10,11 @@ use futures_util::future::join_all;
 use serde_json::Value;
 use tracing::{debug, info, instrument, warn};
 
+use crate::checkpoint::{CheckpointInfo, Checkpoints, RewindReport};
+use crate::hooks::Hooks;
+use crate::policy::Operation;
 use crate::context::{
+    compaction_split,
     ContextLimits, ContextTracker, ContextUsage, estimate_messages, estimate_text,
     compact_tool_inputs, prune_tool_results,
 };
@@ -43,6 +47,8 @@ pub struct AgentConfig {
     pub max_steps: usize,
     pub system_prompt: String,
     pub context: ContextLimits,
+    /// Reasoning tokens per request, for models with extended thinking.
+    pub thinking_budget: Option<u32>,
 }
 
 impl AgentConfig {
@@ -53,6 +59,7 @@ impl AgentConfig {
             max_steps: 50,
             system_prompt: default_system_prompt(cwd),
             context: ContextLimits::default(),
+            thinking_budget: None,
         }
     }
 
@@ -120,6 +127,23 @@ pub struct Agent {
     tracker: ContextTracker,
     session: Option<SessionWriter>,
     skills: Option<Arc<SkillLibrary>>,
+    /// Behind a mutex because tools run from `&self` (in parallel).
+    checkpoints: std::sync::Mutex<Checkpoints>,
+    hooks: Hooks,
+    subagents: bool,
+    /// Every token spent since the agent was created (or `clear`).
+    total_usage: Usage,
+}
+
+/// Result of [`Agent::compact`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Compaction {
+    /// Messages replaced by the summary.
+    pub messages: usize,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    /// Tokens the summary request used.
+    pub usage: Usage,
 }
 
 impl std::fmt::Debug for Agent {
@@ -158,18 +182,66 @@ impl Agent {
             tracker: ContextTracker::default(),
             session: None,
             skills: None,
+            checkpoints: std::sync::Mutex::default(),
+            hooks: Hooks::default(),
+            subagents: false,
+            total_usage: Usage::default(),
         }
     }
 
     /// Allow/deny rules from settings files.
     pub fn set_permission_rules(&mut self, rules: PermissionRules) {
         self.policy.set_rules(rules);
+        self.refresh_subagents();
+    }
+
+    /// Switches permission mode (default, accept-edits, plan).
+    pub fn set_mode(&mut self, mode: crate::policy::PermissionMode) {
+        self.policy.set_mode(mode);
+        self.refresh_subagents();
+    }
+
+    pub fn mode(&self) -> crate::policy::PermissionMode {
+        self.policy.mode()
+    }
+
+    /// Uses another model from the next request on. The conversation is kept.
+    pub fn set_model(&mut self, model: impl Into<String>) {
+        self.config.model = model.into();
+        self.refresh_subagents();
+    }
+
+    pub fn model(&self) -> &str {
+        &self.config.model
+    }
+
+    /// Reasoning tokens per request; `None` for the provider's default.
+    pub fn set_thinking_budget(&mut self, budget: Option<u32>) {
+        self.config.thinking_budget = budget;
+        self.refresh_subagents();
+    }
+
+    pub fn thinking_budget(&self) -> Option<u32> {
+        self.config.thinking_budget
+    }
+
+    /// Tokens spent so far, including summaries (not subagents).
+    pub fn total_usage(&self) -> Usage {
+        self.total_usage
+    }
+
+    /// The budget to send: it must leave room for the answer.
+    fn request_thinking(&self) -> Option<u32> {
+        let budget = self.config.thinking_budget?;
+        let room = self.config.max_tokens.checked_sub(MIN_ANSWER_TOKENS)?;
+        (room >= MIN_THINKING_TOKENS).then(|| budget.clamp(MIN_THINKING_TOKENS, room))
     }
 
     /// `--yes` mode: skip prompts that could be remembered. Secrets, writes
     /// outside the workspace and destructive commands still ask.
     pub fn set_auto_approve(&mut self, on: bool) {
         self.policy.set_auto_approve(on);
+        self.refresh_subagents();
     }
 
     pub fn workspace(&self) -> &Workspace {
@@ -201,12 +273,122 @@ impl Agent {
     pub fn set_history(&mut self, messages: Vec<Message>) {
         self.history = messages;
         self.tracker.reset();
+        self.checkpoints().clear();
+    }
+
+    fn checkpoints(&self) -> std::sync::MutexGuard<'_, Checkpoints> {
+        self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Hooks to run around tool calls. Only pass hooks the user trusts.
+    pub fn set_hooks(&mut self, hooks: Hooks) {
+        self.hooks = hooks;
+        self.refresh_subagents();
+    }
+
+    /// Turns that can be undone, oldest first.
+    pub fn list_checkpoints(&self) -> Vec<CheckpointInfo> {
+        self.checkpoints().list()
+    }
+
+    /// Undoes turn `index` (from [`Agent::list_checkpoints`]) and every turn
+    /// after it: files changed through tools go back to how they were, and
+    /// the conversation is cut back to before that turn. `None` if there is
+    /// no such checkpoint. Changes made by shell commands are not undone.
+    pub fn rewind(&mut self, index: usize, events: &EventSender) -> Option<RewindReport> {
+        let (report, history_len) = self.checkpoints().rewind(index)?;
+        if let Some(len) = history_len {
+            self.history.truncate(len);
+            self.tracker.reset();
+            self.save_replaced_history(events);
+        }
+        info!(turns = report.turns, restored = report.restored.len(), deleted = report.deleted.len(), failed = report.failed.len(), "rewound");
+        Some(report)
+    }
+
+    /// Writes the whole (changed) history to the session file.
+    fn save_replaced_history(&mut self, events: &EventSender) {
+        if let Some(writer) = self.session.as_mut()
+            && let Err(err) = writer.replace(&self.history)
+        {
+            let msg = error_chain(&err);
+            warn!(error = %msg, "session saving disabled after a write error");
+            emit(events, AgentEvent::Warning {
+                message: format!("could not save the session, saving is now off: {msg}"),
+            });
+            self.session = None;
+        }
+    }
+
+    /// Replaces the older conversation with a summary written by the
+    /// model, keeping the most recent turn word for word when it is small.
+    /// `Ok(None)` when there is nothing worth summarizing.
+    pub async fn compact(&mut self, events: &EventSender) -> Result<Option<Compaction>, AgentError> {
+        let specs = self.tools.specs();
+        let tokens_before = self.usage_with(&[], &specs).tokens;
+        let max_tail = self.config.context.tokens_at(COMPACT_KEEP_FRACTION);
+        let cut = compaction_split(&self.history, max_tail);
+        if cut < 2 {
+            return Ok(None);
+        }
+        let mut messages = self.history[..cut].to_vec();
+        push_merged(&mut messages, Message::user_text(COMPACT_REQUEST));
+        let request = ModelRequest {
+            model: &self.config.model,
+            max_tokens: self.config.max_tokens.min(SUMMARY_MAX_TOKENS),
+            system: COMPACT_SYSTEM,
+            messages: &messages,
+            tools: &specs,
+            thinking_budget: None,
+        };
+        info!(messages = cut, tokens_before, "compacting the conversation");
+        let response = self.client.send(&request, &|_| {}).await?;
+        self.total_usage.add(&response.usage);
+        let summary: String = response
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        if summary.trim().is_empty() {
+            warn!("the model returned no summary; history left as it was");
+            return Ok(None);
+        }
+
+        let mut history = vec![Message::user_text(format!(
+            "[ant] The earlier part of this conversation was replaced by this summary to save \
+             context.\n\n<summary>\n{}\n</summary>",
+            summary.trim()
+        ))];
+        let tail = &self.history[cut..];
+        if !tail.is_empty() {
+            // Keeps roles alternating, and the kept turn a message of its own.
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: "Understood. I'll continue from that summary.".to_owned() }],
+            });
+        }
+        let prefix = history.len();
+        history.extend(tail.iter().cloned());
+        self.history = history;
+        self.tracker.reset();
+        self.checkpoints().history_compacted(cut, prefix);
+        self.save_replaced_history(events);
+
+        let tokens_after = self.usage_with(&[], &specs).tokens;
+        info!(tokens_before, tokens_after, "conversation compacted");
+        emit(events, AgentEvent::ContextCompacted { messages: cut, tokens_before, tokens_after });
+        Ok(Some(Compaction { messages: cut, tokens_before, tokens_after, usage: response.usage }))
     }
 
     /// Starts a new conversation. The attached session is detached; attach a
     /// new one to keep saving.
     pub fn clear(&mut self) {
         self.history.clear();
+        self.checkpoints().clear();
+        self.total_usage = Usage::default();
         self.policy.clear_grants();
         self.tracker.reset();
         self.session = None;
@@ -216,6 +398,15 @@ impl Agent {
     /// agent's model, permission handler, rules and `--yes` setting. Call
     /// it after `set_permission_rules` / `set_auto_approve`.
     pub fn enable_subagents(&mut self) {
+        self.subagents = true;
+        self.refresh_subagents();
+    }
+
+    /// Rebuilds the `task` tool so subagents follow the current settings.
+    fn refresh_subagents(&mut self) {
+        if !self.subagents {
+            return;
+        }
         let spec = crate::tools::SubagentSpec {
             client: self.client.clone(),
             permissions: self.permissions.clone(),
@@ -224,6 +415,9 @@ impl Agent {
             system_prompt: self.config.system_prompt.clone(),
             rules: self.policy.rules().clone(),
             auto_approve: self.policy.auto_approve(),
+            hooks: self.hooks.clone(),
+            mode: self.policy.mode(),
+            thinking_budget: self.config.thinking_budget,
         };
         self.tools.register(crate::tools::Task::new(spec));
     }
@@ -249,10 +443,14 @@ impl Agent {
 
     /// The system prompt the next request will use.
     pub fn system_prompt(&self) -> String {
-        match &self.skills {
-            Some(lib) => format!("{}{}", self.config.system_prompt, render_skills(&lib.snapshot())),
-            None => self.config.system_prompt.clone(),
+        let mut prompt = self.config.system_prompt.clone();
+        if let Some(lib) = &self.skills {
+            prompt.push_str(&render_skills(&lib.snapshot()));
         }
+        if self.policy.mode() == crate::policy::PermissionMode::Plan {
+            prompt.push_str(PLAN_MODE_PROMPT);
+        }
+        prompt
     }
 
     /// Estimated size of the next request.
@@ -292,6 +490,19 @@ impl Agent {
         events: &EventSender,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
+        let content = vec![ContentBlock::Text { text: input.to_owned() }];
+        self.run_turn_with(content, events, cancel).await
+    }
+
+    /// Like [`Agent::run_turn`], for a user message that carries more than
+    /// text (see [`crate::mentions::expand_mentions`]).
+    pub async fn run_turn_with(
+        &mut self,
+        content: Vec<ContentBlock>,
+        events: &EventSender,
+        cancel: &CancellationToken,
+    ) -> Result<TurnOutcome, AgentError> {
+        let input = content;
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
@@ -304,18 +515,23 @@ impl Agent {
 
     async fn run_turn_inner(
         &mut self,
-        input: &str,
+        input: Vec<ContentBlock>,
         events: &EventSender,
     ) -> Result<TurnOutcome, AgentError> {
         let specs = self.tools.specs();
-        let mut pending = vec![Message::user_text(input)];
+        let first = Message { role: Role::User, content: input };
+        let title = first.text();
+        self.checkpoints().begin_turn(self.history.len(), title.lines().next().unwrap_or(""));
+        let input = title.as_str();
+        let mut pending = vec![first];
         let mut usage = Usage::default();
         let mut continuations = 0;
         let mut failures: HashMap<String, usize> = HashMap::new();
         info!(input_chars = input.chars().count(), "turn started");
 
         for step in 1..=self.config.max_steps {
-            self.fit_context(&pending, &specs, events);
+            let spent = self.fit_context(&pending, &specs, events).await;
+            usage.add(&spent);
 
             let messages = self.request_messages(&pending);
             let system = self.system_prompt();
@@ -325,6 +541,7 @@ impl Agent {
                 system: &system,
                 messages: &messages,
                 tools: &specs,
+                thinking_budget: self.request_thinking(),
             };
             let on_delta = |d: StreamDelta<'_>| {
                 let event = match d {
@@ -340,6 +557,7 @@ impl Agent {
             };
             let response = self.client.send(&request, &on_delta).await?;
             usage.add(&response.usage);
+            self.total_usage.add(&response.usage);
             emit(events, AgentEvent::StepUsage { usage: response.usage });
 
             let calls: Vec<ToolCall> = response
@@ -432,8 +650,11 @@ impl Agent {
         })
     }
 
-    /// Prunes old tool results when the next request would be too large.
-    fn fit_context(&mut self, pending: &[Message], specs: &[ToolSpec], events: &EventSender) {
+    /// Keeps the next request within the context window: prunes old tool
+    /// results first, then summarizes the older conversation if that was
+    /// not enough. Returns tokens spent on a summary, if one was made.
+    async fn fit_context(&mut self, pending: &[Message], specs: &[ToolSpec], events: &EventSender) -> Usage {
+        let mut spent = Usage::default();
         let limits = self.config.context;
         // Always: file contents already written to disk don't need resending.
         let (calls, freed) = compact_tool_inputs(&mut self.history, KEEP_RECENT_INPUTS);
@@ -458,6 +679,19 @@ impl Agent {
                 );
             }
         }
+        if limits.auto_compact && self.usage_with(pending, specs).tokens > limits.tokens_at(limits.prune_at) {
+            match self.compact(events).await {
+                Ok(Some(c)) => spent = c.usage,
+                Ok(None) => {}
+                Err(err) => {
+                    let msg = error_chain(&err);
+                    warn!(error = %msg, "automatic compaction failed");
+                    emit(events, AgentEvent::Warning {
+                        message: format!("could not summarize the conversation to save context: {msg}"),
+                    });
+                }
+            }
+        }
         let now = self.usage_with(pending, specs);
         if now.tokens > limits.tokens_at(limits.warn_at) {
             warn!(tokens = now.tokens, window = now.window, "context nearly full");
@@ -465,12 +699,13 @@ impl Agent {
                 events,
                 AgentEvent::Warning {
                     message: format!(
-                        "the conversation uses about {}% of the context window; use /clear soon to avoid errors",
+                        "the conversation uses about {}% of the context window; start a new conversation soon to avoid errors",
                         now.percent()
                     ),
                 },
             );
         }
+        spent
     }
 
     /// Runs a step's tool calls and returns their results in call order.
@@ -606,6 +841,23 @@ impl Agent {
         let (id, name) = (call.id.clone(), call.name.as_str());
         info!(tool = name, summary = %tool.summarize(&call.input), "running tool");
         let started = Instant::now();
+        // Keep the originals of files this call will change, for rewind.
+        for op in tool.operations(&call.input, &self.ctx) {
+            if let Operation::Write(path) = op {
+                self.checkpoints().snapshot(&path);
+            }
+        }
+        if !self.hooks.is_empty() {
+            let pre = self.hooks.pre(name, &call.input, &self.ctx.cwd).await;
+            for message in pre.warnings {
+                emit(events, AgentEvent::Warning { message });
+            }
+            if let Some(reason) = pre.blocked {
+                info!(tool = name, "blocked by a pre_tool hook");
+                let message = format!("A pre_tool hook blocked this call: {reason}");
+                return denied(events, id, name, "blocked by a hook", message);
+            }
+        }
         let ctx = self.ctx.with_progress(id.clone(), events.clone());
         let result = tool.call_rich(call.input.clone(), &ctx).await;
         if result.is_ok()
@@ -615,7 +867,7 @@ impl Agent {
         }
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        let (content, is_error, attachments) = match result {
+        let (mut content, is_error, attachments) = match result {
             Ok(out) => (truncate_output(&out.text, MAX_TOOL_OUTPUT_CHARS), false, out.attachments),
             Err(err) => {
                 let rendered = err.render();
@@ -627,14 +879,24 @@ impl Agent {
             debug!(tool = name, duration_ms, output_chars = content.len(), "tool call succeeded");
         }
 
-        let preview = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        // Preview before hook feedback is added, so it shows the tool's own output.
+        let preview = truncate_chars(content.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), PREVIEW_CHARS).to_owned();
+        if !self.hooks.is_empty() {
+            let post = self.hooks.post(name, &call.input, &content, is_error, &self.ctx.cwd).await;
+            for message in post.warnings {
+                emit(events, AgentEvent::Warning { message });
+            }
+            if let Some(feedback) = post.feedback {
+                content.push_str(&format!("\n\n[ant] A post_tool hook reported:\n{feedback}"));
+            }
+        }
         emit(
             events,
             AgentEvent::ToolCallFinished {
                 id: id.clone(),
                 name: name.to_owned(),
                 is_error,
-                preview: truncate_chars(preview, PREVIEW_CHARS).to_owned(),
+                preview,
                 duration_ms,
             },
         );
@@ -672,6 +934,35 @@ impl Agent {
         }
     }
 }
+
+/// Room always left for the answer when thinking is on.
+const MIN_ANSWER_TOKENS: u32 = 1024;
+/// The API's smallest thinking budget.
+const MIN_THINKING_TOKENS: u32 = 1024;
+const PLAN_MODE_PROMPT: &str = "\n\n# Plan mode is on\n\
+    You can read and search, but you cannot change files or run commands: those calls are \
+    refused. Investigate what you need, then present a concrete plan: the files you would \
+    change and how, in order, and how you would verify it. Do not attempt the changes. End by \
+    asking the user to approve the plan; they will turn plan mode off when they want you to start.";
+
+/// Compaction keeps the last turn as it is when it fits in this share of
+/// the context window.
+const COMPACT_KEEP_FRACTION: f64 = 0.25;
+const SUMMARY_MAX_TOKENS: u32 = 4096;
+const COMPACT_SYSTEM: &str = "You write summaries of coding-agent conversations so the work can \
+    continue in a fresh context. You will be given a conversation between a user and an AI \
+    coding agent, including its tool calls. Do not call any tools and do not continue the work: \
+    only write the summary.";
+const COMPACT_REQUEST: &str = "[ant] The conversation above is about to be removed to save \
+    context. Write a summary that lets you continue the work without it. Be specific and \
+    complete, in this order:\n\
+    1. What the user asked for, including their exact constraints and preferences.\n\
+    2. What has been done: files created or changed (with paths) and what changed in each.\n\
+    3. Important facts found: how the code is organised, key functions and where they are, \
+       commands that work, errors hit and how they were fixed.\n\
+    4. What was in progress when this summary was written and the exact next step.\n\
+    5. Anything still unresolved or waiting on the user.\n\
+    Write plain text. Do not call tools.";
 
 const MAX_CONTINUATIONS: usize = 3;
 const REPEAT_WARN_AT: usize = 3;

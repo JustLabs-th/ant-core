@@ -173,6 +173,7 @@ impl ModelClient for AnthropicClient {
             messages: request.messages,
             tools: request.tools,
             stream: true,
+            thinking: request.thinking_budget.map(|budget_tokens| Thinking { kind: "enabled", budget_tokens }),
         };
         let body = request_json(&body, self.prompt_cache)?;
         let started = Instant::now();
@@ -283,6 +284,15 @@ struct RequestBody<'a> {
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     tools: &'a [ToolSpec],
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Thinking>,
+}
+
+#[derive(Serialize)]
+struct Thinking {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    budget_tokens: u32,
 }
 
 /// Serializes the body and, when caching, adds up to three breakpoints:
@@ -692,7 +702,7 @@ mod tests {
                 ],
             }],
         }];
-        let body = RequestBody { model: "m", max_tokens: 1, system: "", messages: &messages, tools: &[], stream: true };
+        let body = RequestBody { model: "m", max_tokens: 1, system: "", messages: &messages, tools: &[], stream: true, thinking: Some(Thinking { kind: "enabled", budget_tokens: 2000 }) };
         let v = request_json(&body, false).unwrap();
         let c = &v["messages"][0]["content"][0];
         assert!(c.get("attachments").is_none());
@@ -700,6 +710,7 @@ mod tests {
         assert_eq!(c["content"][1]["type"], "image");
         assert_eq!(c["content"][1]["source"]["data"], "AAA=");
         assert_eq!(c["content"][2]["type"], "document");
+        assert_eq!(v["thinking"], json!({"type": "enabled", "budget_tokens": 2000}));
     }
 
     #[test]
@@ -738,7 +749,7 @@ mod tests {
             ToolSpec { name: "a".into(), description: "d".into(), input_schema: json!({}) },
             ToolSpec { name: "b".into(), description: "d".into(), input_schema: json!({}) },
         ];
-        let body = RequestBody { model: "m", max_tokens: 1, system: "sys", messages: &messages, tools: &tools, stream: true };
+        let body = RequestBody { model: "m", max_tokens: 1, system: "sys", messages: &messages, tools: &tools, stream: true, thinking: None };
         let v = request_json(&body, true).unwrap();
         let eph = json!({"type": "ephemeral"});
         assert_eq!(v["tools"][1]["cache_control"], eph);

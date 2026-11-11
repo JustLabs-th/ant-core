@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::shell::KillTreeOnDrop;
+use super::KillTreeOnDrop;
 use super::{Tool, ToolContext, parse_input, schema_for, str_field, truncate_output};
 use crate::error::ToolError;
 use crate::policy::Operation;

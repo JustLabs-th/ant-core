@@ -44,6 +44,13 @@ pub enum AgentEvent {
         tokens_before: u64,
         tokens_after: u64,
     },
+    /// The older conversation was replaced by a summary.
+    ContextCompacted {
+        /// Messages that were summarized.
+        messages: usize,
+        tokens_before: u64,
+        tokens_after: u64,
+    },
     /// Something the user should know about that did not stop the turn.
     Warning { message: String },
     /// The model replaced its task list.
