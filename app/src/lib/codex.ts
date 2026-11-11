@@ -28,6 +28,15 @@ export interface CodexThread { id: string; name?: string | null; preview: string
 export type Mode = 'default' | 'accept-edits' | 'plan';
 /** An answer to an approval card. */
 export type Decision = 'approve' | 'always' | 'deny';
+
+/** Something `/name` runs: an app command, a custom command or a skill. */
+export interface SlashCommand {
+  name: string;
+  description: string;
+  kind: 'app' | 'command' | 'skill';
+  /** Shown after the name, e.g. `<ask|edits|plan>`. */
+  args?: string;
+}
 /** What a rewind put back. */
 export interface RewindResult { prompt: string; restored: string[]; deleted: string[]; failed: { path: string; reason: string }[]; conversationRestored: boolean }
 interface Input { type: string; text?: string; url?: string; path?: string }
@@ -120,6 +129,7 @@ interface RpcMessage {
     tokenUsage?: { total?: RawBreakdown; last?: RawBreakdown; modelContextWindow?: number | null };
     explanation?: string; plan?: { step: string; status: string }[];
     command?: string; reason?: string; cwd?: string; kind?: string; requestId?: string | number; remember?: string | null;
+    question?: string; options?: { label: string; description?: string }[]; multiSelect?: boolean;
   };
 }
 interface Envelope { connectionId: number; message: RpcMessage }
@@ -404,6 +414,13 @@ class CodexClient {
     this.approvals.set(key, message);
     const turn = this.turn(p.threadId, p.turnId);
     const item = turn.items.find(item => item.id === p.itemId);
+    if (message.method === 'item/tool/requestUserInput') {
+      const question: ConfirmationRequest = { id: key, kind: 'question', command: p.question || 'ant has a question', state: 'requested', options: p.options || [], multiSelect: !!p.multiSelect };
+      turn.approvals = [...(turn.approvals || []).filter(a => a.id !== key), question];
+      this.running(p.threadId, p.turnId);
+      this.publish(p.threadId);
+      return;
+    }
     const changes = item?.changes?.map(change => `--- ${change.path}\n${change.diff}`).join('\n\n');
     const confirmation: ConfirmationRequest = {
       id: key, command: p.command || item?.command || changes || 'File changes', state: 'requested',
@@ -413,6 +430,12 @@ class CodexClient {
     turn.approvals = [...(turn.approvals || []).filter(a => a.id !== key), confirmation];
     this.running(p.threadId, p.turnId);
     this.publish(p.threadId);
+  };
+
+  /** Custom commands and skills that `/name` runs in this folder. */
+  commands = async (cwd: string): Promise<SlashCommand[]> => {
+    await this.connect();
+    return (await rpc<{ data: SlashCommand[] }>('command/list', { cwd })).data;
   };
 
   /** MCP servers the engine knows, with their connection and sign-in state. */
@@ -648,15 +671,15 @@ class CodexClient {
     return { prompt, restored: result.restored, deleted: result.deleted, failed: result.failed, conversationRestored: result.conversationRestored };
   };
 
-  respond = async (key: string, decision: Decision) => {
+  respond = async (key: string, decision: Decision, answer?: string) => {
     const request = this.approvals.get(key);
     if (!request) throw new Error('คำขออนุมัตินี้หมดอายุแล้ว');
     const approved = decision !== 'deny';
-    await invoke('codex_respond', { id: request.id, decision: decision === 'always' ? 'acceptForSession' : approved ? 'accept' : 'decline' });
+    await invoke('codex_respond', { id: request.id, decision: decision === 'always' ? 'acceptForSession' : approved ? 'accept' : 'decline', answer: answer ?? null });
     this.approvals.delete(key);
     const { threadId, turnId } = request.params;
     const turn = this.turn(threadId!, turnId!);
-    turn.approvals = turn.approvals?.map(a => a.id === key ? { ...a, state: approved ? 'approved' : 'denied' } : a);
+    turn.approvals = turn.approvals?.map(a => a.id === key ? { ...a, state: approved ? 'approved' : 'denied', answer } : a);
     this.publish(threadId!);
   };
   /** Asks the engine to summarise the chat so far, to free room in the model's context. */

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { ArrowUpIcon, FileIcon, PlusIcon, SquareIcon, XIcon } from 'lucide-react';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from '@/components/ui/input-group';
+import type { SlashCommand } from '@/lib/codex';
 
 interface PromptInputProps {
   onSend: (text: string, files: File[]) => void | boolean | Promise<boolean | void>;
@@ -14,7 +15,11 @@ interface PromptInputProps {
   sending?: boolean;
   running?: boolean;
   onStop?: () => void;
+  /** What typing `/` offers. */
+  commands?: SlashCommand[];
 }
+
+const KIND: Record<SlashCommand['kind'], string> = { app: 'app', command: 'command', skill: 'skill' };
 
 export function PromptInput({
   onSend,
@@ -26,12 +31,29 @@ export function PromptInput({
   sending = false,
   running = false,
   onStop,
+  commands = [],
 }: PromptInputProps) {
   const [text, setText] = useState('');
   const [files, setFiles] = useState<File[]>([]);
   const formRef = useRef<HTMLFormElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [highlight, setHighlight] = useState(0);
+  const [menuClosed, setMenuClosed] = useState(false);
+  // The menu shows while the first word is a `/name` being typed.
+  const typed = /^\/([^\s/]*)$/.exec(text)?.[1];
+  const matches =
+    typed === undefined || menuClosed
+      ? []
+      : commands
+          .filter(c => c.name.toLowerCase().includes(typed.toLowerCase()))
+          .sort((a, b) => Number(!a.name.startsWith(typed)) - Number(!b.name.startsWith(typed)))
+          .slice(0, 8);
+  const active = Math.min(highlight, Math.max(0, matches.length - 1));
+  const choose = (command: SlashCommand) => {
+    setText(`/${command.name} `);
+    setHighlight(0);
+  };
   const canSend = !disabled && !sending && !running && !submitting && text.trim().length > 0;
   // A draft handed in from outside (a rewound prompt) replaces the text.
   useEffect(() => {
@@ -56,6 +78,28 @@ export function PromptInput({
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (matches.length > 0) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        setHighlight((active + step + matches.length) % matches.length);
+        return;
+      }
+      if ((event.key === 'Tab' && !event.shiftKey) || (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing)) {
+        const pick = matches[active];
+        // Enter on a name typed out in full sends it; otherwise it completes the name.
+        if (!(event.key === 'Enter' && pick.name === typed)) {
+          event.preventDefault();
+          choose(pick);
+          return;
+        }
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setMenuClosed(true);
+        return;
+      }
+    }
     if (event.key === 'Tab' && event.shiftKey && onShiftTab) {
       event.preventDefault();
       onShiftTab();
@@ -75,7 +119,36 @@ export function PromptInput({
   }
 
   return (
-    <form ref={formRef} onSubmit={handleSubmit}>
+    <form ref={formRef} onSubmit={handleSubmit} className="relative">
+      {matches.length > 0 && (
+        <ul
+          id="slash-menu"
+          role="listbox"
+          aria-label="Commands"
+          className="absolute inset-x-0 bottom-full z-20 mb-2 max-h-72 overflow-auto rounded-xl border bg-popover p-1 text-popover-foreground shadow-lg"
+        >
+          {matches.map((command, index) => (
+            <li
+              key={`${command.kind}:${command.name}`}
+              role="option"
+              aria-selected={index === active}
+              onMouseDown={event => {
+                event.preventDefault();
+                choose(command);
+              }}
+              onMouseEnter={() => setHighlight(index)}
+              className={`flex cursor-pointer items-baseline gap-3 rounded-lg px-3 py-1.5 text-sm ${index === active ? 'bg-accent text-accent-foreground' : ''}`}
+            >
+              <span className="shrink-0 font-mono">
+                /{command.name}
+                {command.args && <span className="text-muted-foreground"> {command.args}</span>}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{command.description}</span>
+              <span className="shrink-0 text-[10px] uppercase tracking-wide text-muted-foreground">{KIND[command.kind]}</span>
+            </li>
+          ))}
+        </ul>
+      )}
       <input ref={inputRef} type="file" multiple tabIndex={-1} className="sr-only" onChange={handleFiles} />
       <InputGroup className="glow-ring rounded-2xl border-border/60 bg-background/55 shadow-lg backdrop-blur-lg transition-colors has-[[data-slot=input-group-control]:focus-visible]:border-border/60 has-[[data-slot=input-group-control]:focus-visible]:ring-0 has-disabled:bg-background/55 has-disabled:opacity-100 dark:bg-background/55 dark:has-disabled:bg-background/55">
         {files.length > 0 && (
@@ -102,7 +175,13 @@ export function PromptInput({
         <InputGroupTextarea
           aria-label="Message"
           className="min-h-14 p-3"
-          onChange={event => setText(event.target.value)}
+          onChange={event => {
+            setText(event.target.value);
+            setMenuClosed(false);
+            setHighlight(0);
+          }}
+          aria-expanded={matches.length > 0}
+          aria-controls="slash-menu"
           onKeyDown={handleKeyDown}
           placeholder={placeholder}
           value={text}

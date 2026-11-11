@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use ant_core::{
     Agent, AgentConfig, AgentEvent, ApiProvider, PermissionMode, ContentBlock, ContextLimits, Hooks, McpManager, MediaSettings,
     MediaSource, MediaSupport, Message, ModelClient, PROJECT_FILE, PermissionDecision, PermissionHandler,
-    PermissionRequest, Role, SessionStore, SkillLibrary, TodoStatus, ToolContext, ToolRegistry, Usage,
-    client_from_settings, error_chain, load_context_files, load_custom, load_settings_files,
+    PermissionRequest, Question, Role, SessionStore, SkillLibrary, TodoStatus, ToolContext, ToolRegistry, Usage,
+    client_from_settings, error_chain, load_context_files, load_custom, load_settings_files, skill_prompt,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -97,7 +97,23 @@ struct Connection {
     threads: Mutex<HashMap<String, Thread>>,
 }
 
-type Pending = Arc<StdMutex<HashMap<u64, (Value, oneshot::Sender<PermissionDecision>)>>>;
+/// What the page is waiting to answer: an approval or a question from `ask_user`.
+enum Reply {
+    Decision(oneshot::Sender<PermissionDecision>),
+    Answer(oneshot::Sender<Option<String>>),
+}
+
+impl Reply {
+    /// The closed page's answer: "no" to an approval, skip a question.
+    fn cancel(self) {
+        match self {
+            Reply::Decision(tx) => drop(tx.send(PermissionDecision::Deny)),
+            Reply::Answer(tx) => drop(tx.send(None)),
+        }
+    }
+}
+
+type Pending = Arc<StdMutex<HashMap<u64, (Value, Reply)>>>;
 
 #[derive(Default)]
 pub struct Bridge {
@@ -151,11 +167,35 @@ impl PermissionHandler for UiPermissions {
         });
         let (tx, rx) = oneshot::channel();
         if let Ok(mut p) = self.pending.lock() {
-            p.insert(id, (message.clone(), tx));
+            p.insert(id, (message.clone(), Reply::Decision(tx)));
         }
         let _ = self.app.emit("codex-approval", json!({"connectionId": self.connection, "message": message}));
         // A closed page or a new connection counts as "no".
         rx.await.unwrap_or(PermissionDecision::Deny)
+    }
+
+    fn can_ask(&self) -> bool {
+        true
+    }
+
+    async fn ask(&self, question: &Question) -> Option<String> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let turn = self.turn.lock().map(|t| t.clone()).unwrap_or_default();
+        let message = json!({
+            "id": id,
+            "method": "item/tool/requestUserInput",
+            "params": {
+                "threadId": self.thread_id, "turnId": turn,
+                "question": question.question, "options": question.options, "multiSelect": question.multi_select,
+            },
+        });
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut p) = self.pending.lock() {
+            p.insert(id, (message.clone(), Reply::Answer(tx)));
+        }
+        let _ = self.app.emit("codex-approval", json!({"connectionId": self.connection, "message": message}));
+        // A closed page counts as skipping the question.
+        rx.await.ok().flatten()
     }
 }
 
@@ -211,8 +251,8 @@ pub async fn disconnect(bridge: &Bridge) {
         }
     }
     if let Ok(mut p) = bridge.pending.lock() {
-        for (_, (_, tx)) in p.drain() {
-            let _ = tx.send(PermissionDecision::Deny);
+        for (_, (_, reply)) in p.drain() {
+            reply.cancel();
         }
     }
 }
@@ -230,15 +270,29 @@ pub async fn codex_pending(bridge: State<'_, Bridge>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn codex_respond(app: AppHandle, bridge: State<'_, Bridge>, id: Value, decision: String) -> Result<(), String> {
+pub async fn codex_respond(
+    app: AppHandle,
+    bridge: State<'_, Bridge>,
+    id: Value,
+    decision: String,
+    answer: Option<String>,
+) -> Result<(), String> {
     let key = id.as_u64().ok_or("unknown approval")?;
     let entry = bridge.pending.lock().map_err(|e| e.to_string())?.remove(&key);
-    let (message, tx) = entry.ok_or("This approval request has expired")?;
-    let _ = tx.send(match decision.as_str() {
-        "accept" => PermissionDecision::Allow,
-        "acceptForSession" => PermissionDecision::AllowAlways,
-        _ => PermissionDecision::Deny,
-    });
+    let (message, reply) = entry.ok_or("This request has expired")?;
+    match reply {
+        Reply::Decision(tx) => {
+            let _ = tx.send(match decision.as_str() {
+                "accept" => PermissionDecision::Allow,
+                "acceptForSession" => PermissionDecision::AllowAlways,
+                _ => PermissionDecision::Deny,
+            });
+        }
+        // `decline` skips the question.
+        Reply::Answer(tx) => {
+            let _ = tx.send(answer.filter(|a| !a.trim().is_empty() && decision != "decline"));
+        }
+    }
     let c = bridge.connection.lock().await.clone();
     if let Some(c) = c {
         let p = &message["params"];
@@ -264,6 +318,7 @@ pub async fn codex_request(app: AppHandle, bridge: State<'_, Bridge>, method: St
         "thread/start" => start_thread(&app, &bridge, &c, &params).await,
         "thread/resume" | "thread/read" => resume_thread(&app, &bridge, &c, &params).await,
         "turn/start" => start_turn(&app, &c, &params).await,
+        "command/list" => list_commands(&c, &params),
         "turn/interrupt" => {
             let id = str_param(&params, "threadId")?;
             if let Some(cancel) = c.threads.lock().await.get(id).and_then(|t| t.cancel.clone()) {
@@ -603,6 +658,45 @@ fn history_turns(messages: &[Message]) -> Value {
 
 // ---- a live turn ----
 
+/// The `/` commands for a folder: the user's and the project's custom
+/// commands, then skills. Built-in app commands are added by the page.
+fn list_commands(c: &Connection, params: &Value) -> Result<Value, String> {
+    let cwd = PathBuf::from(str_param(params, "cwd")?);
+    let custom = load_custom(Some(&c.home), Some(&cwd.join(".ant")));
+    let skills = SkillLibrary::load(Some(c.home.join("skills")), Some(cwd.join(".ant").join("skills"))).snapshot();
+    let mut data: Vec<Value> = custom
+        .commands
+        .iter()
+        .map(|cmd| json!({"name": cmd.name, "description": cmd.description, "kind": "command"}))
+        .collect();
+    for skill in &skills.skills {
+        if custom.command(&skill.name).is_none() {
+            data.push(json!({"name": skill.name, "description": skill.description, "kind": "skill"}));
+        }
+    }
+    Ok(json!({"data": data}))
+}
+
+/// Turns `/name args` into the custom command's or skill's prompt, as the
+/// CLI does. Text that names neither is an error rather than sent as is.
+fn expand_slash(home: &Path, cwd: &Path, text: &str) -> Result<Option<String>, String> {
+    let Some(rest) = text.trim_start().strip_prefix('/') else { return Ok(None) };
+    let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    if name.is_empty() || name.contains('/') {
+        return Ok(None); // a path such as /etc/hosts, not a command
+    }
+    let custom = load_custom(Some(home), Some(&cwd.join(".ant")));
+    if let Some(command) = custom.command(name) {
+        return Ok(Some(command.prompt(args)));
+    }
+    let skills = SkillLibrary::load(Some(home.join("skills")), Some(cwd.join(".ant").join("skills"))).snapshot();
+    let skill = skills.get(name).ok_or_else(|| format!("unknown command /{name}. Type / to see the commands and skills"))?;
+    let body = skill
+        .read_body()
+        .map_err(|e| format!("could not read skill `{name}` from {}: {e}", skill.location()))?;
+    Ok(Some(skill_prompt(skill, &body, args)))
+}
+
 fn parse_input(params: &Value) -> Result<Vec<ContentBlock>, String> {
     let mut text = String::new();
     let mut images = Vec::new();
@@ -632,7 +726,7 @@ fn parse_input(params: &Value) -> Result<Vec<ContentBlock>, String> {
 
 async fn start_turn(app: &AppHandle, c: &Arc<Connection>, params: &Value) -> Result<Value, String> {
     let thread_id = str_param(params, "threadId")?.to_owned();
-    let content = parse_input(params)?;
+    let mut content = parse_input(params)?;
     // The page shows the prompt from a `userMessage` item, as it was typed.
     let shown_input = params.get("input").cloned().unwrap_or_else(|| json!([]));
     let (agent, cancel, turn_id, usage, cwd) = {
@@ -648,6 +742,19 @@ async fn start_turn(app: &AppHandle, c: &Arc<Connection>, params: &Value) -> Res
         t.cancel = Some(cancel.clone());
         (t.agent.clone(), cancel, turn_id, t.usage.clone(), t.cwd.clone())
     };
+    if let Some(ContentBlock::Text { text }) = content.first_mut() {
+        match expand_slash(&c.home, &cwd, text) {
+            Ok(Some(expanded)) => *text = expanded,
+            Ok(None) => {}
+            Err(e) => {
+                if let Some(t) = c.threads.lock().await.get_mut(&thread_id) {
+                    t.cancel = None;
+                    t.turns_done -= 1;
+                }
+                return Err(e);
+            }
+        }
+    }
     {
         let mut a = agent.lock().await;
         if let Some(model) = params.get("model").and_then(Value::as_str) {

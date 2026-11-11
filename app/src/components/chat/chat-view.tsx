@@ -13,7 +13,7 @@ import { Sources, type Source } from '@/components/chat/sources';
 import { StackTrace } from '@/components/chat/stack-trace';
 import { ActivityLine, TurnSummary } from '@/components/chat/turn-activity';
 import { LiveLine, WorkGroup, type Segment } from '@/components/chat/work-log';
-import type { TokenBreakdown, Decision } from '@/lib/codex';
+import type { TokenBreakdown, Decision, SlashCommand } from '@/lib/codex';
 
 export interface Message {
   /** The turn in order: text, and the steps taken between pieces of text. */
@@ -51,13 +51,15 @@ export interface Message {
 }
 
 interface ChatViewProps {
+  /** What typing `/` in the box offers. */
+  commands?: SlashCommand[];
   title: string;
   subtitle?: string;
   detail?: string;
   messages: Message[];
   onSend: (text: string, files: File[]) => void | boolean | Promise<boolean | void>;
   controls?: ReactNode;
-  onResolveConfirmation: (messageId: string, confirmationId: string, decision: Decision) => void;
+  onResolveConfirmation: (messageId: string, confirmationId: string, decision: Decision, answer?: string) => void;
   /** Undo from this user message on (files and conversation). */
   onRewind?: (messageId: string) => void;
   onShiftTab?: () => void;
@@ -104,6 +106,7 @@ export function ChatView({
   onSend,
   controls,
   onResolveConfirmation,
+  commands,
   onRewind,
   onShiftTab,
   draft,
@@ -293,6 +296,7 @@ export function ChatView({
             disabled={connection ? connection.status !== 'ready' || loading : false}
             running={running}
             onStop={onStop}
+            commands={commands}
           />
           <p
             className="mt-2 flex items-center justify-center gap-2 text-center text-xs text-muted-foreground"

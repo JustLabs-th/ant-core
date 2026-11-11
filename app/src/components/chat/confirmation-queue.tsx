@@ -15,7 +15,7 @@ export function ConfirmationQueue({
   onResolve,
 }: {
   items: QueuedConfirmation[];
-  onResolve: (messageId: string, confirmationId: string, decision: Decision) => void;
+  onResolve: (messageId: string, confirmationId: string, decision: Decision, answer?: string) => void;
 }) {
   if (items.length === 0) return null;
   const [first] = items;
@@ -38,6 +38,7 @@ export function ConfirmationQueue({
         onApprove={() => onResolve(first.messageId, first.request.id, 'approve')}
         onAlways={() => onResolve(first.messageId, first.request.id, 'always')}
         onDeny={() => onResolve(first.messageId, first.request.id, 'deny')}
+        onAnswer={answer => onResolve(first.messageId, first.request.id, answer ? 'approve' : 'deny', answer)}
       />
     </div>
   );

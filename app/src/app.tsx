@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
-import { codex, samePath, useCodex, type Decision, type Mode } from '@/lib/codex';
+import { codex, samePath, useCodex, type Decision, type Mode, type SlashCommand } from '@/lib/codex';
 import { AppSidebar, type Session } from '@/components/layout/app-sidebar';
 import { NewProjectDialog, type Project } from '@/components/dialogs/new-project-dialog';
 import { AppBar } from '@/components/layout/app-bar';
@@ -155,8 +155,50 @@ export function App() {
       codex.report(error);
     }
   }
+  // Commands the app runs itself; everything else after `/` goes to the engine.
+  const appCommands: SlashCommand[] = [
+    { name: 'clear', description: 'Start a new session in this project', kind: 'app' },
+    { name: 'compact', description: 'Summarize the session so far to free context', kind: 'app' },
+    { name: 'mode', description: 'Switch permission mode', kind: 'app', args: '<ask|edits|plan>' },
+  ];
+  const [engineCommands, setEngineCommands] = useState<SlashCommand[]>([]);
+  const projectPath = activeProject?.path || '';
+  useEffect(() => {
+    if (!projectPath || engine.status !== 'ready') return setEngineCommands([]);
+    let live = true;
+    codex.commands(projectPath).then(list => live && setEngineCommands(list), () => live && setEngineCommands([]));
+    return () => {
+      live = false;
+    };
+  }, [projectPath, engine.status, activeSessionId]);
+  const slashCommands = [...appCommands, ...engineCommands.filter(c => !appCommands.some(a => a.name === c.name))];
+
+  /** Runs an app command; false when `text` is not one. */
+  function runAppCommand(text: string): boolean {
+    const [, name = '', arg = ''] = /^\/(\S+)\s*(.*)$/s.exec(text.trim()) || [];
+    switch (name) {
+      case 'clear':
+        if (activeProject) void startNewSession(activeProject);
+        return true;
+      case 'compact':
+        if (activeSessionId) void codex.compact(activeSessionId).catch(codex.report);
+        else codex.report('Nothing to compact yet: start a session first');
+        return true;
+      case 'mode': {
+        const wanted = arg.trim().toLowerCase();
+        const next: Mode | undefined = ({ ask: 'default', default: 'default', edits: 'accept-edits', 'accept-edits': 'accept-edits', plan: 'plan' } as Record<string, Mode>)[wanted];
+        if (next) chooseMode(next);
+        else codex.report('Use /mode ask, /mode edits or /mode plan');
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
   async function sendMessage(text: string, files: File[]) {
     if (!activeProject || needsSignIn) return false;
+    if (runAppCommand(text)) return true;
     try {
       let id = activeSessionId;
       if (!id) {
@@ -172,8 +214,8 @@ export function App() {
       return false;
     }
   }
-  function resolveConfirmation(_messageId: string, confirmationId: string, decision: Decision) {
-    void codex.respond(confirmationId, decision).catch(codex.report);
+  function resolveConfirmation(_messageId: string, confirmationId: string, decision: Decision, answer?: string) {
+    void codex.respond(confirmationId, decision, answer).catch(codex.report);
   }
   // The mode for a chat not started yet; applied to the session once it exists.
   const [draftMode, setDraftMode] = useState<Mode>('default');
@@ -273,6 +315,7 @@ export function App() {
                     messages={activeSession ? (messages[activeSession.id] ?? []) : []}
                     onSend={sendMessage}
                     onResolveConfirmation={resolveConfirmation}
+                    commands={slashCommands}
                     onRewind={messageId => void rewindTo(messageId)}
                     onShiftTab={() => chooseMode(nextMode(mode))}
                     draft={draft}
