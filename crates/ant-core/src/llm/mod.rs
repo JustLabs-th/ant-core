@@ -2,11 +2,33 @@
 
 mod anthropic;
 pub mod mock;
+mod openai;
 pub(crate) mod sse;
 
 use async_trait::async_trait;
 
 pub use anthropic::{AnthropicClient, CredentialSource, Credentials, resolve_credentials};
+pub use openai::OpenAiClient;
+
+use std::sync::Arc;
+
+use crate::settings::{ApiProvider, ApiSettings};
+
+/// Builds the client `api.provider` asks for. Credentials come from
+/// settings or the shell as described in [`resolve_credentials`].
+pub fn client_from_settings(api: &ApiSettings) -> Result<(Arc<dyn ModelClient>, Credentials), LlmError> {
+    match api.provider {
+        ApiProvider::Anthropic => {
+            let (client, creds) = AnthropicClient::from_settings(api)?;
+            Ok((Arc::new(client), creds))
+        }
+        ApiProvider::Openai => {
+            let creds = resolve_credentials(api, |k| std::env::var(k).ok())?;
+            let base = creds.base_url.clone().ok_or(LlmError::MissingBaseUrl)?;
+            Ok((Arc::new(OpenAiClient::new(creds.api_key(), &base)?), creds))
+        }
+    }
+}
 
 use crate::error::LlmError;
 use crate::types::{Message, ModelResponse, ToolSpec};

@@ -52,13 +52,31 @@ pub enum SettingsError {
 #[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ApiSettings {
+    /// Which API the server speaks. Defaults to `anthropic`.
+    #[serde(default)]
+    pub provider: ApiProvider,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
+}
+
+/// The wire protocol of the model API.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiProvider {
+    /// Anthropic Messages API (`/v1/messages`); also DeepSeek and other
+    /// Anthropic-compatible endpoints.
+    #[default]
+    Anthropic,
+    /// OpenAI Chat Completions (`/chat/completions`): Ollama, LM Studio,
+    /// llama.cpp, vLLM, OpenRouter, LiteLLM and so on. `base_url` is the
+    /// root up to the version, e.g. `http://localhost:11434/v1`.
+    Openai,
 }
 
 impl fmt::Debug for ApiSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiSettings")
+            .field("provider", &self.provider)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("base_url", &self.base_url)
             .finish()

@@ -28,7 +28,7 @@ pub use agent::{Agent, AgentConfig, Compaction, TurnOutcome, default_system_prom
 pub use context::{ContextLimits, ContextUsage};
 pub use error::{AgentError, LlmError, ToolError, error_chain};
 pub use event::{AgentEvent, EventSender, TodoItem, TodoStatus};
-pub use llm::{AnthropicClient, CredentialSource, Credentials, ModelClient, resolve_credentials};
+pub use llm::{client_from_settings, OpenAiClient, AnthropicClient, CredentialSource, Credentials, ModelClient, resolve_credentials};
 pub use permission::{
     PermissionDecision, PermissionHandler, PermissionRequest, Question, QuestionOption,
 };
@@ -39,7 +39,7 @@ pub use policy::{PermissionMode, PermissionRules, SharedGrants};
 pub use skills::{
     SKILL_FILE, Skill, SkillLibrary, SkillProblem, SkillSet, SkillSource, load_skills, skill_prompt,
 };
-pub use settings::{ApiSettings, MediaSettings, Pricing, WebSearchSettings, Settings, SettingsError, load_permission_rules, load_settings, load_settings_files};
+pub use settings::{ApiProvider, ApiSettings, MediaSettings, Pricing, WebSearchSettings, Settings, SettingsError, load_permission_rules, load_settings, load_settings_files};
 pub use tokio_util::sync::CancellationToken;
 pub use checkpoint::{CheckpointInfo, RewindReport, prune_checkpoint_dirs};
 pub use hooks::{HookSettings, HookSpec, Hooks};

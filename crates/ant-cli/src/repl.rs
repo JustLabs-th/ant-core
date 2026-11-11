@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use ant_core::{
-    Agent, AgentConfig, AgentError, AnthropicClient, CancellationToken, ContextLimits,
+    Agent, AgentConfig, AgentError, AnthropicClient, ApiProvider, client_from_settings, CancellationToken, ContextLimits,
     CustomDefinitions, HookSettings, Hooks, McpManager, load_custom, McpServerConfig, PermissionMode, expand_mentions, MediaSettings, MediaSupport, SkillLibrary, SkillSet, WebSearch, load_settings_files, skill_prompt,
     PROJECT_FILE, PermissionDecision, PermissionHandler, PermissionRequest, Question, SessionStore,
     ToolContext, ToolRegistry, TurnOutcome, error_chain, load_context_files,
@@ -70,10 +70,12 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         &[&cwd.join(".ant").join("settings.json"), &cwd.join(".ant").join("settings.local.json")],
     )
     .context("fix or remove the settings file; it may contain deny rules, so it is not skipped")?;
-    let (mut client, creds) = AnthropicClient::from_settings(&settings.api)?;
-    if settings.prompt_cache == Some(false) {
-        client = client.with_prompt_cache(false);
-    }
+    let (client, creds) = if settings.prompt_cache == Some(false) && settings.api.provider == ApiProvider::Anthropic {
+        let (c, creds) = AnthropicClient::from_settings(&settings.api)?;
+        (Arc::new(c.with_prompt_cache(false)) as Arc<dyn ant_core::ModelClient>, creds)
+    } else {
+        client_from_settings(&settings.api)?
+    };
     tracing::info!(source = ?creds.source, base_url = creds.base_url.as_deref(), "API credentials resolved");
     if creds.ignored_env_base_url {
         eprintln!(
@@ -136,7 +138,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     );
 
     let mut agent = Agent::new(
-        Arc::new(client),
+        client,
         ToolRegistry::with_defaults(),
         permissions,
         ToolContext::new(&cwd).with_media(media),

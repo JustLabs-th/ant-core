@@ -111,7 +111,9 @@ impl AnthropicClient {
     }
 
     fn endpoint(&self) -> String {
-        format!("{}/v1/messages", self.base_url)
+        // Accept a base URL given with or without the `/v1`.
+        let base = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
+        format!("{base}/v1/messages")
     }
 
     /// Sends the request, retrying transient failures, and returns the
@@ -224,6 +226,12 @@ pub struct Credentials {
     pub source: CredentialSource,
     /// The shell had an `ANTHROPIC_BASE_URL` that was not used.
     pub ignored_env_base_url: bool,
+}
+
+impl Credentials {
+    pub(crate) fn api_key(&self) -> &str {
+        &self.api_key
+    }
 }
 
 impl fmt::Debug for Credentials {
@@ -369,14 +377,14 @@ struct ApiErrorBody {
     message: String,
 }
 
-fn header_str(resp: &reqwest::Response, name: &str) -> Option<String> {
+pub(super) fn header_str(resp: &reqwest::Response, name: &str) -> Option<String> {
     resp.headers()
         .get(name)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
 }
 
-async fn api_error(resp: reqwest::Response) -> (LlmError, Option<Duration>) {
+pub(super) async fn api_error(resp: reqwest::Response) -> (LlmError, Option<Duration>) {
     let status = resp.status().as_u16();
     let request_id = header_str(&resp, "request-id");
     let retry_after = header_str(&resp, "retry-after")
@@ -400,7 +408,7 @@ async fn api_error(resp: reqwest::Response) -> (LlmError, Option<Duration>) {
 }
 
 /// Exponential backoff (0.5s, 1s, 2s, ... capped at 8s) with a little jitter.
-fn backoff(attempt: u32) -> Duration {
+pub(super) fn backoff(attempt: u32) -> Duration {
     let base = 500u64.saturating_mul(1 << attempt.min(4));
     let jitter = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -720,7 +728,7 @@ mod tests {
             "ANTHROPIC_BASE_URL" => Some("https://shell".to_owned()),
             _ => None,
         };
-        let from_settings = ApiSettings { api_key: Some("set-key".into()), base_url: None };
+        let from_settings = ApiSettings { api_key: Some("set-key".into()), base_url: None, ..ApiSettings::default() };
         let c = resolve_credentials(&from_settings, env).unwrap();
         assert_eq!((c.api_key.as_str(), c.base_url.as_deref(), c.source), ("set-key", None, CredentialSource::Settings));
         assert!(c.ignored_env_base_url);

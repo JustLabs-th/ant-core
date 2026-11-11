@@ -19,6 +19,9 @@ pub enum LlmError {
     #[error("no API key found (not in settings.json `api.api_key`, nor ANTHROPIC_API_KEY)")]
     MissingApiKey,
 
+    #[error("`api.provider` is `openai` but no `api.base_url` is set")]
+    MissingBaseUrl,
+
     #[error("failed to build the HTTP client")]
     HttpClient(#[source] reqwest::Error),
 
@@ -79,6 +82,9 @@ impl LlmError {
     /// A short, actionable suggestion for the user.
     pub fn hint(&self) -> Option<&'static str> {
         match self {
+            Self::MissingBaseUrl => Some(
+                "set the API root in ~/.ant/settings.json, e.g. \"base_url\": \"http://localhost:11434/v1\"",
+            ),
             Self::MissingApiKey => Some(
                 "add {\"api\": {\"api_key\": \"sk-ant-...\"}} to ~/.ant/settings.json, or set ANTHROPIC_API_KEY in your shell",
             ),
