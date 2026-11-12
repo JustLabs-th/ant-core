@@ -533,6 +533,7 @@ async fn build_agent(
     }
     agent.set_hooks(Hooks::new(&hooks));
     agent.set_skills(Arc::new(SkillLibrary::load(Some(c.home.join("skills")), Some(cwd.join(".ant").join("skills")))));
+    agent.set_lessons(ant_core::lessons::Lessons::new(Some(&c.home), Some(cwd)));
     agent.set_agent_definitions(load_custom(Some(&c.home), Some(&cwd.join(".ant"))).agents);
     agent.enable_subagents();
     for tool in c.mcp.tools() {

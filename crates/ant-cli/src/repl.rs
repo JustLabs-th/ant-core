@@ -190,6 +190,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     agent.set_mode(mode);
     agent.set_hooks(Hooks::new(&hook_settings));
     agent.set_skills(skills.clone());
+    agent.set_lessons(ant_core::lessons::Lessons::new(Some(&home), Some(&cwd)));
     agent.set_agent_definitions(custom.agents.clone());
     // After rules, --yes and hooks: subagents copy them.
     agent.enable_subagents();

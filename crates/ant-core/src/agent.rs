@@ -132,6 +132,7 @@ pub struct Agent {
     tracker: ContextTracker,
     session: Option<SessionWriter>,
     skills: Option<Arc<SkillLibrary>>,
+    lessons: Option<crate::lessons::Lessons>,
     /// Behind a mutex because tools run from `&self` (in parallel).
     checkpoints: std::sync::Mutex<Checkpoints>,
     hooks: Hooks,
@@ -190,6 +191,7 @@ impl Agent {
             tracker: ContextTracker::default(),
             session: None,
             skills: None,
+            lessons: None,
             checkpoints: std::sync::Mutex::default(),
             hooks: Hooks::default(),
             subagents: false,
@@ -516,11 +518,22 @@ impl Agent {
         self.skills = Some(library);
     }
 
+    /// Reads lessons from these files into every request, and lets the model
+    /// save new ones with `remember_lesson` (always confirmed by the user).
+    pub fn set_lessons(&mut self, lessons: crate::lessons::Lessons) {
+        self.tools.register(crate::tools::RememberLesson::new(lessons.clone()));
+        self.lessons = Some(lessons);
+    }
+
     /// The system prompt the next request will use.
     pub fn system_prompt(&self) -> String {
         let mut prompt = self.config.system_prompt.clone();
         if let Some(lib) = &self.skills {
             prompt.push_str(&render_skills(&lib.snapshot()));
+        }
+        // Read each time: a lesson saved this turn applies from the next step.
+        if let Some(lessons) = &self.lessons {
+            prompt.push_str(&lessons.render(true));
         }
         if self.subagents {
             prompt.push_str(&crate::custom::render_agents(&self.agents));

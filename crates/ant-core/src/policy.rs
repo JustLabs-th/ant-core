@@ -517,6 +517,11 @@ impl Policy {
         if is_protected_for_write(&p.real) {
             return ask(format!("`{shown}` is inside .git"), None);
         }
+        // Lessons steer every later session, so a person confirms each one,
+        // in every mode.
+        if crate::lessons::is_lessons_file(&p.real) {
+            return ask("saves a lesson every later session will follow".to_owned(), None);
+        }
         if self.allowed_by_rule(&op)
             || self.grants().contains(&Grant::WriteInWorkspace)
             || self.mode == PermissionMode::AcceptEdits
@@ -840,6 +845,7 @@ mod tests {
         assert!(is_ask(&policy.check(&Operation::Execute("rm -rf build".into())), false), "destructive");
         let outside = root.parent().unwrap().join("elsewhere.txt");
         assert!(is_ask(&policy.check(&Operation::Write(outside)), false), "outside the workspace");
+        assert!(is_ask(&policy.check(&Operation::Write(root.join(".ant").join("lessons.md"))), false), "lessons");
         // Deny rules still refuse.
         policy.set_rules(PermissionRules { allow: vec![], deny: vec![Rule::parse("shell(cargo publish*)").unwrap()] });
         assert!(matches!(policy.check(&Operation::Execute("cargo publish".into())), Verdict::Deny(_)));

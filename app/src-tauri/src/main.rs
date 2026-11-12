@@ -7,6 +7,7 @@ mod engine;
 mod files;
 mod git_tool;
 mod job;
+mod learning;
 mod settings_ui;
 mod skills;
 
@@ -37,6 +38,9 @@ fn main() {
             settings_ui::settings_put,
             settings_ui::rules_read,
             settings_ui::rules_save,
+            learning::lessons_list,
+            learning::lesson_remove,
+            learning::skill_suggestions,
             settings_ui::settings_test,
             settings_ui::provider_save,
             settings_ui::provider_remove,

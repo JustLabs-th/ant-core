@@ -1,7 +1,8 @@
 import { useState, type ReactNode } from 'react';
-import { Cpu, Info, Monitor, Moon, Palette, Search, ShieldCheck, Sun, Webhook, type LucideIcon } from 'lucide-react';
+import { Cpu, GraduationCap, Info, Monitor, Moon, Palette, Search, ShieldCheck, Sun, Webhook, type LucideIcon } from 'lucide-react';
 import { ModelSettingsPanel } from '@/components/dialogs/model-settings';
 import { HooksSettingsPanel, PermissionsSettingsPanel } from '@/components/dialogs/rules-settings';
+import { LearningSettingsPanel } from '@/components/dialogs/learning-settings';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -17,6 +18,10 @@ interface SettingsDialogProps {
   engineVersion?: string;
   /** The model settings changed, so the engine has to restart to pick them up. */
   onEngineChanged?: () => void;
+  /** The open project, for its lessons and suggested skills. */
+  projectPath?: string;
+  /** Puts text in the chat input (and closes Settings). */
+  onDraft?: (text: string) => void;
 }
 
 function SettingRow({ label, description, children }: { label: string; description?: string; children: ReactNode }) {
@@ -38,7 +43,7 @@ interface Section {
   render: (
     props: Pick<
       SettingsDialogProps,
-      'theme' | 'onSetTheme' | 'engineVersion' | 'onEngineChanged'
+      'theme' | 'onSetTheme' | 'engineVersion' | 'onEngineChanged' | 'projectPath' | 'onDraft'
     >,
   ) => ReactNode;
 }
@@ -61,6 +66,12 @@ const sections: Section[] = [
     label: 'Hooks',
     icon: Webhook,
     render: () => <HooksSettingsPanel />,
+  },
+  {
+    id: 'learning',
+    label: 'Learning',
+    icon: GraduationCap,
+    render: ({ projectPath, onDraft }) => <LearningSettingsPanel projectPath={projectPath} onDraft={onDraft} />,
   },
   {
     id: 'appearance',
@@ -115,6 +126,8 @@ export function SettingsDialog({
   onSetTheme,
   engineVersion,
   onEngineChanged,
+  projectPath,
+  onDraft,
 }: SettingsDialogProps) {
   const [query, setQuery] = useState('');
   const [activeId, setActiveId] = useState(sections[0].id);
@@ -165,7 +178,7 @@ export function SettingsDialog({
           </nav>
           <ScrollArea className="min-w-0 flex-1" viewportProps={{ className: 'p-6' }}>
             <h2 className="mb-2 text-base font-semibold">{active.label}</h2>
-            {active.render({ theme, onSetTheme, engineVersion, onEngineChanged })}
+            {active.render({ theme, onSetTheme, engineVersion, onEngineChanged, projectPath, onDraft })}
           </ScrollArea>
         </div>
       </DialogContent>

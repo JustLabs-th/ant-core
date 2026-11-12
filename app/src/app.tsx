@@ -451,6 +451,11 @@ export function App() {
           onSetTheme={theme.choose}
           engineVersion={engineVersion}
           onEngineChanged={() => void codex.restart().catch(codex.report)}
+          projectPath={activeProject?.path || undefined}
+          onDraft={text => {
+            setDraft({ text, key: Date.now() });
+            setSettingsOpen(false);
+          }}
         />
         <NewProjectDialog open={newProjectOpen} onOpenChange={setNewProjectOpen} onCreate={createProject} />
         <ConfirmDeleteDialog target={pendingDelete} onCancel={() => setPendingDelete(null)} onConfirm={confirmDelete} />

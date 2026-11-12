@@ -18,6 +18,8 @@ pub mod mentions;
 pub mod permission;
 pub mod policy;
 pub mod project;
+pub mod lessons;
+pub mod recipes;
 pub mod session;
 pub mod settings;
 pub mod skills;
