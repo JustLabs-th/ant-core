@@ -21,7 +21,8 @@ const MAX_TIMEOUT_SECS: u64 = 600;
 #[cfg(windows)]
 const DESCRIPTION: &str = "Run a command in Windows PowerShell (powershell.exe -NoProfile -Command) \
     in the working directory and return its exit code, stdout and stderr. Use PowerShell syntax. \
-    There is no interactive input; commands that wait for input will time out. For servers and \
+    There is no interactive input or console; commands that wait for input fail or time out, so \
+    pass options that skip prompts (e.g. `ssh -o BatchMode=yes`, `-y`, `--yes`). For servers and \
     watchers that keep running, set run_in_background and check them with shell_output.";
 #[cfg(not(windows))]
 const DESCRIPTION: &str = "Run a command with `bash -c` in the working directory and return its \
@@ -70,10 +71,24 @@ pub(crate) fn command_for(script: &str) -> Command {
     c
 }
 
+/// Runs a child without a console window. From the desktop app (which has no
+/// console) Windows would otherwise open one for every console program, and
+/// programs such as ssh then prompt in it. Without a console they get none,
+/// so prompts fail at once instead of waiting in a window.
+#[cfg(windows)]
+pub(crate) fn no_window(c: &mut Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    c.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn no_window(_: &mut Command) {}
+
 fn base_command(script: &str) -> Command {
     if cfg!(windows) {
         let mut c = Command::new("powershell.exe");
         c.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        no_window(&mut c);
         c
     } else {
         let mut c = Command::new("bash");
@@ -247,8 +262,10 @@ impl Drop for KillTreeOnDrop {
     fn drop(&mut self) {
         let Some(pid) = self.0 else { return };
         let result = if cfg!(windows) {
-            std::process::Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
+            let mut kill = std::process::Command::new("taskkill");
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut kill, 0x0800_0000);
+            kill.args(["/T", "/F", "/PID", &pid.to_string()])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()

@@ -38,7 +38,7 @@ pub use multi_edit::MultiEdit;
 pub use notebook::NotebookEdit;
 pub use read_file::ReadFile;
 pub use shell::{SHELL_NAME, Shell};
-pub(crate) use shell::{HIDDEN_ENV, KillTreeOnDrop, command_for};
+pub(crate) use shell::{HIDDEN_ENV, KillTreeOnDrop, command_for, no_window};
 pub use ask_user::AskUser;
 pub(crate) use base64::encode as base64_encode;
 pub use background::{Jobs, ShellKill, ShellOutput};

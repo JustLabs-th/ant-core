@@ -307,6 +307,7 @@ fn spawn(
     let build = |program: &str, leading: &[&str]| {
         let mut c = tokio::process::Command::new(program);
         c.args(leading).args(args).current_dir(cwd);
+        crate::tools::no_window(&mut c);
         // The agent's own credentials are not the server's business.
         for key in HIDDEN_ENV {
             c.env_remove(key);
