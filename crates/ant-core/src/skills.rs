@@ -12,8 +12,10 @@
 //!
 //! Other files in the folder (scripts, templates) can be referenced from
 //! the instructions. Skills come from `~/.ant/skills/` and
-//! `<project>/.ant/skills/`; a project skill replaces a user skill with the
-//! same name.
+//! `<project>/.ant/skills/`, and also from `.claude/skills/` and
+//! `.agents/skills/` beside each (where other agents and `npx skills add` put
+//! them). A project skill replaces a user skill with the same name, and an
+//! `.ant` skill replaces a `.claude` or `.agents` one.
 //!
 //! Ant ships built-in skills too (`create-skill`); a user or project skill
 //! with the same name replaces it.
@@ -133,13 +135,34 @@ fn builtin_skills() -> Vec<Skill> {
     }]
 }
 
-/// Loads built-in skills, then the user folder, then the project folder.
+/// Folders other agents keep skills in (`npx skills add` installs there), read
+/// next to `.ant/skills`. Earlier ones lose to later ones on a shared name.
+const SHARED_SKILL_DIRS: [&str; 2] = [".claude", ".agents"];
+
+/// For `<base>/.ant/skills`: `<base>/.claude/skills`, `<base>/.agents/skills`,
+/// then the folder itself. Any other folder is read alone.
+fn with_shared(dir: &Path) -> Vec<PathBuf> {
+    let base = (dir.file_name().is_some_and(|n| n == "skills")
+        && dir.parent().and_then(Path::file_name).is_some_and(|n| n == ".ant"))
+    .then(|| dir.parent().and_then(Path::parent))
+    .flatten();
+    let mut dirs: Vec<PathBuf> = base
+        .map(|base| SHARED_SKILL_DIRS.iter().map(|d| base.join(d).join("skills")).collect())
+        .unwrap_or_default();
+    dirs.push(dir.to_owned());
+    dirs
+}
+
+/// Loads built-in skills, then the user folders, then the project folders.
 /// Missing folders are fine.
 pub fn load_skills(user_dir: Option<&Path>, project_dir: Option<&Path>) -> SkillSet {
     let mut set = SkillSet { skills: builtin_skills(), problems: Vec::new() };
-    for (dir, source) in [(user_dir, SkillSource::User), (project_dir, SkillSource::Project)] {
-        let Some(dir) = dir else { continue };
-        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+    let folders = [(user_dir, SkillSource::User), (project_dir, SkillSource::Project)]
+        .into_iter()
+        .filter_map(|(dir, source)| dir.map(|d| (d, source)))
+        .flat_map(|(dir, source)| with_shared(dir).into_iter().map(move |d| (d, source)));
+    for (dir, source) in folders {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         dirs.sort();
         for skill_dir in dirs {
@@ -365,6 +388,25 @@ mod tests {
         assert!(set.problems.iter().any(|p| p.reason.contains("lowercase")));
         assert!(set.problems.iter().any(|p| p.reason.contains("description")));
         assert!(set.problems.iter().any(|p| p.reason.contains("frontmatter")));
+    }
+
+    #[test]
+    fn reads_claude_and_agents_skills_beside_ant() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let ant = project.join(".ant").join("skills");
+        skill(&project.join(".claude/skills"), "c", "---\nname: from-claude\ndescription: c\n---\n");
+        skill(&project.join(".agents/skills"), "s", "---\nname: shared\ndescription: agents\n---\nagents body");
+        skill(&project.join(".claude/skills"), "s", "---\nname: shared\ndescription: claude\n---\n");
+        skill(&ant, "s", "---\nname: shared\ndescription: ant\n---\nant body");
+        skill(&project.join(".agents/skills"), "only", "---\nname: only-agents\ndescription: a\n---\nhi");
+        let set = load_skills(None, Some(&ant));
+        let names: Vec<_> = set.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["create-skill", "from-claude", "only-agents", "shared"]);
+        assert_eq!(set.get("shared").unwrap().read_body().unwrap(), "ant body", ".ant wins");
+        assert_eq!(set.get("only-agents").unwrap().source, SkillSource::Project);
+        // A folder not named .ant/skills is read on its own.
+        assert_eq!(with_shared(Path::new("/x/skills")), [PathBuf::from("/x/skills")]);
     }
 
     #[test]
