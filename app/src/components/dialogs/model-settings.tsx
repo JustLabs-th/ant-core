@@ -25,6 +25,7 @@ interface ModelSettings {
   mediaPdf: boolean;
   thinkingBudget: number | null;
   maxSteps: number;
+  maxTokens: number;
   path: string;
 }
 
@@ -312,14 +313,14 @@ function ProviderEditor({ draft: initial, onDone, onCancel }: { draft: Draft; on
 export function ModelSettingsPanel({ onSaved }: { onSaved?: () => void }) {
   const [s, setS] = useState<ModelSettings | null>(null);
   const [editing, setEditing] = useState<Draft | null>(null);
-  const [general, setGeneral] = useState<Pick<ModelSettings, 'defaultModel' | 'contextWindow' | 'mediaImages' | 'mediaPdf' | 'thinkingBudget' | 'maxSteps'> | null>(null);
+  const [general, setGeneral] = useState<Pick<ModelSettings, 'defaultModel' | 'contextWindow' | 'mediaImages' | 'mediaPdf' | 'thinkingBudget' | 'maxSteps' | 'maxTokens'> | null>(null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
 
   async function load() {
     const next = await invoke<ModelSettings>('settings_get');
     setS(next);
-    setGeneral({ defaultModel: next.defaultModel, contextWindow: next.contextWindow, mediaImages: next.mediaImages, mediaPdf: next.mediaPdf, thinkingBudget: next.thinkingBudget, maxSteps: next.maxSteps });
+    setGeneral({ defaultModel: next.defaultModel, contextWindow: next.contextWindow, mediaImages: next.mediaImages, mediaPdf: next.mediaPdf, thinkingBudget: next.thinkingBudget, maxSteps: next.maxSteps, maxTokens: next.maxTokens });
   }
   useEffect(() => {
     if (isTauri()) void load().catch(error => setNote({ ok: false, text: String(error) }));
@@ -443,6 +444,33 @@ export function ModelSettingsPanel({ onSaved }: { onSaved?: () => void }) {
         </select>
         <span className="text-xs text-muted-foreground">
           How much Anthropic-compatible models may think before answering; the thinking shows in the chat. Models that always reason (such as many local ones) show theirs either way.
+        </span>
+      </Section>
+
+      <Section title="Reply length">
+        <select
+          aria-label="Reply length"
+          value={general.maxTokens}
+          onChange={e => setGeneral({ ...general, maxTokens: Number(e.target.value) })}
+          className="h-9 w-fit rounded-md border bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-ring/50 dark:bg-input/30"
+        >
+          {[
+            [8192, 'Standard — 8k tokens'],
+            [16384, 'Long — 16k tokens'],
+            [32768, 'Very long — 32k tokens'],
+            [65536, 'Maximum — 64k tokens'],
+          ].map(([value, label]) => (
+            <option key={value} value={value} className="bg-popover text-popover-foreground">
+              {label}
+            </option>
+          ))}
+          {![8192, 16384, 32768, 65536].includes(general.maxTokens) && (
+            <option value={general.maxTokens}>{general.maxTokens} tokens</option>
+          )}
+        </select>
+        <span className="text-xs text-muted-foreground">
+          The most a model may write in one reply, thinking included. Models that reason before answering (such as Qwen or
+          DeepSeek reasoner) often need 32k. The model must allow it: some, such as deepseek-chat, stop at 8k.
         </span>
       </Section>
 

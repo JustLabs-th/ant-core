@@ -494,6 +494,9 @@ async fn build_agent(
     }
     config.system_prompt.push_str(CHAT_FORMATTING);
     config.thinking_budget = s.thinking_budget;
+    if let Some(tokens) = s.max_tokens {
+        config.max_tokens = tokens;
+    }
     // 0 means no limit.
     config.max_steps = match s.max_steps {
         Some(0) => usize::MAX,

@@ -554,6 +554,45 @@ async fn compaction_replaces_history_with_a_summary() {
     assert!(saved.contains("second answer"));
 }
 
+/// A summary cut off by the output limit is continued, and the last todo
+/// list is kept word for word.
+#[tokio::test]
+async fn compaction_continues_a_cut_off_summary_and_keeps_the_todos() {
+    let dir = project();
+    let root = root(&dir);
+    let mut cut = text_response("PART-ONE of the summary,");
+    cut.stop_reason = StopReason::MaxTokens;
+    let model = Arc::new(ScriptedClient::new([
+        calls(vec![tool(
+            "t1",
+            "todo_write",
+            json!({"todos": [
+                {"content": "Write the client", "status": "completed"},
+                {"content": "Deploy to the VM", "status": "in_progress"}
+            ]}),
+        )]),
+        text_response("planned"),
+        cut,
+        text_response(" PART-TWO with the next step."),
+        text_response("after"),
+    ]));
+    let mut agent = agent(&root, model.clone(), ScriptedUser::answering([]));
+    run(&mut agent, "make a plan").await.result.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    agent.compact(&tx).await.unwrap().expect("compacted");
+
+    // The second summary request carries the first part and asks for the rest.
+    let requests = model.requests();
+    let resume = serde_json::to_string(&requests[3]).unwrap();
+    assert!(resume.contains("PART-ONE") && resume.contains("was cut off"), "{resume}");
+
+    run(&mut agent, "go on").await.result.unwrap();
+    let last = serde_json::to_string(&model.requests().pop().unwrap()).unwrap();
+    assert!(last.contains("PART-ONE of the summary, PART-TWO"), "both parts joined: {last}");
+    assert!(last.contains("- [in_progress] Deploy to the VM"), "todos kept: {last}");
+    assert!(!last.contains("This summary was cut off"), "it was finished, so no warning");
+}
+
 /// Rewinding a turn puts changed files back, deletes created ones, and
 /// drops the turn from the conversation and the saved session.
 #[tokio::test]

@@ -26,9 +26,9 @@ pub struct Args {
     #[arg(long)]
     pub max_steps: Option<usize>,
 
-    /// Maximum output tokens per model request.
-    #[arg(long, default_value_t = 8192)]
-    pub max_tokens: u32,
+    /// Maximum output tokens per model request (default: settings.json `max_tokens`, else 8192).
+    #[arg(long)]
+    pub max_tokens: Option<u32>,
 
     /// Model context window in tokens; old tool output is pruned near this size.
     /// [default: settings.json `context_window`, else 200000]

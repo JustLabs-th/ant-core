@@ -49,6 +49,8 @@ pub struct ModelSettings {
     thinking_budget: Option<u32>,
     /// Model calls per message before the agent stops; 0 is no limit.
     max_steps: usize,
+    /// Output tokens per reply.
+    max_tokens: u32,
     /// The settings file, for people who want to edit the rest by hand.
     path: PathBuf,
 }
@@ -76,6 +78,8 @@ pub struct GeneralInput {
     thinking_budget: Option<u32>,
     #[serde(default)]
     max_steps: Option<usize>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
 }
 
 fn settings_path() -> Result<PathBuf, String> {
@@ -195,7 +199,7 @@ pub fn settings_get() -> Result<ModelSettings, String> {
             None => String::new(),
         },
     };
-    Ok(ModelSettings { providers, default_model, context_window: s.context_window, media_images, media_pdf, thinking_budget: s.thinking_budget, max_steps: s.max_steps.unwrap_or(ant_core::agent::DEFAULT_MAX_STEPS), path })
+    Ok(ModelSettings { providers, default_model, context_window: s.context_window, media_images, media_pdf, thinking_budget: s.thinking_budget, max_steps: s.max_steps.unwrap_or(ant_core::agent::DEFAULT_MAX_STEPS), max_tokens: s.max_tokens.unwrap_or(ant_core::agent::DEFAULT_MAX_TOKENS), path })
 }
 
 /// A short id from the name, not yet used by another provider.
@@ -341,6 +345,12 @@ pub fn settings_put(input: GeneralInput) -> Result<(), String> {
     match input.max_steps {
         Some(n) if n == ant_core::agent::DEFAULT_MAX_STEPS => map.remove("max_steps"),
         Some(n) => map.insert("max_steps".into(), json!(n)),
+        None => None,
+    };
+    match input.max_tokens {
+        Some(n) if n == ant_core::agent::DEFAULT_MAX_TOKENS => map.remove("max_tokens"),
+        Some(n) if n < 1024 => return Err("the reply length must be at least 1024 tokens".into()),
+        Some(n) => map.insert("max_tokens".into(), json!(n)),
         None => None,
     };
     write_checked(&path, &map)

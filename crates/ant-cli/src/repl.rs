@@ -128,7 +128,9 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         Some(n) => n,
         None => ant_core::agent::DEFAULT_MAX_STEPS,
     };
-    config.max_tokens = args.max_tokens;
+    if let Some(tokens) = args.max_tokens.or(settings.max_tokens) {
+        config.max_tokens = tokens;
+    }
     config.thinking_budget = args.thinking.or(settings.thinking_budget);
     let mode = match &args.mode {
         Some(name) => PermissionMode::parse(name)

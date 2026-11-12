@@ -23,7 +23,18 @@ const DESCRIPTION: &str = "Run a command in Windows PowerShell (powershell.exe -
     in the working directory and return its exit code, stdout and stderr. Use PowerShell syntax. \
     There is no interactive input or console; commands that wait for input fail or time out, so \
     pass options that skip prompts (e.g. `ssh -o BatchMode=yes`, `-y`, `--yes`). For servers and \
-    watchers that keep running, set run_in_background and check them with shell_output.";
+    watchers that keep running, set run_in_background and check them with shell_output.\n\n\
+    This is Windows PowerShell 5.1, which mangles quotes in arguments to other programs:\n\
+    - To run a script on another machine, send it on stdin instead of as an argument: \
+    a here-string piped to ssh, i.e. `@'` alone on a line, the bash script, then \
+    `'@ | ssh -o BatchMode=yes host bash -s` (the closing `'@` must start its line). Then quotes, `$`, `|` and \
+    `2>/dev/null` reach the remote shell untouched. Never put `2>/dev/null` or nested quotes in \
+    an ssh argument; PowerShell acts on them locally.\n\
+    - Do not add `2>&1` to programs such as pip, git or python: PowerShell turns each stderr line \
+    into an error and the exit code becomes 1 even on success. stdout and stderr are both \
+    returned anyway.\n\
+    - For multi-line Python, write a .py file and run it rather than `python -c \"...\"`.\n\
+    - `&&` and `||` do not exist; use `;` or `if ($?) { ... }`.";
 #[cfg(not(windows))]
 const DESCRIPTION: &str = "Run a command with `bash -c` in the working directory and return its \
     exit code, stdout and stderr. There is no interactive input; commands that wait for input \

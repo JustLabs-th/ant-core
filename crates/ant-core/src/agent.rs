@@ -40,6 +40,9 @@ const MAX_TOOL_OUTPUT_CHARS: usize = 30_000;
 const PREVIEW_CHARS: usize = 160;
 /// Model requests one message may take; settings.json `max_steps` overrides it.
 pub const DEFAULT_MAX_STEPS: usize = 200;
+/// Output tokens per reply; settings.json `max_tokens` overrides it. Kept at a
+/// size every provider accepts; reasoning models need more (set it higher).
+pub const DEFAULT_MAX_TOKENS: u32 = 8192;
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -57,7 +60,7 @@ impl AgentConfig {
     pub fn new(model: impl Into<String>, cwd: &Path) -> Self {
         Self {
             model: model.into(),
-            max_tokens: 8192,
+            max_tokens: DEFAULT_MAX_TOKENS,
             max_steps: DEFAULT_MAX_STEPS,
             system_prompt: default_system_prompt(cwd),
             context: ContextLimits::default(),
@@ -367,28 +370,58 @@ impl Agent {
         }
         let mut messages = self.history[..cut].to_vec();
         push_merged(&mut messages, Message::user_text(COMPACT_REQUEST));
-        let request = ModelRequest {
-            model: &self.config.model,
-            max_tokens: self.config.max_tokens.min(SUMMARY_MAX_TOKENS),
-            system: COMPACT_SYSTEM,
-            messages: &messages,
-            tools: &specs,
-            thinking_budget: None,
-        };
         info!(messages = cut, tokens_before, "compacting the conversation");
-        let response = self.client.send(&request, &|_| {}).await?;
-        self.total_usage.add(&response.usage);
-        let summary: String = response
-            .content
-            .iter()
-            .filter_map(|b| match b {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
+        // A summary cut off by the output limit loses the progress and the next
+        // step, which is what the summary is for: ask for the rest.
+        let mut summary = String::new();
+        let mut usage = Usage::default();
+        let mut cut_short = false;
+        for round in 0..=SUMMARY_CONTINUATIONS {
+            let request = ModelRequest {
+                model: &self.config.model,
+                // The configured limit, not more: some providers refuse a larger one.
+                max_tokens: self.config.max_tokens.min(SUMMARY_MAX_TOKENS),
+                system: COMPACT_SYSTEM,
+                messages: &messages,
+                tools: &specs,
+                thinking_budget: None,
+            };
+            let response = self.client.send(&request, &|_| {}).await?;
+            self.total_usage.add(&response.usage);
+            usage.add(&response.usage);
+            let part: String = response
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            summary.push_str(&part);
+            cut_short = response.stop_reason == StopReason::MaxTokens;
+            if !cut_short || round == SUMMARY_CONTINUATIONS {
+                break;
+            }
+            info!(round, "summary hit max_tokens; asking for the rest");
+            messages.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: if part.is_empty() { "…".to_owned() } else { part } }],
+            });
+            messages.push(Message::user_text(SUMMARY_CONTINUE));
+        }
         if summary.trim().is_empty() {
             warn!("the model returned no summary; history left as it was");
             return Ok(None);
+        }
+        if cut_short {
+            warn!("summary still cut off after continuing");
+            summary.push_str("\n\n[ant] This summary was cut off; check the files before relying on it.");
+        }
+        // The plan is copied word for word: the model's own retelling of it is
+        // the part most often lost.
+        if let Some(todos) = latest_todos(&self.history[..cut]) {
+            summary.push_str("\n\nThe todo list as it last stood (from todo_write):\n");
+            summary.push_str(&todos);
         }
 
         let mut history = vec![Message::user_text(format!(
@@ -414,7 +447,7 @@ impl Agent {
         let tokens_after = self.usage_with(&[], &specs).tokens;
         info!(tokens_before, tokens_after, "conversation compacted");
         emit(events, AgentEvent::ContextCompacted { messages: cut, tokens_before, tokens_after });
-        Ok(Some(Compaction { messages: cut, tokens_before, tokens_after, usage: response.usage }))
+        Ok(Some(Compaction { messages: cut, tokens_before, tokens_after, usage }))
     }
 
     /// Starts a new conversation. The attached session is detached; attach a
@@ -1004,7 +1037,30 @@ const PLAN_MODE_PROMPT: &str = "\n\n# Plan mode is on\n\
 /// Compaction keeps the last turn as it is when it fits in this share of
 /// the context window.
 const COMPACT_KEEP_FRACTION: f64 = 0.25;
-const SUMMARY_MAX_TOKENS: u32 = 4096;
+/// Room for the summary. Reasoning models spend part of it thinking.
+const SUMMARY_MAX_TOKENS: u32 = 16_384;
+/// Times a cut-off summary is asked to go on.
+const SUMMARY_CONTINUATIONS: usize = 2;
+const SUMMARY_CONTINUE: &str = "[ant] Your summary was cut off by the output token limit. \
+    Continue it exactly where it stopped, without repeating what you already wrote. Do not call tools.";
+
+/// The todo list from the last `todo_write` call in `messages`, one item a line.
+fn latest_todos(messages: &[Message]) -> Option<String> {
+    let input = messages.iter().rev().flat_map(|m| m.content.iter().rev()).find_map(|b| match b {
+        ContentBlock::ToolUse { name, input, .. } if name == "todo_write" => Some(input),
+        _ => None,
+    })?;
+    let items = input.get("todos")?.as_array()?;
+    let lines: Vec<String> = items
+        .iter()
+        .filter_map(|t| {
+            let content = t.get("content")?.as_str()?;
+            let status = t.get("status").and_then(serde_json::Value::as_str).unwrap_or("pending");
+            Some(format!("- [{status}] {content}"))
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
 const COMPACT_SYSTEM: &str = "You write summaries of coding-agent conversations so the work can \
     continue in a fresh context. You will be given a conversation between a user and an AI \
     coding agent, including its tool calls. Do not call any tools and do not continue the work: \
@@ -1018,7 +1074,7 @@ const COMPACT_REQUEST: &str = "[ant] The conversation above is about to be remov
        commands that work, errors hit and how they were fixed.\n\
     4. What was in progress when this summary was written and the exact next step.\n\
     5. Anything still unresolved or waiting on the user.\n\
-    Write plain text. Do not call tools.";
+    Be concise: facts, paths and decisions, not narration. Write plain text. Do not call tools.";
 
 const MAX_CONTINUATIONS: usize = 3;
 const REPEAT_WARN_AT: usize = 3;
