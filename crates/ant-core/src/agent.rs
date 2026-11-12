@@ -30,7 +30,7 @@ use crate::policy::{PermissionRules, Policy, Verdict};
 use crate::workspace::Workspace;
 use tokio_util::sync::CancellationToken;
 use crate::project::{ContextFile, render_context};
-use crate::session::SessionWriter;
+use crate::session::{SessionWriter, Timing};
 use crate::skills::{SkillLibrary, render_skills};
 use crate::tools::{CreateSkill, LoadSkill, SHELL_NAME, Tool, ToolContext, ToolRegistry, truncate_chars, truncate_output};
 use crate::types::{ContentBlock, Message, Role, StopReason, ToolSpec, Usage, push_merged};
@@ -635,7 +635,31 @@ impl Agent {
                 };
                 emit(events, event);
             };
+            let started = Instant::now();
             let response = self.client.send(&request, &on_delta).await?;
+            self.note_timing(Timing {
+                at: Timing::now_ms(),
+                kind: "model".to_owned(),
+                step,
+                ms: started.elapsed().as_millis() as u64,
+                name: None,
+                tool_use_ids: response
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                wait_ms: None,
+                is_error: None,
+                input_tokens: Some(
+                    response.usage.input_tokens
+                        + response.usage.cache_read_input_tokens
+                        + response.usage.cache_creation_input_tokens,
+                ),
+                output_tokens: Some(response.usage.output_tokens),
+            });
             usage.add(&response.usage);
             self.total_usage.add(&response.usage);
             emit(events, AgentEvent::StepUsage { usage: response.usage });
@@ -690,7 +714,7 @@ impl Agent {
             debug!(step, tool_calls = calls.len(), "running tool calls");
             let keys: Vec<String> = calls.iter().map(ToolCall::key).collect();
             let names: Vec<String> = calls.iter().map(|c| c.name.clone()).collect();
-            let mut results = self.execute_calls(calls, events).await;
+            let mut results = self.execute_calls(calls, events, step).await;
 
             // Loop guard: the same call failing over and over means the model
             // is stuck. Warn it first, then end the turn.
@@ -812,7 +836,17 @@ impl Agent {
     /// each one in order (prompts are never shown concurrently), then the
     /// approved ones run in parallel. Any other call runs on its own, so a
     /// write is never reordered with the reads around it.
-    async fn execute_calls(&mut self, calls: Vec<ToolCall>, events: &EventSender) -> Vec<ContentBlock> {
+    /// Writes a timing line to the session file, if there is one. Losing one
+    /// is not worth stopping the turn for.
+    fn note_timing(&mut self, timing: Timing) {
+        if let Some(writer) = self.session.as_mut()
+            && let Err(e) = writer.timing(timing)
+        {
+            debug!(error = %error_chain(&e), "could not write a timing line");
+        }
+    }
+
+    async fn execute_calls(&mut self, calls: Vec<ToolCall>, events: &EventSender, step: usize) -> Vec<ContentBlock> {
         let mut results = Vec::with_capacity(calls.len());
         let mut start = 0;
         while start < calls.len() {
@@ -826,23 +860,44 @@ impl Agent {
 
             let mut slots: Vec<Option<ContentBlock>> = vec![None; batch.len()];
             let mut approved = Vec::new();
+            let mut waits = vec![0u64; batch.len()];
             for (i, call) in batch.iter().enumerate() {
+                let asked = Instant::now();
                 match self.authorize(call, events).await {
                     Ok(tool) => approved.push((i, tool)),
                     Err(block) => slots[i] = Some(block),
                 }
+                waits[i] = asked.elapsed().as_millis() as u64;
             }
             if approved.len() > 1 {
                 debug!(calls = approved.len(), "running read-only tool calls in parallel");
             }
-            let outputs = join_all(
-                approved
-                    .iter()
-                    .map(|(i, tool)| self.run_tool(tool.as_ref(), &batch[*i], events)),
-            )
+            let this = &*self;
+            let outputs = join_all(approved.iter().map(|(i, tool)| async move {
+                let started = Instant::now();
+                let out = this.run_tool(tool.as_ref(), &batch[*i], events).await;
+                (out, started.elapsed().as_millis() as u64)
+            }))
             .await;
-            for ((i, _), out) in approved.iter().zip(outputs) {
+            let mut timings = Vec::new();
+            for ((i, _), (out, ms)) in approved.iter().zip(outputs) {
+                let is_error = matches!(&out, ContentBlock::ToolResult { is_error: true, .. });
+                timings.push(Timing {
+                    at: Timing::now_ms(),
+                    kind: "tool".to_owned(),
+                    step,
+                    ms,
+                    name: Some(batch[*i].name.clone()),
+                    tool_use_ids: vec![batch[*i].id.clone()],
+                    wait_ms: (waits[*i] > 0).then_some(waits[*i]),
+                    is_error: Some(is_error),
+                    input_tokens: None,
+                    output_tokens: None,
+                });
                 slots[*i] = Some(out);
+            }
+            for t in timings {
+                self.note_timing(t);
             }
             results.extend(slots.into_iter().flatten());
             start = end;

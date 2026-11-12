@@ -66,6 +66,46 @@ enum Record {
     Message { message: Message },
     /// Everything before this line is superseded by `messages`.
     Replace { messages: Vec<Message> },
+    /// How long a model request or a tool call took; for reading the log,
+    /// not part of the conversation.
+    Timing(Timing),
+}
+
+/// One timed piece of a turn, written as a `{"type":"timing",...}` line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timing {
+    /// Unix milliseconds when it finished.
+    pub at: u64,
+    /// `model` or `tool`.
+    pub kind: String,
+    /// Step of the turn (model requests are numbered from 1).
+    pub step: usize,
+    /// Wall time it took, in milliseconds.
+    pub ms: u64,
+    /// The tool's name (tool lines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Which tool call (tool lines), or the calls the reply asked for (model lines).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_use_ids: Vec<String>,
+    /// Time spent waiting for the user's approval before a tool ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    /// Model lines: tokens read (input, including cached) and written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+}
+
+impl Timing {
+    pub fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+    }
 }
 
 /// A row for session pickers.
@@ -173,6 +213,7 @@ impl SessionStore {
                 Ok(Record::Meta(m)) => meta = Some(m),
                 Ok(Record::Message { message }) => push_merged(&mut messages, message),
                 Ok(Record::Replace { messages: all }) => messages = all,
+                Ok(Record::Timing(_)) => {}
                 Err(e) => {
                     warn!(path = %path.display(), line = n + 1, error = %e, "skipping unreadable session line");
                     skipped_lines += 1;
@@ -248,6 +289,11 @@ impl SessionWriter {
         self.write_records(&[Record::Replace { messages: messages.to_vec() }])
     }
 
+    /// Notes how long a model request or tool call took.
+    pub fn timing(&mut self, timing: Timing) -> Result<(), SessionError> {
+        self.write_records(&[Record::Timing(timing)])
+    }
+
     /// Writes all records with a single `write_all` so a step lands whole.
     fn write_records(&mut self, records: &[Record]) -> Result<(), SessionError> {
         let mut buf = Vec::new();
@@ -292,6 +338,7 @@ fn summarize(path: &Path) -> Result<SessionSummary, SessionError> {
         match serde_json::from_str::<Record>(&line) {
             Ok(Record::Meta(m)) => meta = Some(m),
             Ok(Record::Replace { messages }) => message_count = messages.len(),
+            Ok(Record::Timing(_)) => {}
             Ok(Record::Message { message }) => {
                 message_count += 1;
                 if title.is_empty() && message.role == Role::User {

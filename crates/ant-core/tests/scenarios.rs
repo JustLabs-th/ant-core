@@ -593,6 +593,42 @@ async fn compaction_continues_a_cut_off_summary_and_keeps_the_todos() {
     assert!(!last.contains("This summary was cut off"), "it was finished, so no warning");
 }
 
+/// Each model request and tool call leaves a timing line in the session
+/// file, and the session still loads as before.
+#[tokio::test]
+async fn session_log_records_how_long_each_step_took() {
+    let dir = project();
+    let root = root(&dir);
+    let model = Arc::new(ScriptedClient::new([
+        calls(vec![tool("g1", "glob", json!({"pattern": "*.md"}))]),
+        text_response("found it"),
+    ]));
+    let mut agent = agent(&root, model, ScriptedUser::answering([]));
+    let store = SessionStore::new(dir.path().join("sessions"));
+    agent.attach_session(store.create(&root, "scripted").unwrap());
+    let id = agent.session_id().unwrap().to_owned();
+    run(&mut agent, "find the readme").await.result.unwrap();
+
+    let text = std::fs::read_to_string(dir.path().join("sessions").join(format!("{id}.jsonl"))).unwrap();
+    let timings: Vec<Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["type"] == "timing")
+        .collect();
+    let models: Vec<&Value> = timings.iter().filter(|t| t["kind"] == "model").collect();
+    let tools: Vec<&Value> = timings.iter().filter(|t| t["kind"] == "tool").collect();
+    assert_eq!(models.len(), 2, "{text}");
+    assert_eq!(models[0]["step"], 1);
+    assert_eq!(models[0]["tool_use_ids"], json!(["g1"]));
+    assert_eq!(tools.len(), 1, "{text}");
+    assert_eq!((tools[0]["name"].as_str(), tools[0]["step"].as_u64()), (Some("glob"), Some(1)));
+    assert!(tools[0]["ms"].is_u64() && tools[0]["at"].as_u64().unwrap() > 1_700_000_000_000);
+    // Loading ignores the timing lines.
+    let loaded = store.load(&id).unwrap();
+    assert_eq!(loaded.skipped_lines, 0);
+    assert_eq!(loaded.messages.len(), 4);
+}
+
 /// Thirty steps of only looking around get a nudge to act; a file change
 /// resets the count.
 #[tokio::test]
