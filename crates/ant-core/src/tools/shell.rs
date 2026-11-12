@@ -34,7 +34,9 @@ const DESCRIPTION: &str = "Run a command in Windows PowerShell (powershell.exe -
     into an error and the exit code becomes 1 even on success. stdout and stderr are both \
     returned anyway.\n\
     - For multi-line Python, write a .py file and run it rather than `python -c \"...\"`.\n\
-    - `&&` and `||` do not exist; use `;` or `if ($?) { ... }`.";
+    - `&&` and `||` do not exist; use `;` or `if ($?) { ... }`.\n\
+    - `[` `]` in a path are wildcards (e.g. Next.js routes like `app/[id]/page.tsx`): use \
+    `-LiteralPath`, or read the file with read_file instead.";
 #[cfg(not(windows))]
 const DESCRIPTION: &str = "Run a command with `bash -c` in the working directory and return its \
     exit code, stdout and stderr. There is no interactive input; commands that wait for input \

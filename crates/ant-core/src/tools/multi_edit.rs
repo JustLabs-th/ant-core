@@ -55,6 +55,9 @@ impl Tool for MultiEdit {
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {
+        if crate::context::holds_history_marker(&input.to_string()) {
+            return Err(ToolError::Failed(crate::context::HISTORY_MARKER_REFUSAL.to_owned()));
+        }
         let input: Input = parse_input(self.name(), input)?;
         if input.edits.is_empty() {
             return Err(ToolError::InvalidInput {

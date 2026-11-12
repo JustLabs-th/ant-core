@@ -46,6 +46,9 @@ impl Tool for WriteFile {
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {
+        if crate::context::holds_history_marker(&input.to_string()) {
+            return Err(ToolError::Failed(crate::context::HISTORY_MARKER_REFUSAL.to_owned()));
+        }
         let input: Input = parse_input(self.name(), input)?;
         let path = ctx.resolve(&input.path);
 
@@ -72,6 +75,18 @@ impl Tool for WriteFile {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn refuses_the_history_placeholder_as_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let marker = "[8 lines omitted from history; the change was applied — read the file to see it]";
+        let err = WriteFile.call(json!({"path": "route.ts", "content": marker}), &ctx).await.unwrap_err();
+        assert!(format!("{err:?}").contains("placeholder"), "{err:?}");
+        assert!(!dir.path().join("route.ts").exists(), "nothing written");
+        let ok = WriteFile.call(json!({"path": "route.ts", "content": "export {}\n"}), &ctx).await;
+        assert!(ok.is_ok());
+    }
 
     #[tokio::test]
     async fn creates_parent_dirs() {

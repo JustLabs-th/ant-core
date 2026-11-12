@@ -217,6 +217,19 @@ fn is_compacted(s: &str) -> bool {
     s.starts_with('[') && s.ends_with("read the file to see it]")
 }
 
+/// Whether a write's text holds the history placeholder. Models sometimes copy
+/// it from an earlier, compacted call instead of writing the real content,
+/// which would put the placeholder on disk.
+pub(crate) fn holds_history_marker(s: &str) -> bool {
+    s.contains("lines omitted from history; the change was applied")
+}
+
+/// The refusal for such a write.
+pub(crate) const HISTORY_MARKER_REFUSAL: &str = "the text contains `[N lines omitted from \
+    history; the change was applied — read the file to see it]`. That is a placeholder ant puts \
+    in the conversation for old writes, not file content, and nothing was written. Write the \
+    real, complete content.";
+
 /// Replaces long strings in `v` with a marker. Returns tokens freed.
 fn compact_value(v: &mut serde_json::Value) -> u64 {
     match v {
