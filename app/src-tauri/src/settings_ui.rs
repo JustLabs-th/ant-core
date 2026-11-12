@@ -473,7 +473,7 @@ pub struct RulesSettings {
     allow: Vec<String>,
     #[serde(default)]
     deny: Vec<String>,
-    /// `default`, `accept-edits` or `plan`.
+    /// `default`, `accept-edits`, `plan` or `auto`.
     #[serde(default)]
     mode: String,
     #[serde(default)]

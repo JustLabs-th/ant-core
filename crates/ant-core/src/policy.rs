@@ -262,6 +262,10 @@ pub enum PermissionMode {
     /// Read-only: changing files and running commands are refused, so the
     /// model can only investigate and propose a plan.
     Plan,
+    /// Edits, commands, web requests and MCP tools go ahead without asking.
+    /// Deny rules still refuse, and secrets, writes outside the workspace,
+    /// `.git` and destructive commands (delete, overwrite, force-push) still ask.
+    Auto,
 }
 
 impl PermissionMode {
@@ -270,6 +274,7 @@ impl PermissionMode {
             Self::Default => "default",
             Self::AcceptEdits => "accept-edits",
             Self::Plan => "plan",
+            Self::Auto => "auto",
         }
     }
 
@@ -278,6 +283,7 @@ impl PermissionMode {
             "default" | "ask" => Self::Default,
             "accept-edits" | "acceptedits" | "edits" => Self::AcceptEdits,
             "plan" => Self::Plan,
+            "auto" => Self::Auto,
             _ => return None,
         })
     }
@@ -344,6 +350,11 @@ impl Policy {
     /// remembered. Secrets, outside writes and destructive commands still ask.
     pub fn set_auto_approve(&mut self, on: bool) {
         self.auto_approve = on;
+    }
+
+    /// `--yes` or auto mode: the same, from a flag or from the mode.
+    fn approving(&self) -> bool {
+        self.auto_approve || self.mode == PermissionMode::Auto
     }
 
     fn grants(&self) -> MutexGuard<'_, HashSet<Grant>> {
@@ -416,7 +427,7 @@ impl Policy {
             return v;
         }
         let granted = self.grants().iter().any(|g| matches!(g, Grant::McpTool(t) if t == tool));
-        if self.allowed_by_rule(&op) || granted || self.auto_approve {
+        if self.allowed_by_rule(&op) || granted || self.approving() {
             return Verdict::Allow;
         }
         ask("runs a tool from an MCP server".to_owned(), Some(Grant::McpTool(tool.to_owned())))
@@ -432,7 +443,7 @@ impl Policy {
             .grants()
             .iter()
             .any(|g| matches!(g, Grant::Domain(d) if host_matches(host, d)));
-        if self.allowed_by_rule(&op) || granted || self.auto_approve {
+        if self.allowed_by_rule(&op) || granted || self.approving() {
             return Verdict::Allow;
         }
         ask(format!("connects to {host}"), Some(Grant::Domain(host.to_owned())))
@@ -474,7 +485,7 @@ impl Policy {
             .grants()
             .iter()
             .any(|g| matches!(g, Grant::ReadUnder(dir) if p.real.starts_with(dir)));
-        if granted || self.auto_approve {
+        if granted || self.approving() {
             return Verdict::Allow;
         }
         let dir = if p.real.is_dir() {
@@ -509,7 +520,7 @@ impl Policy {
         if self.allowed_by_rule(&op)
             || self.grants().contains(&Grant::WriteInWorkspace)
             || self.mode == PermissionMode::AcceptEdits
-            || self.auto_approve
+            || self.approving()
         {
             return Verdict::Allow;
         }
@@ -530,7 +541,7 @@ impl Policy {
         }
         let chained = has_shell_operator(cmd);
         if chained {
-            if self.auto_approve {
+            if self.approving() {
                 return Verdict::Allow;
             }
             return ask(
@@ -543,7 +554,7 @@ impl Policy {
             Grant::Command(p) => command_regex(p).is_ok_and(|re| re.is_match(cmd)),
             _ => false,
         });
-        if self.allowed_by_rule(&op) || granted || self.auto_approve {
+        if self.allowed_by_rule(&op) || granted || self.approving() {
             return Verdict::Allow;
         }
         ask("runs a command".to_owned(), Some(Grant::Command(suggest_pattern(cmd))))
@@ -812,6 +823,26 @@ mod tests {
         assert_eq!(policy.check(&read), Verdict::Allow);
         assert_eq!(PermissionMode::parse("Accept-Edits"), Some(PermissionMode::AcceptEdits));
         assert_eq!(PermissionMode::parse("nope"), None);
+    }
+
+    #[test]
+    fn auto_mode_goes_ahead_but_keeps_the_guards() {
+        let (_dir, root, mut policy) = setup();
+        policy.set_mode(PermissionMode::Auto);
+        assert_eq!(PermissionMode::parse("auto"), Some(PermissionMode::Auto));
+        assert_eq!(policy.check(&Operation::Write(root.join("src/a.rs"))), Verdict::Allow);
+        assert_eq!(policy.check(&Operation::Execute("cargo build".into())), Verdict::Allow);
+        assert_eq!(policy.check(&Operation::Execute("cargo test | tail".into())), Verdict::Allow, "chained too");
+        assert_eq!(policy.check(&Operation::Fetch("docs.rs".into())), Verdict::Allow);
+        assert_eq!(policy.check(&Operation::Mcp("server__tool".into())), Verdict::Allow);
+        // Still asks:
+        assert!(is_ask(&policy.check(&Operation::Write(root.join(".env"))), false), "secrets");
+        assert!(is_ask(&policy.check(&Operation::Execute("rm -rf build".into())), false), "destructive");
+        let outside = root.parent().unwrap().join("elsewhere.txt");
+        assert!(is_ask(&policy.check(&Operation::Write(outside)), false), "outside the workspace");
+        // Deny rules still refuse.
+        policy.set_rules(PermissionRules { allow: vec![], deny: vec![Rule::parse("shell(cargo publish*)").unwrap()] });
+        assert!(matches!(policy.check(&Operation::Execute("cargo publish".into())), Verdict::Deny(_)));
     }
 
     #[test]

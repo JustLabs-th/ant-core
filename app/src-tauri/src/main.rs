@@ -6,12 +6,14 @@ mod schedule;
 mod engine;
 mod files;
 mod git_tool;
+mod job;
 mod settings_ui;
 mod skills;
 
 use tauri::Manager;
 
 fn main() {
+    job::kill_children_on_exit();
     tauri::Builder::default()
         .manage(engine::Bridge::default())
         .manage(schedule::Scheduler::default())
@@ -49,7 +51,16 @@ fn main() {
         .expect("could not start Ant Code")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                tauri::async_runtime::block_on(engine::disconnect(&app.state::<engine::Bridge>()));
+                // Stop running turns, but never let that keep the app alive: a turn
+                // stuck holding a lock used to leave ant-app.exe running with no window.
+                let bridge = app.state::<engine::Bridge>();
+                // The timer has to be made inside the runtime, so in the async block.
+                let done = tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(3), engine::disconnect(&bridge)).await
+                });
+                if done.is_err() {
+                    eprintln!("ant: shutting down took too long; exiting anyway");
+                }
             }
         });
 }

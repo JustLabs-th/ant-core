@@ -1,4 +1,4 @@
-import { ChevronDown, FilePen, ListChecks, ShieldQuestion } from 'lucide-react';
+import { ChevronDown, FilePen, ListChecks, ShieldQuestion, Zap } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -15,6 +15,7 @@ export const modes: { id: Mode; label: string; hint: string; icon: typeof FilePe
   { id: 'default', label: 'Ask first', hint: 'Asks before changing files or running commands', icon: ShieldQuestion },
   { id: 'accept-edits', label: 'Accept edits', hint: 'File edits in the project go ahead; commands still ask', icon: FilePen },
   { id: 'plan', label: 'Plan', hint: 'Read-only: investigates and proposes a plan, changes nothing', icon: ListChecks },
+  { id: 'auto', label: 'Auto', hint: 'Edits and commands go ahead; secrets, outside writes and destructive commands still ask', icon: Zap },
 ];
 
 /** The next mode, for Shift+Tab. */

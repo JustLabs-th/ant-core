@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "ant-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ant-core",
  "async-trait",
@@ -110,11 +110,12 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "ant-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ant-core",
  "anyhow",
@@ -132,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "ant-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "calamine",

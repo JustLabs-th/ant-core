@@ -38,7 +38,7 @@ struct Meta {
     /// One run at this moment (RFC 3339), then the task turns itself off.
     #[serde(default)]
     fire_at: Option<String>,
-    /// Permission mode: `default`, `accept-edits` or `plan`.
+    /// Permission mode: `default`, `accept-edits`, `plan` or `auto`.
     #[serde(default = "default_mode")]
     mode: String,
     #[serde(default = "yes")]
@@ -300,7 +300,7 @@ pub fn schedule_save(scheduler: State<'_, Scheduler>, task: Task) -> Result<Vec<
     if !task.cwd.is_dir() {
         return Err(format!("the project folder {} does not exist", task.cwd.display()));
     }
-    if !["default", "accept-edits", "plan"].contains(&task.mode.as_str()) {
+    if !["default", "accept-edits", "plan", "auto"].contains(&task.mode.as_str()) {
         return Err(format!("unknown mode `{}`", task.mode));
     }
     let cron = task.cron.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_owned);

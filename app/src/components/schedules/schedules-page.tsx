@@ -6,7 +6,7 @@ import { Input } from '@/components/ui/input';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
 
-type Mode = 'default' | 'accept-edits' | 'plan';
+type Mode = 'default' | 'accept-edits' | 'plan' | 'auto';
 
 /** A task as stored: its skill (description, prompt) and its schedule. */
 export interface Task {
@@ -40,6 +40,7 @@ const MODES: { id: Mode; label: string; hint: string }[] = [
   { id: 'plan', label: 'Plan', hint: 'Read-only: looks and reports, changes nothing. Never stops to ask.' },
   { id: 'accept-edits', label: 'Accept edits', hint: 'May edit files in the project; commands still wait for your approval.' },
   { id: 'default', label: 'Ask first', hint: 'Waits for your approval before edits and commands.' },
+  { id: 'auto', label: 'Auto', hint: 'Edits and runs commands on its own. Still waits on secrets, files outside the project and destructive commands.' },
 ];
 
 /** The schedule as the form shows it. */

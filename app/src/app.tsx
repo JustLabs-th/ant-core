@@ -218,7 +218,7 @@ export function App() {
         return true;
       case 'mode': {
         const wanted = arg.trim().toLowerCase();
-        const next: Mode | undefined = ({ ask: 'default', default: 'default', edits: 'accept-edits', 'accept-edits': 'accept-edits', plan: 'plan' } as Record<string, Mode>)[wanted];
+        const next: Mode | undefined = ({ ask: 'default', default: 'default', edits: 'accept-edits', 'accept-edits': 'accept-edits', plan: 'plan', auto: 'auto' } as Record<string, Mode>)[wanted];
         if (next) chooseMode(next);
         else codex.report('Use /mode ask, /mode edits or /mode plan');
         return true;

@@ -29,6 +29,10 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 url = "2"
 
+[target.'cfg(windows)'.dependencies]
+# A job object so commands and MCP servers end with the app.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 

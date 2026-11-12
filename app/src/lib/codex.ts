@@ -25,7 +25,7 @@ export interface Connector { id: string; name: string; description?: string; log
 interface RawApp { id: string; name: string; description?: string | null; logoUrl?: string | null; isAccessible: boolean; isEnabled: boolean }
 export interface CodexThread { id: string; name?: string | null; preview: string; cwd: string; updatedAt?: number; turns?: WireTurn[]; mode?: Mode }
 /** How much ant may do without asking. */
-export type Mode = 'default' | 'accept-edits' | 'plan';
+export type Mode = 'default' | 'accept-edits' | 'plan' | 'auto';
 /** An answer to an approval card. */
 export type Decision = 'approve' | 'always' | 'deny';
 import type { ProjectTrust } from '@/components/chat/project-trust';

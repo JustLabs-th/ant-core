@@ -43,7 +43,7 @@ pub struct Args {
     #[arg(short = 'c', long = "continue")]
     pub continue_last: bool,
 
-    /// Permission mode: default, accept-edits or plan.
+    /// Permission mode: default, accept-edits, plan or auto.
     #[arg(long, value_name = "MODE")]
     pub mode: Option<String>,
 

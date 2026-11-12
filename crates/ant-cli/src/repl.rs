@@ -29,7 +29,7 @@ const HELP: &str = "\
 /resume <id>    switch to a saved session
 /context        show how full the context window is
 /compact        summarize the older conversation to free context
-/mode [name]    show or set the permission mode: default, accept-edits, plan
+/mode [name]    show or set the permission mode: default, accept-edits, plan, auto
 /model [name]   show or switch the model (the conversation is kept)
 /thinking [n]   show or set reasoning tokens per request (off to disable)
 /cost           tokens used in this conversation, and the cost if pricing is set
@@ -134,7 +134,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     config.thinking_budget = args.thinking.or(settings.thinking_budget);
     let mode = match &args.mode {
         Some(name) => PermissionMode::parse(name)
-            .with_context(|| format!("unknown --mode `{name}`; use default, accept-edits or plan"))?,
+            .with_context(|| format!("unknown --mode `{name}`; use default, accept-edits, plan or auto"))?,
         None => settings.mode.unwrap_or_default(),
     };
     let pricing = settings.pricing;
@@ -291,7 +291,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
             }
             "/context" => ui::print_context(agent.context_usage()),
             "/mode" if arg.is_empty() => println!(
-                "mode: {} (choices: default, accept-edits, plan)",
+                "mode: {} (choices: default, accept-edits, plan, auto)",
                 agent.mode().as_str()
             ),
             "/mode" => match PermissionMode::parse(arg) {
@@ -301,9 +301,10 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
                         PermissionMode::Default => "mode: default — asks before changing files or running commands",
                         PermissionMode::AcceptEdits => "mode: accept-edits — file edits in the workspace don't ask; commands still do",
                         PermissionMode::Plan => "mode: plan — read-only; the agent investigates and proposes a plan. /mode default to let it start",
+                        PermissionMode::Auto => "mode: auto — edits and commands go ahead; secrets, outside writes and destructive commands still ask",
                     });
                 }
-                None => println!("unknown mode `{arg}`; use default, accept-edits or plan"),
+                None => println!("unknown mode `{arg}`; use default, accept-edits, plan or auto"),
             },
             "/model" if arg.is_empty() => println!("model: {}", agent.model()),
             "/model" => {
