@@ -98,7 +98,7 @@ const sections: Section[] = [
     render: ({ engineVersion }) => (
       <>
         <SettingRow label="Version" description="เวอร์ชันของ ant">
-          <span className="text-sm text-muted-foreground">0.1.0</span>
+          <span className="text-sm text-muted-foreground">{__APP_VERSION__}</span>
         </SettingRow>
         <SettingRow label="ant engine" description="เวอร์ชันของ engine">
           <span className="text-sm text-muted-foreground">{engineVersion || '—'}</span>

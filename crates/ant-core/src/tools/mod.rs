@@ -21,10 +21,10 @@ mod web_fetch;
 mod web_search;
 mod write_file;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -86,6 +86,24 @@ pub struct ToolContext {
     pub media: MediaSupport,
     /// Where a running call reports progress; set by the agent per call.
     progress: Option<Progress>,
+    /// What `read_file` has shown in this conversation, shared by clones.
+    reads: ReadLog,
+}
+
+/// Files `read_file` returned, with how they looked then, so reading the same
+/// unchanged range again can say so instead of sending it all again.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReadLog(Arc<Mutex<HashMap<ReadKey, ReadStamp>>>);
+
+/// The file and the range (offset, limit) that was returned.
+type ReadKey = (PathBuf, usize, usize);
+/// How the file looked then: modified time and size.
+type ReadStamp = (Option<std::time::SystemTime>, u64);
+
+impl ReadLog {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ReadKey, ReadStamp>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -109,7 +127,37 @@ impl Default for MediaSupport {
 
 impl ToolContext {
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
-        Self { cwd: cwd.into(), media: MediaSupport::default(), progress: None }
+        Self { cwd: cwd.into(), media: MediaSupport::default(), progress: None, reads: ReadLog::default() }
+    }
+
+    /// A copy with its own read log, for a subagent: it has not seen what this
+    /// conversation read.
+    pub(crate) fn with_fresh_reads(&self) -> Self {
+        Self { reads: ReadLog::default(), ..self.clone() }
+    }
+
+    /// Forgets what was read, when the conversation that held it is gone
+    /// (compaction, rewind, a new conversation).
+    pub fn forget_reads(&self) {
+        self.reads.lock().clear();
+    }
+
+    /// True when this exact range of the file was already returned and the
+    /// file has not changed since; otherwise records it as read now.
+    pub(crate) fn already_read(&self, path: &Path, offset: usize, limit: usize, meta: &std::fs::Metadata) -> bool {
+        let stamp = (meta.modified().ok(), meta.len());
+        let key = (path.to_path_buf(), offset, limit);
+        let mut log = self.reads.lock();
+        if log.get(&key) == Some(&stamp) {
+            return true;
+        }
+        log.insert(key, stamp);
+        false
+    }
+
+    /// Takes back a record made by `already_read` when the read then failed.
+    pub(crate) fn unrecord_read(&self, path: &Path, offset: usize, limit: usize) {
+        self.reads.lock().remove(&(path.to_path_buf(), offset, limit));
     }
 
     /// A copy that reports progress of call `tool_use_id` to `events`.

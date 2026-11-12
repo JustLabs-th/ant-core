@@ -137,6 +137,32 @@ impl Tool for ReadFile {
             )));
         }
 
+        // The same range of an unchanged file is already in the conversation:
+        // say so instead of sending it again (models re-read the same files a lot).
+        let (offset_key, limit_key) = (input.offset.unwrap_or(1).max(1), input.limit.unwrap_or(DEFAULT_LIMIT).max(1));
+        if ctx.already_read(&path, offset_key, limit_key, &meta) {
+            return Ok(format!(
+                "(`{}` has not changed since you read this part of it earlier in this conversation; \
+                 use that output instead of reading it again. Move on with the task.)",
+                path.display()
+            ));
+        }
+        let result = self.read_text(&input, &path, office).await;
+        if result.is_err() {
+            ctx.unrecord_read(&path, offset_key, limit_key);
+        }
+        result
+    }
+}
+
+impl ReadFile {
+    async fn read_text(
+        &self,
+        input: &Input,
+        path: &std::path::Path,
+        office: Option<super::office::Kind>,
+    ) -> Result<String, ToolError> {
+        let path = path.to_path_buf();
         let text = if let Some(kind) = office {
             // Word, PowerPoint and spreadsheets come back as text, paged like any file.
             let p = path.clone();
@@ -228,6 +254,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, "     2\ttwo\n\n(showing lines 2-2 of 3)");
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_reread_is_answered_briefly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let first = ReadFile.call(json!({"path": "a.txt"}), &ctx).await.unwrap();
+        assert!(first.contains("one"));
+        let again = ReadFile.call(json!({"path": "a.txt"}), &ctx).await.unwrap();
+        assert!(again.contains("has not changed") && !again.contains("one"), "{again}");
+        // Another range is new.
+        let part = ReadFile.call(json!({"path": "a.txt", "offset": 2}), &ctx).await.unwrap();
+        assert!(part.contains("two"), "{part}");
+        // A change shows the new content.
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let changed = ReadFile.call(json!({"path": "a.txt"}), &ctx).await.unwrap();
+        assert!(changed.contains("three"), "{changed}");
+        // After compaction (or a subagent) the content is shown again.
+        ctx.forget_reads();
+        assert!(ReadFile.call(json!({"path": "a.txt"}), &ctx).await.unwrap().contains("three"));
+        let sub = ctx.with_fresh_reads();
+        assert!(ReadFile.call(json!({"path": "a.txt"}), &sub).await.unwrap().contains("three"));
+        // A failed read is not remembered.
+        let err = ReadFile.call(json!({"path": "a.txt", "offset": 99}), &ctx).await;
+        assert!(err.is_err());
+        assert!(ReadFile.call(json!({"path": "a.txt", "offset": 99}), &ctx).await.is_err(), "still an error, not 'unchanged'");
     }
 
     #[tokio::test]

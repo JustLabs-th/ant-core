@@ -593,6 +593,25 @@ async fn compaction_continues_a_cut_off_summary_and_keeps_the_todos() {
     assert!(!last.contains("This summary was cut off"), "it was finished, so no warning");
 }
 
+/// Thirty steps of only looking around get a nudge to act; a file change
+/// resets the count.
+#[tokio::test]
+async fn long_investigation_without_changes_gets_a_nudge() {
+    let dir = project();
+    let root = root(&dir);
+    let mut script: Vec<ModelResponse> = (0..30)
+        .map(|i| calls(vec![tool(&format!("g{i}"), "glob", json!({"pattern": format!("*{i}")}))]))
+        .collect();
+    script.push(text_response("done"));
+    let model = Arc::new(ScriptedClient::new(script));
+    let mut agent = agent(&root, model.clone(), ScriptedUser::answering([]));
+    run(&mut agent, "look around").await.result.unwrap();
+    let requests = model.requests();
+    let at = |n: usize| serde_json::to_string(&requests[n]).unwrap();
+    assert!(!at(29).contains("steps in a row without changing"), "no nudge before 30 steps");
+    assert!(at(30).contains("30 steps in a row without changing a file"), "nudged after 30");
+}
+
 /// Rewinding a turn puts changed files back, deletes created ones, and
 /// drops the turn from the conversation and the saved session.
 #[tokio::test]

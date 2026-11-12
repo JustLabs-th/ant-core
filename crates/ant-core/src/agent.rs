@@ -302,6 +302,7 @@ impl Agent {
     pub fn set_history(&mut self, messages: Vec<Message>) {
         self.history = messages;
         self.tracker.reset();
+        self.ctx.forget_reads();
         self.checkpoints().clear();
     }
 
@@ -337,6 +338,7 @@ impl Agent {
         if let Some(len) = history_len {
             self.history.truncate(len);
             self.tracker.reset();
+            self.ctx.forget_reads();
             self.save_replaced_history(events);
         }
         info!(turns = report.turns, restored = report.restored.len(), deleted = report.deleted.len(), failed = report.failed.len(), "rewound");
@@ -441,6 +443,7 @@ impl Agent {
         history.extend(tail.iter().cloned());
         self.history = history;
         self.tracker.reset();
+        self.ctx.forget_reads();
         self.checkpoints().history_compacted(cut, prefix);
         self.save_replaced_history(events);
 
@@ -459,6 +462,7 @@ impl Agent {
         *self.subagent_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Usage::default();
         self.policy.clear_grants();
         self.tracker.reset();
+        self.ctx.forget_reads();
         self.session = None;
     }
 
@@ -601,6 +605,8 @@ impl Agent {
         let mut usage = Usage::default();
         let mut continuations = 0;
         let mut failures: HashMap<String, usize> = HashMap::new();
+        // Steps in a row that only looked around (no file changed, nothing asked).
+        let mut looking = 0usize;
         info!(input_chars = input.chars().count(), "turn started");
 
         for step in 1..=self.config.max_steps {
@@ -706,6 +712,24 @@ impl Agent {
                 }
                 if *n >= REPEAT_STOP_AT {
                     stuck = Some((name.clone(), *n));
+                }
+            }
+            // Investigation guard: many steps of reading and checking with
+            // nothing changed usually means the model is going round in circles.
+            if names.iter().any(|n| ACTING_TOOLS.contains(&n.as_str())) {
+                looking = 0;
+            } else {
+                looking += 1;
+                if looking % LOOKING_NUDGE_EVERY == 0
+                    && let Some(ContentBlock::ToolResult { content, .. }) = results.last_mut()
+                {
+                    warn!(steps = looking, "many steps without changing anything; nudging the model");
+                    content.push_str(&format!(
+                        "\n\n[ant] {looking} steps in a row without changing a file or asking the user. \
+                         Do not re-read files or re-run checks you already did. If you have what you \
+                         need, make the change now; if something blocks you, stop and tell the user \
+                         what it is."
+                    ));
                 }
             }
             pending.push(Message {
@@ -1077,6 +1101,12 @@ const COMPACT_REQUEST: &str = "[ant] The conversation above is about to be remov
     Be concise: facts, paths and decisions, not narration. Write plain text. Do not call tools.";
 
 const MAX_CONTINUATIONS: usize = 3;
+/// Tools that change something or hand over to the user; any of them resets
+/// the investigation guard.
+const ACTING_TOOLS: &[&str] = &["write_file", "edit_file", "multi_edit", "notebook_edit", "create_skill", "ask_user"];
+/// Steps of only looking around before the model is nudged (and again every
+/// this many after).
+const LOOKING_NUDGE_EVERY: usize = 30;
 const REPEAT_WARN_AT: usize = 3;
 const REPEAT_STOP_AT: usize = 5;
 const CONTINUE_PROMPT: &str = "[ant] Your previous reply was cut off by the output token limit. \
@@ -1255,11 +1285,12 @@ mod tests {
     async fn prunes_old_tool_results_when_context_is_large() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("big.txt"), "word\n".repeat(2000)).unwrap();
-        let read = || json!({"path": "big.txt"});
+        // Different ranges: an unchanged re-read of the same range is answered briefly.
+        let read = |offset: usize| json!({"path": "big.txt", "offset": offset});
         let client = Arc::new(ScriptedClient::new([
-            tool_response("t1", "read_file", read()),
-            tool_response("t2", "read_file", read()),
-            tool_response("t3", "read_file", read()),
+            tool_response("t1", "read_file", read(1)),
+            tool_response("t2", "read_file", read(2)),
+            tool_response("t3", "read_file", read(3)),
             text_response("done"),
         ]));
         let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));

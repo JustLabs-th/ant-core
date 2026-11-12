@@ -205,7 +205,7 @@ impl Tool for Task {
                 None => Self::registry(input.allow_edits),
             },
             spec.permissions.clone(),
-            ctx.clone(),
+            ctx.with_fresh_reads(),
             config,
         );
         agent.set_permission_rules(spec.rules.clone());
