@@ -2,6 +2,7 @@ import { SquareTerminal, XIcon } from 'lucide-react';
 import type { SandboxRunData } from '@/components/chat/sandbox-run';
 import { EmptyState } from '@/components/panels/empty-state';
 import { Button } from '@/components/ui/button';
+import { ScrollArea } from '@/components/ui/scroll-area';
 
 interface TerminalPanelProps {
   onClose: () => void;
@@ -31,11 +32,11 @@ export function TerminalPanel({ onClose, runs = [] }: TerminalPanelProps) {
         </Button>
       </div>
       {runs.length ? (
-        <div className="min-h-0 flex-1 overflow-auto px-4 py-2 font-mono text-xs">
+        <ScrollArea className="flex-1" viewportProps={{ className: 'px-4 py-2 font-mono text-xs' }}>
           {runs.map(run => (
             <RunOutput key={run.id} run={run} />
           ))}
-        </div>
+        </ScrollArea>
       ) : (
         <EmptyState
           icon={SquareTerminal}

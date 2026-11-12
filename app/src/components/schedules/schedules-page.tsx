@@ -4,6 +4,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import type { Project } from '@/components/dialogs/new-project-dialog';
+import { ScrollArea } from '@/components/ui/scroll-area';
 
 type Mode = 'default' | 'accept-edits' | 'plan';
 
@@ -343,7 +344,7 @@ export function SchedulesPage({ projects, defaultCwd }: { projects: Project[]; d
   };
 
   return (
-    <div className="flex-1 overflow-y-auto">
+    <ScrollArea className="flex-1">
       <div className="mx-auto w-full max-w-3xl space-y-6 p-6 lg:p-10">
         <header>
           <div className="mb-2 flex items-center gap-2 text-muted-foreground">
@@ -424,6 +425,6 @@ export function SchedulesPage({ projects, defaultCwd }: { projects: Project[]; d
           )
         )}
       </div>
-    </div>
+    </ScrollArea>
   );
 }

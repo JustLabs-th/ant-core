@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import type { ThemeMode } from '@/hooks/use-theme';
+import { ScrollArea } from '@/components/ui/scroll-area';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -149,10 +150,10 @@ export function SettingsDialog({
             ))}
             {visible.length === 0 && <p className="px-2.5 py-2 text-sm text-muted-foreground">ไม่พบการตั้งค่า</p>}
           </nav>
-          <div className="min-w-0 flex-1 overflow-y-auto p-6">
+          <ScrollArea className="min-w-0 flex-1" viewportProps={{ className: 'p-6' }}>
             <h2 className="mb-2 text-base font-semibold">{active.label}</h2>
             {active.render({ theme, onSetTheme, engineVersion, onEngineChanged })}
-          </div>
+          </ScrollArea>
         </div>
       </DialogContent>
     </Dialog>

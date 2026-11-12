@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { codex, type Connector, type McpServer } from '@/lib/codex';
+import { ScrollArea } from '@/components/ui/scroll-area';
 
 const statusLabels: Record<string, string> = {
   connected: 'Connected',
@@ -103,7 +104,7 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
   );
 
   return (
-    <div className="flex-1 overflow-y-auto">
+    <ScrollArea className="flex-1">
       <div className="mx-auto w-full max-w-4xl space-y-6 p-6 lg:p-10">
         <header className="space-y-5">
           <div>
@@ -227,6 +228,6 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
           </p>
         )}
       </div>
-    </div>
+    </ScrollArea>
   );
 }

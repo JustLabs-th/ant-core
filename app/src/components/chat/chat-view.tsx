@@ -14,6 +14,7 @@ import { StackTrace } from '@/components/chat/stack-trace';
 import { ActivityLine, TurnSummary } from '@/components/chat/turn-activity';
 import { LiveLine, WorkGroup, type Segment } from '@/components/chat/work-log';
 import type { TokenBreakdown, Decision, SlashCommand } from '@/lib/codex';
+import { ScrollArea } from '@/components/ui/scroll-area';
 
 export interface Message {
   /** The turn in order: text, and the steps taken between pieces of text. */
@@ -156,13 +157,16 @@ export function ChatView({
           </button>
         </div>
       )}
-      <div
-        ref={scrollRef}
-        onScroll={event => {
-          const box = event.currentTarget;
-          following.current = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+      <ScrollArea
+        className="flex-1"
+        viewportRef={scrollRef}
+        viewportProps={{
+          className: 'pb-44',
+          onScroll: event => {
+            const box = event.currentTarget;
+            following.current = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+          },
         }}
-        className="min-h-0 flex-1 overflow-y-auto pb-44"
       >
         {messages.length === 0 ? (
           <div className="flex h-full items-center justify-center p-8">
@@ -308,7 +312,7 @@ export function ChatView({
             )}
           </div>
         )}
-      </div>
+      </ScrollArea>
       <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[5] h-28 bg-gradient-to-t from-background/90 to-transparent" />
       <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10">
         <div className="pointer-events-auto mx-auto w-full max-w-3xl px-6 pb-4">

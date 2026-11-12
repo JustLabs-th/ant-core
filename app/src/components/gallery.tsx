@@ -29,6 +29,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { models, type Effort } from '@/lib/models';
 import { buildSkillDraft } from '@/lib/skills';
@@ -378,6 +379,14 @@ export function Gallery() {
                 ]}
               />
             </div>
+          </Group>
+
+          <Group title="Scroll area" note="แถบเลื่อนซ่อนไว้ จนกว่าจะเลื่อนหรือชี้ที่แถบ">
+            <ScrollArea className="h-48 rounded-lg border" viewportProps={{ className: 'p-3 text-sm' }}>
+              {Array.from({ length: 40 }, (_, index) => (
+                <p key={index}>Line {index + 1}</p>
+              ))}
+            </ScrollArea>
           </Group>
 
           <Group title="Terminal panel">

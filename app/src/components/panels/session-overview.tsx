@@ -8,6 +8,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { formatTokens } from '@/components/chat/turn-activity';
 import { useChanges } from '@/lib/changes';
 import { codex, useCodex, type ThreadUsage } from '@/lib/codex';
+import { ScrollArea } from '@/components/ui/scroll-area';
 
 /** Files ant can open from the Outputs list (the same documents the backend allows). */
 const OPENABLE = new Set(['html', 'htm', 'pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'txt', 'md', 'csv', 'json', 'xlsx', 'xls', 'docx', 'doc', 'pptx', 'ppt']);
@@ -289,7 +290,7 @@ export function SessionOverview({
   const finished = runs.length - running.length;
 
   return (
-    <div className="h-full overflow-y-auto">
+    <ScrollArea className="h-full">
       <Section title="Environment">
         <Row icon={LaptopIcon}>This computer</Row>
         {project ? (
@@ -322,6 +323,6 @@ export function SessionOverview({
         ))}
         {finished > 0 && <Row icon={CheckIcon}>{finished} finished</Row>}
       </Section>
-    </div>
+    </ScrollArea>
   );
 }
