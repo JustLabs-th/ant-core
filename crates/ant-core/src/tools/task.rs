@@ -68,6 +68,8 @@ pub(crate) struct SubagentSpec {
     pub usage: Arc<std::sync::Mutex<crate::types::Usage>>,
     pub agents: Vec<crate::custom::AgentDefinition>,
     pub thinking_budget: Option<u32>,
+    /// The parent's scratch folder, shared.
+    pub scratch: Option<std::path::PathBuf>,
 }
 
 /// Runs a self-contained task in a separate agent.
@@ -212,6 +214,7 @@ impl Tool for Task {
         agent.set_auto_approve(spec.auto_approve);
         agent.set_hooks(spec.hooks.clone());
         agent.set_mode(spec.mode);
+        agent.set_scratch_dir(spec.scratch.clone());
         agent.use_grants(spec.grants.clone());
 
         // Count what the subagent does; its events are not shown directly.

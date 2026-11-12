@@ -211,6 +211,9 @@ pub async fn codex_connect(bridge: State<'_, Bridge>) -> Result<Value, String> {
         return Ok(info(c));
     }
     let home = ant_home()?;
+    // Housekeeping: scratch folders of sessions unused for a week.
+    let scratch_root = home.join("scratch");
+    tauri::async_runtime::spawn_blocking(move || ant_core::scratch::clean_old(&scratch_root));
     let settings = load_settings_files(Some(&home.join("settings.json")), &[])
         .map_err(|e| format!("~/.ant/settings.json: {}", error_chain(&e)))?;
     // Fail early with a readable message if the API is not set up.
@@ -534,6 +537,7 @@ async fn build_agent(
     agent.set_hooks(Hooks::new(&hooks));
     agent.set_skills(Arc::new(SkillLibrary::load(Some(c.home.join("skills")), Some(cwd.join(".ant").join("skills")))));
     agent.set_lessons(ant_core::lessons::Lessons::new(Some(&c.home), Some(cwd)));
+    agent.set_scratch_root(c.home.join("scratch"));
     agent.set_agent_definitions(load_custom(Some(&c.home), Some(&cwd.join(".ant"))).agents);
     agent.enable_subagents();
     for tool in c.mcp.tools() {

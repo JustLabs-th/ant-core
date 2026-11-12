@@ -648,6 +648,33 @@ async fn long_investigation_without_changes_gets_a_nudge() {
     assert!(at(30).contains("30 steps in a row without changing a file"), "nudged after 30");
 }
 
+/// With lessons on, the first call that works after a failure carries a
+/// reminder to save what fixed it; only once per turn, and never without lessons.
+#[tokio::test]
+async fn a_fix_after_a_failure_reminds_to_save_a_lesson() {
+    for with_lessons in [true, false] {
+        let dir = project();
+        let root = root(&dir);
+        let model = Arc::new(ScriptedClient::new([
+            calls(vec![tool("r1", "read_file", json!({"path": "missing.txt"}))]),
+            calls(vec![tool("r2", "read_file", json!({"path": "src/lib.rs"}))]),
+            calls(vec![tool("r3", "read_file", json!({"path": "nope.txt"}))]),
+            calls(vec![tool("r4", "read_file", json!({"path": "Cargo.toml"}))]),
+            text_response("done"),
+        ]));
+        let mut agent = agent(&root, model.clone(), ScriptedUser::answering([]));
+        if with_lessons {
+            agent.set_lessons(ant_core::lessons::Lessons::new(Some(&dir.path().join("home")), Some(&root)));
+        }
+        run(&mut agent, "read things").await.result.unwrap();
+        let requests = model.requests();
+        let at = |n: usize| serde_json::to_string(&requests[n]).unwrap().matches("remember_lesson in one").count();
+        assert_eq!(at(1), 0, "no reminder after only a failure");
+        assert_eq!(at(2), usize::from(with_lessons), "reminded after the fix (lessons on: {with_lessons})");
+        assert_eq!(at(4), usize::from(with_lessons), "and only once");
+    }
+}
+
 /// Rewinding a turn puts changed files back, deletes created ones, and
 /// drops the turn from the conversation and the saved session.
 #[tokio::test]

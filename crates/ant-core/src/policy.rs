@@ -298,6 +298,8 @@ pub struct Policy {
     grants: SharedGrants,
     auto_approve: bool,
     destructive: Vec<Regex>,
+    /// The session's scratch folder: read and written like the workspace.
+    scratch: Option<PathBuf>,
 }
 
 impl Policy {
@@ -319,7 +321,22 @@ impl Policy {
             grants: SharedGrants::default(),
             auto_approve: false,
             destructive,
+            scratch: None,
         }
+    }
+
+    /// Files in dir may be read and changed without asking, like the
+    /// workspace's (secrets still ask).
+    pub fn set_scratch(&mut self, dir: Option<PathBuf>) {
+        self.scratch = dir.map(|d| real_path(&d));
+    }
+
+    pub fn scratch(&self) -> Option<&Path> {
+        self.scratch.as_deref()
+    }
+
+    fn in_scratch(&self, p: &ResolvedPath) -> bool {
+        self.scratch.as_ref().is_some_and(|s| p.real.starts_with(s))
     }
 
     pub fn workspace(&self) -> &Workspace {
@@ -478,7 +495,7 @@ impl Policy {
         if is_secret_path(&p.real) {
             return ask(format!("`{}` may contain secrets", display_path(&p.real)), None);
         }
-        if p.rel.is_some() || self.allowed_by_rule(&op) {
+        if p.rel.is_some() || self.in_scratch(&p) || self.allowed_by_rule(&op) {
             return Verdict::Allow;
         }
         let granted = self
@@ -507,6 +524,9 @@ impl Policy {
         let shown = display_path(&p.real);
         if is_secret_path(&p.real) {
             return ask(format!("`{shown}` may contain secrets"), None);
+        }
+        if self.in_scratch(&p) {
+            return Verdict::Allow;
         }
         if p.rel.is_none() {
             return ask(
@@ -846,6 +866,24 @@ mod tests {
         let outside = root.parent().unwrap().join("elsewhere.txt");
         assert!(is_ask(&policy.check(&Operation::Write(outside)), false), "outside the workspace");
         assert!(is_ask(&policy.check(&Operation::Write(root.join(".ant").join("lessons.md"))), false), "lessons");
+    }
+
+    #[test]
+    fn the_scratch_folder_is_like_the_workspace() {
+        let (dir, root, mut policy) = setup();
+        let scratch = dir.path().join("scratch").join("123-abcd");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let file = scratch.join("dump.py");
+        assert!(is_ask(&policy.check(&Operation::Write(file.clone())), false), "outside until set");
+        policy.set_scratch(Some(scratch.clone()));
+        // Throwaway files: no asking even in the default mode. Running them is a
+        // command, which still asks as usual.
+        assert_eq!(policy.check(&Operation::Write(file.clone())), Verdict::Allow);
+        assert_eq!(policy.check(&Operation::Read(file)), Verdict::Allow);
+        assert!(is_ask(&policy.check(&Operation::Write(scratch.join(".env"))), false), "secrets still ask");
+        let sibling = dir.path().join("scratch").join("other-session").join("x.py");
+        assert!(is_ask(&policy.check(&Operation::Write(sibling)), false), "only this session's folder");
+        let _ = root;
         // Deny rules still refuse.
         policy.set_rules(PermissionRules { allow: vec![], deny: vec![Rule::parse("shell(cargo publish*)").unwrap()] });
         assert!(matches!(policy.check(&Operation::Execute("cargo publish".into())), Verdict::Deny(_)));

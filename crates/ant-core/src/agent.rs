@@ -133,6 +133,8 @@ pub struct Agent {
     session: Option<SessionWriter>,
     skills: Option<Arc<SkillLibrary>>,
     lessons: Option<crate::lessons::Lessons>,
+    /// Where per-session scratch folders go (~/.ant/scratch).
+    scratch_root: Option<std::path::PathBuf>,
     /// Behind a mutex because tools run from `&self` (in parallel).
     checkpoints: std::sync::Mutex<Checkpoints>,
     hooks: Hooks,
@@ -192,6 +194,7 @@ impl Agent {
             session: None,
             skills: None,
             lessons: None,
+            scratch_root: None,
             checkpoints: std::sync::Mutex::default(),
             hooks: Hooks::default(),
             subagents: false,
@@ -294,6 +297,34 @@ impl Agent {
     /// Persist committed messages to this session from now on.
     pub fn attach_session(&mut self, writer: SessionWriter) {
         self.session = Some(writer);
+        self.refresh_scratch();
+    }
+
+    /// Gives each session a scratch folder under `root` for one-off files,
+    /// read and written without asking. Takes effect once a session is attached.
+    pub fn set_scratch_root(&mut self, root: std::path::PathBuf) {
+        self.scratch_root = Some(root);
+        self.refresh_scratch();
+    }
+
+    /// Uses dir as the scratch folder directly (a subagent shares its parent's).
+    pub fn set_scratch_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.policy.set_scratch(dir);
+    }
+
+    fn refresh_scratch(&mut self) {
+        let dir = match (&self.scratch_root, self.session_id()) {
+            (Some(root), Some(id)) => match crate::scratch::dir_for(root, id) {
+                Ok(dir) => Some(dir),
+                Err(e) => {
+                    warn!(error = %e, "could not create the scratch folder");
+                    None
+                }
+            },
+            _ => None,
+        };
+        self.policy.set_scratch(dir);
+        self.refresh_subagents();
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -495,6 +526,7 @@ impl Agent {
             usage: self.subagent_usage.clone(),
             agents: self.agents.clone(),
             thinking_budget: self.config.thinking_budget,
+            scratch: self.policy.scratch().map(std::path::Path::to_path_buf),
         };
         self.tools.register(crate::tools::Task::new(spec));
     }
@@ -534,6 +566,9 @@ impl Agent {
         // Read each time: a lesson saved this turn applies from the next step.
         if let Some(lessons) = &self.lessons {
             prompt.push_str(&lessons.render(true));
+        }
+        if let Some(dir) = self.policy.scratch() {
+            prompt.push_str(&crate::scratch::render(dir));
         }
         if self.subagents {
             prompt.push_str(&crate::custom::render_agents(&self.agents));
@@ -620,6 +655,8 @@ impl Agent {
         let mut failures: HashMap<String, usize> = HashMap::new();
         // Steps in a row that only looked around (no file changed, nothing asked).
         let mut looking = 0usize;
+        let mut failed_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut lesson_reminded = false;
         info!(input_chars = input.chars().count(), "turn started");
 
         for step in 1..=self.config.max_steps {
@@ -749,6 +786,21 @@ impl Agent {
                 }
                 if *n >= REPEAT_STOP_AT {
                     stuck = Some((name.clone(), *n));
+                }
+            }
+            // Lesson reminder: once something failed and a later call of the
+            // same tool works, the model has just learned something worth
+            // keeping. Remind it once per turn to save it.
+            if self.lessons.is_some() && !lesson_reminded {
+                for (name, block) in names.iter().zip(results.iter_mut()) {
+                    let ContentBlock::ToolResult { content, is_error, .. } = block else { continue };
+                    if failed_call(content, *is_error) {
+                        failed_tools.insert(name.clone());
+                    } else if failed_tools.contains(name) {
+                        content.push_str(LESSON_REMINDER);
+                        lesson_reminded = true;
+                        break;
+                    }
                 }
             }
             // Investigation guard: many steps of reading and checking with
@@ -1175,6 +1227,16 @@ const ACTING_TOOLS: &[&str] = &["write_file", "edit_file", "multi_edit", "notebo
 /// Steps of only looking around before the model is nudged (and again every
 /// this many after).
 const LOOKING_NUDGE_EVERY: usize = 30;
+
+/// Added to the first result that works after a failure, when lessons are on.
+const LESSON_REMINDER: &str = "\n\n[ant] That worked after an earlier failure. If what fixed it is \
+    something about this machine, tool or project that would trip up a future session (not a \
+    one-off typo), save it now with remember_lesson in one or two sentences, then carry on.";
+
+/// A call that failed: an error result, or a command with a non-zero exit code.
+fn failed_call(content: &str, is_error: bool) -> bool {
+    is_error || content.strip_prefix("exit code: ").is_some_and(|rest| !rest.starts_with("0\n") && !rest.starts_with("0\r"))
+}
 const REPEAT_WARN_AT: usize = 3;
 const REPEAT_STOP_AT: usize = 5;
 const CONTINUE_PROMPT: &str = "[ant] Your previous reply was cut off by the output token limit. \
