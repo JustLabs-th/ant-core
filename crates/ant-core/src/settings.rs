@@ -226,6 +226,8 @@ pub struct Settings {
     pub pricing: Option<Pricing>,
     /// Reasoning tokens per request (`thinking_budget`).
     pub thinking_budget: Option<u32>,
+    /// Model calls one message may take before the agent stops (`max_steps`); 0 is no limit.
+    pub max_steps: Option<usize>,
     /// Permission mode to start in.
     pub mode: Option<crate::policy::PermissionMode>,
     /// MCP servers from the user's own settings.
@@ -259,6 +261,7 @@ struct SettingsFile {
     mcp_servers: std::collections::BTreeMap<String, crate::mcp::McpServerConfig>,
     pricing: Option<Pricing>,
     thinking_budget: Option<u32>,
+    max_steps: Option<usize>,
     mode: Option<crate::policy::PermissionMode>,
 }
 
@@ -354,6 +357,7 @@ fn merge(settings: &mut Settings, path: &Path, is_user: bool) -> Result<(), Sett
     settings.media = file.media.or(settings.media);
     settings.pricing = file.pricing.or(settings.pricing);
     settings.thinking_budget = file.thinking_budget.or(settings.thinking_budget);
+    settings.max_steps = file.max_steps.or(settings.max_steps);
     settings.mode = file.mode.or(settings.mode);
     for (name, config) in file.mcp_servers {
         crate::mcp::validate_server_name(&name)

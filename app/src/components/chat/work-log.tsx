@@ -122,19 +122,42 @@ function Ant() {
 }
 
 /** The one line that says what the agent is doing right now, with the time it has been at it. */
-export function LiveLine({ text, startedMs }: { text: string; startedMs?: number }) {
+export function LiveLine({ text, startedMs, detail }: { text: string; startedMs?: number; detail?: string }) {
   const [now, setNow] = useState(() => Date.now());
+  const [open, setOpen] = useState(false);
   useEffect(() => {
     if (startedMs === undefined) return;
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [startedMs]);
-  return (
-    <div role="status" className="flex min-w-0 items-center gap-2.5 py-0.5 text-sm text-muted-foreground">
+  const line = (
+    <>
       <Ant />
       <span className="shimmer min-w-0 truncate">{text}</span>
       {startedMs !== undefined && <span className="shrink-0 tabular-nums">{clock(now - startedMs)}</span>}
+    </>
+  );
+  if (!detail) {
+    return (
+      <div role="status" className="flex min-w-0 items-center gap-2.5 py-0.5 text-sm text-muted-foreground">
+        {line}
+      </div>
+    );
+  }
+  // While the model thinks, its thoughts fold under this same line.
+  return (
+    <div role="status" className="flex min-w-0 flex-col gap-1 text-sm text-muted-foreground">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(value => !value)}
+        className="flex min-w-0 items-center gap-2.5 py-0.5 text-left hover:text-foreground"
+      >
+        {line}
+        <ChevronRightIcon aria-hidden="true" className={`size-4 shrink-0 transition-transform ${open ? 'rotate-90' : ''}`} />
+      </button>
+      {open && <div className="ml-10 whitespace-pre-wrap text-xs leading-relaxed">{detail}</div>}
     </div>
   );
 }

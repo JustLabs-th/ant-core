@@ -1,8 +1,10 @@
 import { useState, type ReactNode } from 'react';
-import { CheckIcon, FileTextIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
+import { CheckIcon, ChevronRightIcon, FileTextIcon, FolderIcon, FolderOpenIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
 import type { SandboxRunData } from '@/components/chat/sandbox-run';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { invoke } from '@tauri-apps/api/core';
+import { Button } from '@/components/ui/button';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { formatTokens } from '@/components/chat/turn-activity';
 import { useChanges } from '@/lib/changes';
 import { codex, useCodex, type ThreadUsage } from '@/lib/codex';
@@ -108,7 +110,7 @@ export function ContextView({ usage, running, compacting, onCompact }: { usage?:
 }
 
 /** The files the chat created or changed in the project folder; the ones that are documents open on click. */
-function OutputsBox({ names, folder }: { names: string[]; folder?: string }) {
+function OutputsBox({ names, created, folder }: { names: string[]; created: Set<string>; folder?: string }) {
   if (names.length === 0) {
     return (
       <Section title="Outputs">
@@ -125,19 +127,92 @@ function OutputsBox({ names, folder }: { names: string[]; folder?: string }) {
   };
   return (
     <Section title={`Outputs · ${names.length}`}>
-      {names.slice(0, MAX_OUTPUTS).map(name =>
-        folder && OPENABLE.has(fileExtension(name)) ? (
-          <button key={name} type="button" onClick={() => open(name)} className="rounded text-left hover:bg-muted">
-            <Row icon={FileTextIcon}>{name}</Row>
-          </button>
-        ) : (
-          <Row key={name} icon={FileTextIcon}>
-            {name}
-          </Row>
-        ),
-      )}
+      <TreeLevel node={buildTree(names.slice(0, MAX_OUTPUTS))} created={created} onOpen={folder ? open : undefined} />
       {names.length > MAX_OUTPUTS && <p className="text-xs text-muted-foreground">+{names.length - MAX_OUTPUTS} more files</p>}
     </Section>
+  );
+}
+
+interface TreeNode {
+  dirs: Map<string, TreeNode>;
+  /** File name -> its path from the project folder. */
+  files: Map<string, string>;
+}
+
+function buildTree(paths: string[]): TreeNode {
+  const root: TreeNode = { dirs: new Map(), files: new Map() };
+  for (const path of paths) {
+    const parts = path.split(/[\\/]+/).filter(Boolean);
+    let node = root;
+    for (const part of parts.slice(0, -1)) {
+      if (!node.dirs.has(part)) node.dirs.set(part, { dirs: new Map(), files: new Map() });
+      node = node.dirs.get(part)!;
+    }
+    node.files.set(parts.at(-1) ?? path, path);
+  }
+  return root;
+}
+
+/** A folder holding only one folder shows as one row, like `src/ragflow_mcp`. */
+function squash(name: string, node: TreeNode): [string, TreeNode] {
+  while (node.files.size === 0 && node.dirs.size === 1) {
+    const [child, next] = [...node.dirs][0];
+    name = `${name}/${child}`;
+    node = next;
+  }
+  return [name, node];
+}
+
+const byName = (a: [string, unknown], b: [string, unknown]) => a[0].localeCompare(b[0]);
+
+// The shadcn file-tree pattern: folders are a Collapsible with a ghost Button trigger, files are ghost Buttons.
+const TREE_ROW = 'h-7 w-full min-w-0 justify-start gap-1.5 px-1.5 font-normal';
+
+function TreeLevel({ node, created, onOpen }: { node: TreeNode; created: Set<string>; onOpen?: (path: string) => void }) {
+  return (
+    <>
+      {[...node.dirs].sort(byName).map(([raw, child]) => {
+        const [name, inner] = squash(raw, child);
+        return <TreeFolder key={raw} name={name} node={inner} created={created} onOpen={onOpen} />;
+      })}
+      {[...node.files].sort(byName).map(([name, path]) => {
+        const openable = Boolean(onOpen) && OPENABLE.has(fileExtension(name));
+        const tone = created.has(path) ? NEW_FILE : '';
+        return (
+          <Button
+            key={path}
+            type="button"
+            variant="ghost"
+            size="sm"
+            title={path}
+            disabled={!openable}
+            onClick={() => onOpen?.(path)}
+            className={`${TREE_ROW} pl-[26px] disabled:opacity-100 ${tone}`}
+          >
+            <FileTextIcon aria-hidden="true" className={tone || 'text-muted-foreground'} />
+            <span className="min-w-0 truncate">{name}</span>
+          </Button>
+        );
+      })}
+    </>
+  );
+}
+
+function TreeFolder({ name, node, created, onOpen }: { name: string; node: TreeNode; created: Set<string>; onOpen?: (path: string) => void }) {
+  return (
+    <Collapsible defaultOpen>
+      <CollapsibleTrigger render={<Button type="button" variant="ghost" size="sm" className={`group/folder ${TREE_ROW} aria-expanded:bg-transparent aria-expanded:hover:bg-muted dark:aria-expanded:hover:bg-muted/50`} />}>
+        <ChevronRightIcon aria-hidden="true" className="text-muted-foreground transition-transform group-data-[panel-open]/folder:rotate-90" />
+        <FolderIcon aria-hidden="true" className="text-muted-foreground group-data-[panel-open]/folder:hidden" />
+        <FolderOpenIcon aria-hidden="true" className="hidden text-muted-foreground group-data-[panel-open]/folder:block" />
+        <span className="min-w-0 truncate">{name}</span>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <div className="ml-[13px] flex flex-col border-l pl-1">
+          <TreeLevel node={node} created={created} onOpen={onOpen} />
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -150,10 +225,13 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function Row({ icon: Icon, children, trailing }: { icon: LucideIcon; children: ReactNode; trailing?: ReactNode }) {
+/** New files show in green, like added lines. */
+const NEW_FILE = 'text-green-600 dark:text-green-400';
+
+function Row({ icon: Icon, children, trailing, tone }: { icon: LucideIcon; children: ReactNode; trailing?: ReactNode; tone?: string }) {
   return (
-    <div className="flex min-w-0 items-center gap-2 py-0.5 text-sm">
-      <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+    <div className={`flex min-w-0 items-center gap-2 py-0.5 text-sm ${tone ?? ''}`}>
+      <Icon className={`size-4 shrink-0 ${tone ?? 'text-muted-foreground'}`} aria-hidden="true" />
       <span className="min-w-0 flex-1 truncate">{children}</span>
       {trailing}
     </div>
@@ -226,7 +304,7 @@ export function SessionOverview({
 
       <ContextBox threadId={threadId} running={chatRunning} />
 
-      <OutputsBox names={outputs} folder={project?.path || undefined} />
+      <OutputsBox names={outputs} created={new Set(folder.created)} folder={project?.path || undefined} />
 
       <Section title="Changes">
         <span className="text-sm">

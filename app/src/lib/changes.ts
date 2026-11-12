@@ -8,9 +8,11 @@ export interface Changes {
   files: number;
   /** The changed and new files (relative to the project folder), for the Outputs list. */
   names: string[];
+  /** Those of `names` that are new files. */
+  created: string[];
 }
 
-const none: Changes = { added: 0, removed: 0, files: 0, names: [] };
+const none: Changes = { added: 0, removed: 0, files: 0, names: [], created: [] };
 
 /**
  * The chat's changes: read when it opens, every few seconds while it is working, and once more when it
@@ -28,7 +30,7 @@ export function useChanges(threadId: string | null, running: boolean): Changes {
     let cancelled = false;
     const read = () =>
       invoke<Changes>('git_changes', { threadId })
-        .then(next => !cancelled && setChanges({ ...none, ...next, names: next.names ?? [] }))
+        .then(next => !cancelled && setChanges({ ...none, ...next, names: next.names ?? [], created: next.created ?? [] }))
         .catch(() => undefined);
     void read();
     const timer = running ? window.setInterval(read, 4000) : undefined;

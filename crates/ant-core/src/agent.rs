@@ -38,6 +38,8 @@ use crate::types::{ContentBlock, Message, Role, StopReason, ToolSpec, Usage, pus
 /// Tool output sent back to the model is capped to protect the context window.
 const MAX_TOOL_OUTPUT_CHARS: usize = 30_000;
 const PREVIEW_CHARS: usize = 160;
+/// Model requests one message may take; settings.json `max_steps` overrides it.
+pub const DEFAULT_MAX_STEPS: usize = 200;
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -56,7 +58,7 @@ impl AgentConfig {
         Self {
             model: model.into(),
             max_tokens: 8192,
-            max_steps: 50,
+            max_steps: DEFAULT_MAX_STEPS,
             system_prompt: default_system_prompt(cwd),
             context: ContextLimits::default(),
             thinking_budget: None,

@@ -24,6 +24,7 @@ interface ModelSettings {
   mediaImages: boolean;
   mediaPdf: boolean;
   thinkingBudget: number | null;
+  maxSteps: number;
   path: string;
 }
 
@@ -311,14 +312,14 @@ function ProviderEditor({ draft: initial, onDone, onCancel }: { draft: Draft; on
 export function ModelSettingsPanel({ onSaved }: { onSaved?: () => void }) {
   const [s, setS] = useState<ModelSettings | null>(null);
   const [editing, setEditing] = useState<Draft | null>(null);
-  const [general, setGeneral] = useState<Pick<ModelSettings, 'defaultModel' | 'contextWindow' | 'mediaImages' | 'mediaPdf' | 'thinkingBudget'> | null>(null);
+  const [general, setGeneral] = useState<Pick<ModelSettings, 'defaultModel' | 'contextWindow' | 'mediaImages' | 'mediaPdf' | 'thinkingBudget' | 'maxSteps'> | null>(null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
 
   async function load() {
     const next = await invoke<ModelSettings>('settings_get');
     setS(next);
-    setGeneral({ defaultModel: next.defaultModel, contextWindow: next.contextWindow, mediaImages: next.mediaImages, mediaPdf: next.mediaPdf, thinkingBudget: next.thinkingBudget });
+    setGeneral({ defaultModel: next.defaultModel, contextWindow: next.contextWindow, mediaImages: next.mediaImages, mediaPdf: next.mediaPdf, thinkingBudget: next.thinkingBudget, maxSteps: next.maxSteps });
   }
   useEffect(() => {
     if (isTauri()) void load().catch(error => setNote({ ok: false, text: String(error) }));
@@ -442,6 +443,20 @@ export function ModelSettingsPanel({ onSaved }: { onSaved?: () => void }) {
         </select>
         <span className="text-xs text-muted-foreground">
           How much Anthropic-compatible models may think before answering; the thinking shows in the chat. Models that always reason (such as many local ones) show theirs either way.
+        </span>
+      </Section>
+
+      <Section title="Steps per message">
+        <Input
+          type="number"
+          min={0}
+          aria-label="Steps per message"
+          value={general.maxSteps}
+          onChange={e => setGeneral({ ...general, maxSteps: Math.max(0, Math.floor(Number(e.target.value) || 0)) })}
+          className="w-32"
+        />
+        <span className="text-xs text-muted-foreground">
+          How many model calls one message may take before the agent stops and asks you to continue. 0 is no limit. Default 200.
         </span>
       </Section>
 

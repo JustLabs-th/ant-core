@@ -73,6 +73,10 @@ interface ChatViewProps {
   onStop?: () => void;
 }
 
+/** The turn stopped at the step limit (settings `max_steps`): the work is not done, only paused. */
+const hitStepLimit = (message: Message) =>
+  message.outcome === 'failed' && (message.errors ?? []).some(error => /steps without finishing/.test(error));
+
 function CopyMessageButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
 
@@ -192,7 +196,7 @@ export function ChatView({
                       <>
                         {message.plan && <Plan plan={message.plan} />}
                         {message.segments.map(segment =>
-                          segment.kind === 'text' ? (
+                          segment.kind === 'thinking' && segment.running && message.running ? null : segment.kind === 'text' ? (
                             <Markdown key={segment.id}>{segment.text}</Markdown>
                           ) : segment.kind === 'thinking' ? (
                             <Reasoning key={segment.id} reasoning={{ text: segment.text, running: segment.running }} />
@@ -201,13 +205,30 @@ export function ChatView({
                           ),
                         )}
                         {message.running && (
-                          <LiveLine text={message.live || message.activity || 'Working'} startedMs={message.startedMs} />
+                          <LiveLine
+                            text={message.live || message.activity || 'Working'}
+                            startedMs={message.startedMs}
+                            detail={message.segments.flatMap(s => (s.kind === 'thinking' && s.running ? [s.text] : []))[0]}
+                          />
                         )}
-                        {message.errors?.map((stack, index) => (
-                          <StackTrace key={index} stack={stack} defaultOpen />
-                        ))}
-                        {!message.running && message.outcome && (
+                        {hitStepLimit(message) ? (
+                          <p className="text-sm text-muted-foreground">
+                            Paused: {message.errors?.[0]?.replace(/^.*?(stopped after)/i, '$1')}. Press Continue to keep going.
+                          </p>
+                        ) : (
+                          message.errors?.map((stack, index) => <StackTrace key={index} stack={stack} defaultOpen />)
+                        )}
+                        {!message.running && message.outcome && !hitStepLimit(message) && (
                           <TurnSummary outcome={message.outcome} elapsedMs={message.elapsedMs} tokens={message.tokens} />
+                        )}
+                        {!running && message === messages.at(-1) && hitStepLimit(message) && (
+                          <button
+                            type="button"
+                            onClick={() => void onSend('Continue where you left off.', [])}
+                            className="w-fit rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
+                          >
+                            Continue
+                          </button>
                         )}
                       </>
                     ) : (

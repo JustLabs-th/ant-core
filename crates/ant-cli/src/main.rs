@@ -22,9 +22,9 @@ pub struct Args {
     #[arg(long)]
     pub cwd: Option<PathBuf>,
 
-    /// Maximum model requests per turn.
-    #[arg(long, default_value_t = 50)]
-    pub max_steps: usize,
+    /// Maximum model requests per turn (default: settings.json `max_steps`, else 200; 0 is no limit).
+    #[arg(long)]
+    pub max_steps: Option<usize>,
 
     /// Maximum output tokens per model request.
     #[arg(long, default_value_t = 8192)]

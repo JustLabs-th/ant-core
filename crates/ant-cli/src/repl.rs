@@ -123,7 +123,11 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         eprintln!("warning: {problem}");
     }
     let mut config = AgentConfig::new(model.clone(), &cwd).with_project_context(&context_files);
-    config.max_steps = args.max_steps;
+    config.max_steps = match args.max_steps.or(settings.max_steps) {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => ant_core::agent::DEFAULT_MAX_STEPS,
+    };
     config.max_tokens = args.max_tokens;
     config.thinking_budget = args.thinking.or(settings.thinking_budget);
     let mode = match &args.mode {

@@ -47,6 +47,8 @@ pub struct ModelSettings {
     media_pdf: bool,
     /// Tokens the model may think with before answering; `None` is off.
     thinking_budget: Option<u32>,
+    /// Model calls per message before the agent stops; 0 is no limit.
+    max_steps: usize,
     /// The settings file, for people who want to edit the rest by hand.
     path: PathBuf,
 }
@@ -72,6 +74,8 @@ pub struct GeneralInput {
     media_pdf: bool,
     #[serde(default)]
     thinking_budget: Option<u32>,
+    #[serde(default)]
+    max_steps: Option<usize>,
 }
 
 fn settings_path() -> Result<PathBuf, String> {
@@ -191,7 +195,7 @@ pub fn settings_get() -> Result<ModelSettings, String> {
             None => String::new(),
         },
     };
-    Ok(ModelSettings { providers, default_model, context_window: s.context_window, media_images, media_pdf, thinking_budget: s.thinking_budget, path })
+    Ok(ModelSettings { providers, default_model, context_window: s.context_window, media_images, media_pdf, thinking_budget: s.thinking_budget, max_steps: s.max_steps.unwrap_or(ant_core::agent::DEFAULT_MAX_STEPS), path })
 }
 
 /// A short id from the name, not yet used by another provider.
@@ -333,6 +337,11 @@ pub fn settings_put(input: GeneralInput) -> Result<(), String> {
         Some(b) if b >= 1024 => map.insert("thinking_budget".into(), json!(b)),
         Some(_) => return Err("the thinking budget must be at least 1024 tokens".into()),
         None => map.remove("thinking_budget"),
+    };
+    match input.max_steps {
+        Some(n) if n == ant_core::agent::DEFAULT_MAX_STEPS => map.remove("max_steps"),
+        Some(n) => map.insert("max_steps".into(), json!(n)),
+        None => None,
     };
     write_checked(&path, &map)
 }

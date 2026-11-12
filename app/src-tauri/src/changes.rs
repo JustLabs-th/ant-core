@@ -25,6 +25,8 @@ pub struct Changes {
     files: u32,
     /// The files themselves (relative paths, at most `MAX_NAMES`), for the "Outputs" list.
     names: Vec<String>,
+    /// Those of `names` that did not exist before the chat.
+    created: Vec<String>,
 }
 
 const MAX_NAMES: usize = 200;
@@ -34,6 +36,13 @@ impl Changes {
         if self.names.len() < MAX_NAMES {
             self.names.push(name.replace('\\', "/"));
         }
+    }
+
+    fn note_new(&mut self, name: &str) {
+        if self.names.len() < MAX_NAMES {
+            self.created.push(name.replace('\\', "/"));
+        }
+        self.note(name);
     }
 }
 
@@ -92,7 +101,7 @@ fn walk(dir: &Path, root: &Path, depth: u32, changes: &mut Changes) {
         } else {
             changes.files += 1;
             changes.added += count_lines(&path);
-            changes.note(&path.strip_prefix(root).unwrap_or(&path).to_string_lossy());
+            changes.note_new(&path.strip_prefix(root).unwrap_or(&path).to_string_lossy());
         }
     }
 }
@@ -116,14 +125,21 @@ fn compute(dir: &Path, base: &str) -> Changes {
             changes.files += 1;
         }
     }
+    let added: Vec<String> = git(dir, &["diff", "--name-only", "--diff-filter=A", base])
+        .map(|text| text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
     for name in &present {
-        changes.note(name);
+        if added.contains(name) {
+            changes.note_new(name);
+        } else {
+            changes.note(name);
+        }
     }
     if let Some(untracked) = git(dir, &["ls-files", "--others", "--exclude-standard"]) {
         for name in untracked.lines().filter(|l| !l.is_empty()) {
             changes.files += 1;
             changes.added += count_lines(&dir.join(name));
-            changes.note(name);
+            changes.note_new(name);
         }
     }
     changes
@@ -163,6 +179,7 @@ mod tests {
         let mut names = changes.names.clone();
         names.sort();
         assert_eq!(names, vec!["a.txt".to_string(), "b.bin".to_string()], "the files are listed, node_modules is not");
+        assert_eq!(changes.created.len(), 2, "in a folder that was not a repository, every file is new");
         let _ = fs::remove_dir_all(&dir);
     }
 }
