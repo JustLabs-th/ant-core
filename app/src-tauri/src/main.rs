@@ -33,6 +33,8 @@ fn main() {
             changes::git_changes,
             settings_ui::settings_get,
             settings_ui::settings_put,
+            settings_ui::rules_read,
+            settings_ui::rules_save,
             settings_ui::settings_test,
             settings_ui::provider_save,
             settings_ui::provider_remove,

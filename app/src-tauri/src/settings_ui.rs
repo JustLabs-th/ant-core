@@ -455,9 +455,170 @@ fn explain(e: &ant_core::LlmError) -> String {
     }
 }
 
+/// The user's permission rules, start mode and hooks, as written in their settings file.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesSettings {
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    deny: Vec<String>,
+    /// `default`, `accept-edits` or `plan`.
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    pre_tool: Vec<HookView>,
+    #[serde(default)]
+    post_tool: Vec<HookView>,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookView {
+    /// Tool-name regex; empty matches every tool.
+    #[serde(default)]
+    matcher: String,
+    command: String,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn hooks_of(v: Option<&Value>) -> Vec<HookView> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|h| HookView {
+                    matcher: h.get("matcher").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    command: h.get("command").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    timeout_secs: h.get("timeout_secs").and_then(Value::as_u64),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn rules_from(map: &Map<String, Value>) -> RulesSettings {
+    let perms = map.get("permissions");
+    let hooks = map.get("hooks");
+    RulesSettings {
+        allow: strings(perms.and_then(|p| p.get("allow"))),
+        deny: strings(perms.and_then(|p| p.get("deny"))),
+        mode: map.get("mode").and_then(Value::as_str).unwrap_or("default").to_owned(),
+        pre_tool: hooks_of(hooks.and_then(|h| h.get("pre_tool"))),
+        post_tool: hooks_of(hooks.and_then(|h| h.get("post_tool"))),
+    }
+}
+
+/// Puts the rules into the file's JSON, leaving every other setting as it is.
+fn apply_rules(map: &mut Map<String, Value>, input: &RulesSettings) -> Result<(), String> {
+    let clean = |list: &[String]| -> Vec<String> {
+        list.iter().map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()).collect()
+    };
+    let (allow, deny) = (clean(&input.allow), clean(&input.deny));
+    if allow.is_empty() && deny.is_empty() {
+        map.remove("permissions");
+    } else {
+        map.insert("permissions".into(), json!({ "allow": allow, "deny": deny }));
+    }
+    match input.mode.as_str() {
+        "" | "default" => {
+            map.remove("mode");
+        }
+        m if ant_core::policy::PermissionMode::parse(m).is_some() => {
+            map.insert("mode".into(), json!(m));
+        }
+        m => return Err(format!("unknown permission mode `{m}`")),
+    }
+    let hooks = |list: &[HookView]| -> Vec<Value> {
+        list.iter()
+            .filter(|h| !h.command.trim().is_empty())
+            .map(|h| {
+                let mut o = Map::new();
+                if !h.matcher.trim().is_empty() {
+                    o.insert("matcher".into(), json!(h.matcher.trim()));
+                }
+                o.insert("command".into(), json!(h.command.trim()));
+                if let Some(t) = h.timeout_secs {
+                    o.insert("timeout_secs".into(), json!(t));
+                }
+                Value::Object(o)
+            })
+            .collect()
+    };
+    let (pre, post) = (hooks(&input.pre_tool), hooks(&input.post_tool));
+    let mut h = Map::new();
+    if !pre.is_empty() {
+        h.insert("pre_tool".into(), Value::Array(pre));
+    }
+    if !post.is_empty() {
+        h.insert("post_tool".into(), Value::Array(post));
+    }
+    if h.is_empty() {
+        map.remove("hooks");
+    } else {
+        map.insert("hooks".into(), Value::Object(h));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn rules_read() -> Result<RulesSettings, String> {
+    Ok(rules_from(&read_raw(&settings_path()?)?))
+}
+
+/// Saves the rules; refused (with the reason) if ant could not load them, e.g. a bad rule or regex.
+#[tauri::command]
+pub fn rules_save(input: RulesSettings) -> Result<(), String> {
+    let path = settings_path()?;
+    let mut map = read_raw(&path)?;
+    apply_rules(&mut map, &input)?;
+    write_checked(&path, &map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_round_trip_and_bad_rules_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"model":"m","permissions":{"allow":["shell(cargo *)"]}}"#).unwrap();
+        let mut map = read_raw(&path).unwrap();
+        let input = RulesSettings {
+            allow: vec!["shell(cargo *)".into(), "  ".into()],
+            deny: vec!["write(.env)".into()],
+            mode: "accept-edits".into(),
+            pre_tool: vec![],
+            post_tool: vec![HookView { matcher: "write_file".into(), command: "cargo fmt".into(), timeout_secs: None }],
+        };
+        apply_rules(&mut map, &input).unwrap();
+        write_checked(&path, &map).unwrap();
+        let back = rules_from(&read_raw(&path).unwrap());
+        assert_eq!(back.allow, ["shell(cargo *)"]);
+        assert_eq!(back.deny, ["write(.env)"]);
+        assert_eq!(back.mode, "accept-edits");
+        assert_eq!(back.post_tool[0].command, "cargo fmt");
+        assert_eq!(read_raw(&path).unwrap()["model"], "m", "other settings are kept");
+
+        let mut map = read_raw(&path).unwrap();
+        apply_rules(&mut map, &RulesSettings { allow: vec!["nonsense".into()], ..Default::default() }).unwrap();
+        assert!(write_checked(&path, &map).unwrap_err().contains("would not load"));
+        let mut map = read_raw(&path).unwrap();
+        let bad_hook = RulesSettings {
+            pre_tool: vec![HookView { matcher: "(".into(), command: "x".into(), timeout_secs: None }],
+            ..Default::default()
+        };
+        apply_rules(&mut map, &bad_hook).unwrap();
+        assert!(write_checked(&path, &map).is_err(), "a bad matcher regex is refused");
+        assert_eq!(rules_from(&read_raw(&path).unwrap()).deny, ["write(.env)"], "the file is unchanged");
+    }
 
     #[test]
     fn saving_keeps_unrelated_settings_and_refuses_broken_ones() {

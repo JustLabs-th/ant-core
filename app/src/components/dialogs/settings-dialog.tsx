@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
-import { Cpu, Info, Monitor, Moon, Palette, Search, Sun, type LucideIcon } from 'lucide-react';
+import { Cpu, Info, Monitor, Moon, Palette, Search, ShieldCheck, Sun, Webhook, type LucideIcon } from 'lucide-react';
 import { ModelSettingsPanel } from '@/components/dialogs/model-settings';
+import { HooksSettingsPanel, PermissionsSettingsPanel } from '@/components/dialogs/rules-settings';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -48,6 +49,18 @@ const sections: Section[] = [
     label: 'Model & API',
     icon: Cpu,
     render: ({ onEngineChanged }) => <ModelSettingsPanel onSaved={onEngineChanged} />,
+  },
+  {
+    id: 'permissions',
+    label: 'Permissions',
+    icon: ShieldCheck,
+    render: () => <PermissionsSettingsPanel />,
+  },
+  {
+    id: 'hooks',
+    label: 'Hooks',
+    icon: Webhook,
+    render: () => <HooksSettingsPanel />,
   },
   {
     id: 'appearance',
