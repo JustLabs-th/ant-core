@@ -19,6 +19,17 @@ interface PromptInputProps {
   commands?: SlashCommand[];
 }
 
+/** A small preview of an attached image. */
+function Thumb({ file }: { file: File }) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    const u = URL.createObjectURL(file);
+    setUrl(u);
+    return () => URL.revokeObjectURL(u);
+  }, [file]);
+  return url ? <img src={url} alt="" className="size-8 shrink-0 rounded object-cover" /> : null;
+}
+
 const KIND: Record<SlashCommand['kind'], string> = { app: 'app', command: 'command', skill: 'skill' };
 
 export function PromptInput({
@@ -176,7 +187,7 @@ export function PromptInput({
                 key={`${file.name}-${index}`}
                 className="flex max-w-48 items-center gap-1.5 rounded-lg border bg-muted/50 py-1 pr-1 pl-2 text-xs text-foreground"
               >
-                <FileIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                {file.type.startsWith('image/') ? <Thumb file={file} /> : <FileIcon className="size-3.5 shrink-0" aria-hidden="true" />}
                 <span className="truncate">{file.name}</span>
                 <button
                   type="button"

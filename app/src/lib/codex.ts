@@ -169,7 +169,8 @@ function renderTurns(turns: Turn[]): Message[] {
       const content = item.content || [];
       return {
         id: item.id, role: 'user', text: content.find(input => input.type === 'text')?.text || '',
-        files: content.slice(1).map(input => input.type === 'text' ? input.text?.match(/^Attached file: (.+)\n/)?.[1] : 'Image').filter((name): name is string => !!name),
+        files: content.slice(1).map(input => input.type === 'text' ? input.text?.match(/^Attached file: (.+)\n/)?.[1] : input.url ? undefined : 'Image').filter((name): name is string => !!name),
+        images: content.filter(input => input.type === 'image' && input.url).map(input => input.url!),
       };
     });
     const reasoning = turn.items.filter(item => item.type === 'reasoning');

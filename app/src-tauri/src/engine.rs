@@ -755,8 +755,8 @@ fn history_turns(messages: &[Message]) -> Value {
             let mut content = vec![json!({"type": "text", "text": parts.next().unwrap_or("")})];
             content.extend(parts.map(|f| json!({"type": "text", "text": format!("Attached file: {f}")})));
             for b in &m.content {
-                if matches!(b, ContentBlock::Image { .. }) {
-                    content.push(json!({"type": "image"}));
+                if let ContentBlock::Image { source } = b {
+                    content.push(json!({"type": "image", "url": format!("data:{};base64,{}", source.media_type, source.data)}));
                 }
             }
             items.push(json!({"id": format!("u{n}"), "type": "userMessage", "content": content}));
@@ -906,13 +906,14 @@ async fn start_turn(app: &AppHandle, c: &Arc<Connection>, params: &Value) -> Res
     let started = now_secs();
     let (tid, uid) = (thread_id.clone(), turn_id.clone());
     emit(&app, c.id, "turn/started", json!({"threadId": tid, "turn": {"id": uid, "status": "inProgress", "items": [], "startedAt": started}}));
-    // Images are shown as a marker, not their data, to keep the event small.
+    // Images go back with their data so the chat can show them (they are
+    // already scaled down to 2048px by the app).
     let shown: Vec<Value> = shown_input
         .as_array()
         .map(|items| {
             items
                 .iter()
-                .map(|i| if i["type"] == "image" { json!({"type": "image"}) } else { i.clone() })
+                .cloned()
                 .collect()
         })
         .unwrap_or_default();

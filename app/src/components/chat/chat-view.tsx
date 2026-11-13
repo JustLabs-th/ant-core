@@ -25,6 +25,8 @@ export interface Message {
   role: 'user' | 'assistant';
   text: string;
   files: string[];
+  /** Images attached to a user message, as data URLs. */
+  images?: string[];
   /** Work an assistant message did before answering. */
   reasoning?: ReasoningData;
   plan?: PlanData;
@@ -252,6 +254,15 @@ export function ChatView({
                     {message.errors?.map((stack, index) => (
                       <StackTrace key={index} stack={stack} defaultOpen />
                     ))}
+                    {message.images && message.images.length > 0 && (
+                      <div className="mb-2 flex flex-wrap gap-1.5">
+                        {message.images.map((url, index) => (
+                          <a key={index} href={url} target="_blank" rel="noreferrer" aria-label={`Image ${index + 1}`}>
+                            <img src={url} alt="" className="max-h-48 max-w-64 rounded-lg border object-contain" />
+                          </a>
+                        ))}
+                      </div>
+                    )}
                     {message.files.length > 0 && (
                       <div className="mb-2 flex flex-wrap gap-1.5">
                         {message.files.map((name, index) => (
