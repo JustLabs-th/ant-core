@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/compone
 import { Input } from '@/components/ui/input';
 import type { ThemeMode } from '@/hooks/use-theme';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { checkForUpdate, installUpdate, useUpdate } from '@/lib/updates';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -22,6 +23,31 @@ interface SettingsDialogProps {
   projectPath?: string;
   /** Puts text in the chat input (and closes Settings). */
   onDraft?: (text: string) => void;
+}
+
+function UpdateControl() {
+  const update = useUpdate();
+  if (update.status === 'available') {
+    return (
+      <Button size="sm" onClick={() => void installUpdate()}>
+        Install {update.update.version} and restart
+      </Button>
+    );
+  }
+  const note =
+    update.status === 'checking' ? 'Checking…'
+    : update.status === 'installing' ? 'Installing…'
+    : update.status === 'none' ? 'Up to date'
+    : update.status === 'error' ? update.message
+    : '';
+  return (
+    <div className="flex min-w-0 items-center gap-3">
+      {note && <span className={`min-w-0 truncate text-sm ${update.status === 'error' ? 'text-destructive' : 'text-muted-foreground'}`} title={note}>{note}</span>}
+      <Button size="sm" variant="outline" disabled={update.status === 'checking' || update.status === 'installing'} onClick={() => void checkForUpdate()}>
+        Check for updates
+      </Button>
+    </div>
+  );
 }
 
 function SettingRow({ label, description, children }: { label: string; description?: string; children: ReactNode }) {
@@ -110,6 +136,9 @@ const sections: Section[] = [
       <>
         <SettingRow label="Version" description="เวอร์ชันของ ant">
           <span className="text-sm text-muted-foreground">{__APP_VERSION__}</span>
+        </SettingRow>
+        <SettingRow label="Updates" description="ตรวจหาเวอร์ชันใหม่ของ Ant Code">
+          <UpdateControl />
         </SettingRow>
         <SettingRow label="ant engine" description="เวอร์ชันของ engine">
           <span className="text-sm text-muted-foreground">{engineVersion || '—'}</span>

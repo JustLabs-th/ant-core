@@ -29,6 +29,35 @@ import { usePageHistory } from '@/hooks/use-page-history';
 import { usePanels } from '@/hooks/use-panels';
 import { useProjects } from '@/hooks/use-projects';
 import { useSearchShortcut } from '@/hooks/use-search-shortcut';
+import { checkForUpdate, installUpdate, useUpdate } from '@/lib/updates';
+
+/** Checks for a new version a little after start; offers it in a small card until dismissed. */
+function UpdateNotice() {
+  const update = useUpdate();
+  const [dismissed, setDismissed] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => void checkForUpdate(true), 5000);
+    return () => clearTimeout(timer);
+  }, []);
+  if (dismissed || (update.status !== 'available' && update.status !== 'installing')) return null;
+  return (
+    <div role="status" className="fixed right-4 bottom-4 z-50 flex items-center gap-3 rounded-xl border bg-popover px-4 py-3 text-sm text-popover-foreground shadow-lg">
+      <span>
+        {update.status === 'available' ? `Ant Code ${update.update.version} is available` : 'Installing the update…'}
+      </span>
+      {update.status === 'available' && (
+        <>
+          <button type="button" onClick={() => void installUpdate()} className="rounded-md bg-primary px-3 py-1 text-primary-foreground hover:bg-primary/90">
+            Install and restart
+          </button>
+          <button type="button" onClick={() => setDismissed(true)} className="text-muted-foreground hover:text-foreground">
+            Later
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
 
 function connectionLabel(status: string) {
   if (status === 'ready') return 'ant connected · workspace access · approvals on request';
@@ -300,6 +329,7 @@ export function App() {
 
   return (
     <TooltipProvider>
+      <UpdateNotice />
       <SidebarProvider className="h-svh min-h-0 flex-col overflow-hidden">
         <AppBar
           onNewProject={() => setNewProjectOpen(true)}

@@ -10,6 +10,7 @@ mod job;
 mod learning;
 mod settings_ui;
 mod skills;
+mod updater;
 
 use tauri::Manager;
 
@@ -24,7 +25,10 @@ fn main() {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
+            updater::update_check,
+            updater::update_install,
             engine::codex_connect,
             engine::codex_request,
             engine::codex_respond,
