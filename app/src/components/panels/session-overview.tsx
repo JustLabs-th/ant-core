@@ -1,20 +1,13 @@
-import { useState, type ReactNode } from 'react';
-import { CheckIcon, ChevronRightIcon, FileTextIcon, FolderIcon, FolderOpenIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { BrainIcon, CheckIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
 import type { SandboxRunData } from '@/components/chat/sandbox-run';
 import type { Project } from '@/components/dialogs/new-project-dialog';
-import { invoke } from '@tauri-apps/api/core';
-import { Button } from '@/components/ui/button';
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { formatTokens } from '@/components/chat/turn-activity';
 import { useChanges } from '@/lib/changes';
+import { Markdown } from '@/components/chat/markdown';
 import { codex, useCodex, type ThreadUsage } from '@/lib/codex';
 import { ScrollArea } from '@/components/ui/scroll-area';
 
-/** Files ant can open from the Outputs list (the same documents the backend allows). */
-const OPENABLE = new Set(['html', 'htm', 'pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'txt', 'md', 'csv', 'json', 'xlsx', 'xls', 'docx', 'doc', 'pptx', 'ppt']);
-const MAX_OUTPUTS = 30;
-
-const fileExtension = (name: string) => name.split('.').pop()?.toLowerCase() ?? '';
 
 /** The Context box of a chat: reads what the engine reported and lets the person compact the chat. */
 function ContextBox({ threadId, running }: { threadId: string | null; running: boolean }) {
@@ -110,110 +103,38 @@ export function ContextView({ usage, running, compacting, onCompact }: { usage?:
   );
 }
 
-/** The files the chat created or changed in the project folder; the ones that are documents open on click. */
-function OutputsBox({ names, created, folder }: { names: string[]; created: Set<string>; folder?: string }) {
-  if (names.length === 0) {
-    return (
-      <Section title="Outputs">
+
+/** What the model has been thinking in the latest turn, streamed as it comes in. */
+function ThoughtsBox({ threadId }: { threadId: string | null }) {
+  const engine = useCodex();
+  const messages = threadId ? (engine.messages[threadId] ?? []) : [];
+  const last = [...messages].reverse().find(message => message.role === 'assistant');
+  const thoughts = (last?.segments ?? []).flatMap(s => (s.kind === 'thinking' && (s.text || s.running) ? [s] : []));
+  const thinking = !!last?.running && thoughts.some(t => t.running);
+  const end = useRef<HTMLDivElement>(null);
+  const latest = thoughts.at(-1)?.text.length ?? 0;
+  useEffect(() => {
+    // Braces matter: newer WebView2 returns a Promise from scrollIntoView, which React would take for a cleanup.
+    end.current?.scrollIntoView({ block: 'nearest' });
+  }, [thoughts.length, latest]);
+  return (
+    <Section title={thinking ? 'Thinking…' : `Thoughts${thoughts.length ? ` · ${thoughts.length}` : ''}`}>
+      {thoughts.length === 0 ? (
         <p className="flex items-center gap-2 text-sm text-muted-foreground">
-          <FileTextIcon className="size-4 shrink-0" aria-hidden="true" />
-          No files created in this session yet
+          <BrainIcon className="size-4 shrink-0" aria-hidden="true" />
+          No thoughts in this turn yet
         </p>
-      </Section>
-    );
-  }
-  const open = (name: string) => {
-    if (!folder) return;
-    void invoke('open_local_file', { path: `${folder.replace(/[\\/]+$/, '')}/${name}` }).catch(error => codex.report(error));
-  };
-  return (
-    <Section title={`Outputs · ${names.length}`}>
-      <TreeLevel node={buildTree(names.slice(0, MAX_OUTPUTS))} created={created} onOpen={folder ? open : undefined} />
-      {names.length > MAX_OUTPUTS && <p className="text-xs text-muted-foreground">+{names.length - MAX_OUTPUTS} more files</p>}
-    </Section>
-  );
-}
-
-interface TreeNode {
-  dirs: Map<string, TreeNode>;
-  /** File name -> its path from the project folder. */
-  files: Map<string, string>;
-}
-
-function buildTree(paths: string[]): TreeNode {
-  const root: TreeNode = { dirs: new Map(), files: new Map() };
-  for (const path of paths) {
-    const parts = path.split(/[\\/]+/).filter(Boolean);
-    let node = root;
-    for (const part of parts.slice(0, -1)) {
-      if (!node.dirs.has(part)) node.dirs.set(part, { dirs: new Map(), files: new Map() });
-      node = node.dirs.get(part)!;
-    }
-    node.files.set(parts.at(-1) ?? path, path);
-  }
-  return root;
-}
-
-/** A folder holding only one folder shows as one row, like `src/ragflow_mcp`. */
-function squash(name: string, node: TreeNode): [string, TreeNode] {
-  while (node.files.size === 0 && node.dirs.size === 1) {
-    const [child, next] = [...node.dirs][0];
-    name = `${name}/${child}`;
-    node = next;
-  }
-  return [name, node];
-}
-
-const byName = (a: [string, unknown], b: [string, unknown]) => a[0].localeCompare(b[0]);
-
-// The shadcn file-tree pattern: folders are a Collapsible with a ghost Button trigger, files are ghost Buttons.
-const TREE_ROW = 'h-7 w-full min-w-0 justify-start gap-1.5 px-1.5 font-normal';
-
-function TreeLevel({ node, created, onOpen }: { node: TreeNode; created: Set<string>; onOpen?: (path: string) => void }) {
-  return (
-    <>
-      {[...node.dirs].sort(byName).map(([raw, child]) => {
-        const [name, inner] = squash(raw, child);
-        return <TreeFolder key={raw} name={name} node={inner} created={created} onOpen={onOpen} />;
-      })}
-      {[...node.files].sort(byName).map(([name, path]) => {
-        const openable = Boolean(onOpen) && OPENABLE.has(fileExtension(name));
-        const tone = created.has(path) ? NEW_FILE : '';
-        return (
-          <Button
-            key={path}
-            type="button"
-            variant="ghost"
-            size="sm"
-            title={path}
-            disabled={!openable}
-            onClick={() => onOpen?.(path)}
-            className={`${TREE_ROW} pl-[26px] disabled:opacity-100 ${tone}`}
-          >
-            <FileTextIcon aria-hidden="true" className={tone || 'text-muted-foreground'} />
-            <span className="min-w-0 truncate">{name}</span>
-          </Button>
-        );
-      })}
-    </>
-  );
-}
-
-function TreeFolder({ name, node, created, onOpen }: { name: string; node: TreeNode; created: Set<string>; onOpen?: (path: string) => void }) {
-  return (
-    <Collapsible defaultOpen>
-      <CollapsibleTrigger render={<Button type="button" variant="ghost" size="sm" className={`group/folder ${TREE_ROW} aria-expanded:bg-transparent aria-expanded:hover:bg-muted dark:aria-expanded:hover:bg-muted/50`} />}>
-        <ChevronRightIcon aria-hidden="true" className="text-muted-foreground transition-transform group-data-[panel-open]/folder:rotate-90" />
-        <FolderIcon aria-hidden="true" className="text-muted-foreground group-data-[panel-open]/folder:hidden" />
-        <FolderOpenIcon aria-hidden="true" className="hidden text-muted-foreground group-data-[panel-open]/folder:block" />
-        <span className="min-w-0 truncate">{name}</span>
-      </CollapsibleTrigger>
-      <CollapsibleContent>
-        <div className="ml-[13px] flex flex-col border-l pl-1">
-          <TreeLevel node={node} created={created} onOpen={onOpen} />
+      ) : (
+        <div className="flex max-h-96 flex-col gap-2 overflow-y-auto text-xs text-muted-foreground">
+          {thoughts.map(t => (
+            <div key={t.id} className="border-l pl-2">
+              {t.text ? <Markdown>{t.text}</Markdown> : <span className="animate-pulse">…</span>}
+            </div>
+          ))}
+          <div ref={end} />
         </div>
-      </CollapsibleContent>
-    </Collapsible>
+      )}
+    </Section>
   );
 }
 
@@ -226,8 +147,6 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-/** New files show in green, like added lines. */
-const NEW_FILE = 'text-green-600 dark:text-green-400';
 
 function Row({ icon: Icon, children, trailing, tone }: { icon: LucideIcon; children: ReactNode; trailing?: ReactNode; tone?: string }) {
   return (
@@ -284,8 +203,6 @@ export function SessionOverview({
   const reported = countChanges(files);
   const added = folder.files ? folder.added : reported.added;
   const removed = folder.files ? folder.removed : reported.removed;
-  // The files of the folder first; the edits the chat reported when the folder cannot be read (browser preview).
-  const outputs = folder.names.length ? folder.names : [...new Set(files.map(file => file.path))];
   const running = runs.filter(run => run.state === 'running');
   const finished = runs.length - running.length;
 
@@ -305,7 +222,7 @@ export function SessionOverview({
 
       <ContextBox threadId={threadId} running={chatRunning} />
 
-      <OutputsBox names={outputs} created={new Set(folder.created)} folder={project?.path || undefined} />
+      <ThoughtsBox threadId={threadId} />
 
       <Section title="Changes">
         <span className="text-sm">

@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { copyText } from '@/lib/clipboard';
-import { CheckIcon, CopyIcon, FileIcon, Undo2 } from 'lucide-react';
+import { CheckIcon, ChevronRightIcon, CopyIcon, FileIcon, Undo2 } from 'lucide-react';
 import { ChainOfThought, type ChainStep } from '@/components/chat/chain-of-thought';
 import { type ConfirmationRequest } from '@/components/chat/confirmation';
 import { ConfirmationQueue } from '@/components/chat/confirmation-queue';
 import { Plan, type PlanData } from '@/components/chat/plan';
 import { Markdown } from '@/components/chat/markdown';
 import { PromptInput } from '@/components/chat/prompt-input';
-import { Reasoning, type ReasoningData } from '@/components/chat/reasoning';
+import { type ReasoningData } from '@/components/chat/reasoning';
 import { type SandboxRunData } from '@/components/chat/sandbox-run';
 import { Sources, type Source } from '@/components/chat/sources';
 import { StackTrace } from '@/components/chat/stack-trace';
-import { ActivityLine, TurnSummary } from '@/components/chat/turn-activity';
+import { ActivityLine, TurnSummary, words } from '@/components/chat/turn-activity';
 import { LiveLine, WorkGroup, type Segment } from '@/components/chat/work-log';
 import type { TokenBreakdown, Decision, SlashCommand } from '@/lib/codex';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -104,6 +104,41 @@ function CopyMessageButton({ text }: { text: string }) {
         <CopyIcon className="size-3.5" aria-hidden="true" />
       )}
     </button>
+  );
+}
+
+/**
+ * An answer without the clutter: thoughts are left out (they stream in the side panel). While the turn
+ * runs, its text and steps show as they happen; once it is done, everything before the final reply
+ * folds into one "Worked for …" line.
+ */
+function TurnBody({ segments, running, elapsedMs }: { segments: Segment[]; running: boolean; elapsedMs?: number }) {
+  const [open, setOpen] = useState(false);
+  const shown = segments.filter(s => s.kind !== 'thinking');
+  const render = (s: Segment) =>
+    s.kind === 'text' ? <Markdown key={s.id}>{s.text}</Markdown> : s.kind === 'work' ? <WorkGroup key={s.id} steps={s.steps} /> : null;
+  if (running) return <>{shown.map(render)}</>;
+  const lastText = shown.map(s => s.kind).lastIndexOf('text');
+  const final = lastText >= 0 ? shown.slice(lastText) : [];
+  const before = lastText >= 0 ? shown.slice(0, lastText) : shown;
+  return (
+    <>
+      {before.length > 0 && (
+        <div className="flex min-w-0 flex-col gap-2 text-sm text-muted-foreground">
+          <button
+            type="button"
+            onClick={() => setOpen(value => !value)}
+            aria-expanded={open}
+            className="flex w-fit items-center gap-1 py-0.5 hover:text-foreground"
+          >
+            {elapsedMs !== undefined ? `Worked for ${words(elapsedMs)}` : 'Worked'}
+            <ChevronRightIcon className={`size-3.5 transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden="true" />
+          </button>
+          {open && <div className="ml-1 flex flex-col gap-2 border-l pl-3">{before.map(render)}</div>}
+        </div>
+      )}
+      {final.map(render)}
+    </>
   );
 }
 
@@ -201,15 +236,7 @@ export function ChatView({
                     {message.role === 'assistant' && message.segments ? (
                       <>
                         {message.plan && <Plan plan={message.plan} />}
-                        {message.segments.map(segment =>
-                          segment.kind === 'thinking' && segment.running && message.running ? null : segment.kind === 'text' ? (
-                            <Markdown key={segment.id}>{segment.text}</Markdown>
-                          ) : segment.kind === 'thinking' ? (
-                            <Reasoning key={segment.id} reasoning={{ text: segment.text, running: segment.running }} />
-                          ) : (
-                            <WorkGroup key={segment.id} steps={segment.steps} />
-                          ),
-                        )}
+                        <TurnBody segments={message.segments} running={!!message.running} elapsedMs={message.elapsedMs} />
                         {message.running && (
                           <LiveLine
                             text={message.live || message.activity || 'Working'}
@@ -248,7 +275,6 @@ export function ChatView({
                         tokens={message.tokens}
                       />
                     )}
-                    {message.reasoning && <Reasoning reasoning={message.reasoning} />}
                     {message.plan && <Plan plan={message.plan} />}
                     {message.steps && message.steps.length > 0 && <ChainOfThought steps={message.steps} />}
                     {message.errors?.map((stack, index) => (
