@@ -15,14 +15,17 @@ interface RightPanelProps {
   /** The open chat, so the overview can show what it changed. */
   threadId?: string | null;
   running?: boolean;
+  /** Width in pixels (the person can drag it). */
+  width?: number;
 }
 
 /** The side of the chat: the session overview, replaced by the preview while one is open. */
-export function RightPanel({ preview, onClose, project, runs, threadId, running }: RightPanelProps) {
+export function RightPanel({ preview, onClose, project, runs, threadId, running, width = 320 }: RightPanelProps) {
   return (
     <aside
       aria-label={preview ? 'Preview' : 'Session overview'}
-      className="flex w-80 shrink-0 flex-col border-l bg-background"
+      style={{ width }}
+      className="flex shrink-0 flex-col border-l bg-background"
     >
       {preview && (
         <div className="flex h-9 items-center justify-between border-b px-3">

@@ -46,6 +46,16 @@ pub fn lesson_remove(path: String, lesson: String) -> Result<(), String> {
     lessons::remove(&path, &lesson).map(|_| ())
 }
 
+/// Rewrites one lesson. Only lessons files can be changed this way.
+#[tauri::command]
+pub fn lesson_update(path: String, old: String, new: String) -> Result<(), String> {
+    let path = PathBuf::from(path);
+    if !lessons::is_lessons_file(&path) {
+        return Err(format!("{} is not a lessons file", path.display()));
+    }
+    lessons::replace(&path, &old, &new)
+}
+
 /// Work that repeated in this project, best first.
 #[tauri::command]
 pub async fn skill_suggestions(project: String) -> Result<Vec<Suggestion>, String> {

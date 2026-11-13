@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { BrainIcon, CheckIcon, PlusIcon, SparklesIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
+import { BrainIcon, CheckIcon, GraduationCapIcon, PlusIcon, SparklesIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
 import type { SandboxRunData } from '@/components/chat/sandbox-run';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { formatTokens } from '@/components/chat/turn-activity';
@@ -7,6 +7,8 @@ import { useChanges } from '@/lib/changes';
 import { Markdown } from '@/components/chat/markdown';
 import { codex, useCodex, type SlashCommand, type ThreadUsage } from '@/lib/codex';
 import { SaveSkillDialog } from '@/components/dialogs/save-skill-dialog';
+import { EditTextDialog } from '@/components/dialogs/edit-text-dialog';
+import { invoke } from '@tauri-apps/api/core';
 import { ScrollArea } from '@/components/ui/scroll-area';
 
 
@@ -141,13 +143,80 @@ function ThoughtsBox({ threadId }: { threadId: string | null }) {
   );
 }
 
+interface SkillText { name: string; path: string; content: string; editable: boolean }
+interface LessonFile { path: string; items: string[] }
+
+/** A clickable row in the side panel's lists. */
+const ITEM_ROW = 'flex w-full min-w-0 gap-2 rounded px-1 -mx-1 py-0.5 text-left text-sm hover:bg-muted';
+
+/** The lessons every session in this project reads: this project's and this computer's. Click one to edit it. */
+function LessonsBox({ project, running }: { project: Project | null; running: boolean }) {
+  const [files, setFiles] = useState<{ project?: LessonFile | null; machine?: LessonFile } | null>(null);
+  const [version, setVersion] = useState(0);
+  const [editing, setEditing] = useState<{ path: string; lesson: string; scope: string } | null>(null);
+  const path = project?.path || '';
+  useEffect(() => {
+    let live = true;
+    invoke<{ project: LessonFile | null; machine: LessonFile }>('lessons_list', { project: path || null }).then(
+      view => live && setFiles(view),
+      () => live && setFiles(null),
+    );
+    return () => {
+      live = false;
+    };
+    // A turn may save a lesson: read again when it ends.
+  }, [path, version, running]);
+  const rows = [
+    ...(files?.project?.items ?? []).map(lesson => ({ lesson, scope: 'project', path: files!.project!.path })),
+    ...(files?.machine?.items ?? []).map(lesson => ({ lesson, scope: 'เครื่องนี้', path: files!.machine!.path })),
+  ];
+  return (
+    <Section title={`Lessons${rows.length ? ` · ${rows.length}` : ''}`}>
+      {rows.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No lessons yet</p>
+      ) : (
+        <ul className="flex flex-col">
+          {rows.map(row => (
+            <li key={`${row.path}:${row.lesson}`}>
+              <button type="button" onClick={() => setEditing(row)} className={ITEM_ROW} title={row.lesson}>
+                <GraduationCapIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <span className="line-clamp-2 min-w-0 flex-1 text-xs">{row.lesson}</span>
+                <span className="shrink-0 text-[10px] text-muted-foreground">{row.scope}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {editing && (
+        <EditTextDialog
+          title="Edit lesson"
+          description={`${editing.scope} · ${editing.path}`}
+          initial={editing.lesson}
+          rows={4}
+          onSave={text => invoke('lesson_update', { path: editing.path, old: editing.lesson, new: text.replace(/\s*\n\s*/g, ' ') }).then(() => setVersion(v => v + 1))}
+          onDelete={() => invoke('lesson_remove', { path: editing.path, lesson: editing.lesson }).then(() => setVersion(v => v + 1))}
+          onClose={() => setEditing(null)}
+        />
+      )}
+    </Section>
+  );
+}
+
 /** The skills this project can use (its own, the user's, and shared .claude / .agents ones), with a way to add one. */
 function SkillsBox({ project }: { project: Project | null }) {
   const engine = useCodex();
   const [skills, setSkills] = useState<SlashCommand[]>([]);
   const [adding, setAdding] = useState(false);
   const [version, setVersion] = useState(0);
+  const [editing, setEditing] = useState<SkillText | null>(null);
   const path = project?.path || '';
+  async function openSkill(name: string) {
+    try {
+      setEditing(await invoke<SkillText>('skill_read', { project: path, name }));
+    } catch (error) {
+      codex.report(error);
+    }
+  }
   useEffect(() => {
     if (!path || engine.status !== 'ready') {
       setSkills([]);
@@ -169,10 +238,17 @@ function SkillsBox({ project }: { project: Project | null }) {
       ) : (
         <ul className="flex flex-col">
           {skills.map(skill => (
-            <li key={skill.name} className="flex min-w-0 items-baseline gap-2 py-0.5 text-sm" title={skill.description}>
-              <SparklesIcon className="size-3.5 shrink-0 self-center text-muted-foreground" aria-hidden="true" />
-              <span className="shrink-0 font-mono">/{skill.name}</span>
-              <span className="min-w-0 truncate text-xs text-muted-foreground">{skill.description}</span>
+            <li key={skill.name}>
+              <button
+                type="button"
+                onClick={() => void openSkill(skill.name)}
+                className={`${ITEM_ROW} items-baseline`}
+                title={skill.description}
+              >
+                <SparklesIcon className="size-3.5 shrink-0 self-center text-muted-foreground" aria-hidden="true" />
+                <span className="shrink-0 font-mono">/{skill.name}</span>
+                <span className="min-w-0 truncate text-xs text-muted-foreground">{skill.description}</span>
+              </button>
             </li>
           ))}
         </ul>
@@ -198,6 +274,18 @@ function SkillsBox({ project }: { project: Project | null }) {
             setAdding(false);
             setVersion(v => v + 1);
           }}
+        />
+      )}
+      {editing && (
+        <EditTextDialog
+          title={`/${editing.name}`}
+          description={editing.editable ? editing.path : `${editing.path} · อ่านอย่างเดียว`}
+          initial={editing.content}
+          readOnly={!editing.editable}
+          rows={18}
+          mono
+          onSave={text => invoke('skill_write', { project: path, name: editing.name, content: text }).then(() => setVersion(v => v + 1))}
+          onClose={() => setEditing(null)}
         />
       )}
     </Section>
@@ -298,6 +386,8 @@ export function SessionOverview({
       </Section>
 
       <SkillsBox project={project} />
+
+      <LessonsBox project={project} running={chatRunning} />
 
       <Section title="Background tasks">
         {runs.length === 0 && <p className="text-sm text-muted-foreground">ยังไม่มีงานที่รัน</p>}

@@ -22,7 +22,8 @@ import { useEngineVersion } from '@/hooks/use-engine-version';
 import { useTheme } from '@/hooks/use-theme';
 import { RightPanel } from '@/components/panels/right-panel';
 import { TerminalPanel } from '@/components/panels/terminal-panel';
-import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar';
+import { SidebarInset, SidebarProvider, useSidebar } from '@/components/ui/sidebar';
+import { ResizeHandle, usePanelWidth } from '@/components/layout/resize-handle';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useModelChoice } from '@/hooks/use-model-choice';
 import { usePageHistory } from '@/hooks/use-page-history';
@@ -30,6 +31,13 @@ import { usePanels } from '@/hooks/use-panels';
 import { useProjects } from '@/hooks/use-projects';
 import { useSearchShortcut } from '@/hooks/use-search-shortcut';
 import { checkForUpdate, installUpdate, useUpdate } from '@/lib/updates';
+
+/** The left sidebar's drag edge, hidden while the sidebar is collapsed. */
+function LeftResize(props: { width: number; onResize: (w: number) => void; initial: number }) {
+  const { state, isMobile } = useSidebar();
+  if (state === 'collapsed' || isMobile) return null;
+  return <ResizeHandle {...props} edge="right" label="Resize sidebar" />;
+}
 
 /** Checks for a new version a little after start; offers it in a small card until dismissed. */
 function UpdateNotice() {
@@ -326,11 +334,13 @@ export function App() {
   const reconnect = () => {
     void codex.connect().catch(codex.report);
   };
+  const [leftWidth, setLeftWidth, leftInitial] = usePanelWidth('ant.width.left.v1', 256, 200, 480);
+  const [rightWidth, setRightWidth, rightInitial] = usePanelWidth('ant.width.right.v1', 320, 260, 640);
 
   return (
     <TooltipProvider>
       <UpdateNotice />
-      <SidebarProvider className="h-svh min-h-0 flex-col overflow-hidden">
+      <SidebarProvider className="h-svh min-h-0 flex-col overflow-hidden" style={{ '--sidebar-width': `${leftWidth}px` } as React.CSSProperties}>
         <AppBar
           onNewProject={() => setNewProjectOpen(true)}
           canCreateSession={activeProject !== null && engine.status === 'ready' && !needsSignIn}
@@ -375,6 +385,7 @@ export function App() {
             onRenameProject={project => setPendingRename({ kind: 'project', project })}
             onRenameSession={(session, project) => setPendingRename({ kind: 'session', session, project })}
           />
+          <LeftResize width={leftWidth} onResize={setLeftWidth} initial={leftInitial} />
           <SidebarInset className="min-h-0 min-w-0">
             {!activeProject && engine.error && (
               <div role="alert" className="border-b px-5 py-3 text-sm text-destructive">
@@ -436,7 +447,11 @@ export function App() {
                 )}
               </main>
               {!sidePage && panels.rightPanelOpen && (
+                <ResizeHandle width={rightWidth} onResize={setRightWidth} initial={rightInitial} edge="left" label="Resize side panel" />
+              )}
+              {!sidePage && panels.rightPanelOpen && (
                 <RightPanel
+                  width={rightWidth}
                   preview={panels.previewOpen}
                   onClose={panels.closeRightPanel}
                   project={activeProject}

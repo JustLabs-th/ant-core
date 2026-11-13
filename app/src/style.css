@@ -176,3 +176,9 @@
 .hljs-title, .hljs-section { color: var(--hl-title); }
 .hljs-attr, .hljs-attribute, .hljs-variable, .hljs-property { color: var(--hl-attr); }
 .hljs-deletion { color: #cf222e; }
+
+/* While a panel edge is dragged, widths follow the pointer without easing. */
+body.cursor-col-resize [data-slot="sidebar-gap"],
+body.cursor-col-resize [data-slot="sidebar-container"] {
+  transition: none;
+}

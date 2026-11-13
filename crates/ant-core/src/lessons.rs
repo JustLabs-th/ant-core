@@ -144,6 +144,18 @@ pub fn remove(path: &Path, lesson: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Rewrites one lesson in place. Errors if `old` is not there or `new` is not a valid lesson.
+pub fn replace(path: &Path, old: &str, new: &str) -> Result<(), String> {
+    let new = validate(new)?;
+    let mut items = read(path);
+    let at = items.iter().position(|l| same(l, old)).ok_or("that lesson is no longer in the file")?;
+    if items.iter().enumerate().any(|(i, l)| i != at && same(l, &new)) {
+        return Err("the same lesson is already saved".into());
+    }
+    items[at] = new;
+    write(path, &items)
+}
+
 fn write(path: &Path, items: &[String]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
@@ -183,6 +195,20 @@ mod tests {
         assert_eq!(items.last().unwrap(), &format!("lesson {}", MAX_LESSONS + 4), "newest kept");
         assert!(remove(&path, "lesson 44").unwrap());
         assert!(!remove(&path, "lesson 44").unwrap());
+    }
+
+    #[test]
+    fn replace_edits_one_lesson_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".ant").join(LESSONS_FILE);
+        for l in ["first", "second", "third"] {
+            add(&path, l).unwrap();
+        }
+        replace(&path, "second", "second, reworded").unwrap();
+        assert_eq!(read(&path), ["first", "second, reworded", "third"]);
+        assert!(replace(&path, "gone", "x").is_err(), "unknown lesson");
+        assert!(replace(&path, "first", "third").is_err(), "would duplicate");
+        assert!(replace(&path, "first", "two\nlines").is_err(), "still validated");
     }
 
     #[test]

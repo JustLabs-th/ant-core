@@ -108,6 +108,54 @@ pub fn skill_save(input: SkillSaveInput) -> Result<SkillSaved, String> {
     save_in(&root, &input.name, &input.content, input.overwrite)
 }
 
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillText {
+    pub name: String,
+    pub path: String,
+    pub content: String,
+    /// Built-in skills can be read but not changed.
+    pub editable: bool,
+}
+
+/// The skill `name` as this project's sessions see it.
+fn find(project: &str, name: &str) -> Result<ant_core::Skill, String> {
+    let home = crate::engine::ant_home()?;
+    let set = ant_core::SkillLibrary::load(Some(home.join("skills")), Some(Path::new(project).join(".ant").join("skills"))).snapshot();
+    set.get(name).cloned().ok_or_else(|| format!("no skill named `{name}`"))
+}
+
+/// The whole SKILL.md of one skill, to show and edit.
+#[tauri::command]
+pub fn skill_read(project: String, name: String) -> Result<SkillText, String> {
+    let skill = find(&project, &name)?;
+    if skill.source == ant_core::SkillSource::Builtin {
+        let body = skill.read_body().map_err(|e| e.to_string())?;
+        let content = format!("---\nname: {}\ndescription: {}\n---\n\n{body}\n", skill.name, skill.description);
+        return Ok(SkillText { name, path: skill.location(), content, editable: false });
+    }
+    let path = skill.file();
+    let content = fs::read_to_string(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    Ok(SkillText { name, path: path.display().to_string(), content, editable: true })
+}
+
+/// Saves an edited SKILL.md over the skill's own file (found by name, never by a path from the page).
+#[tauri::command]
+pub fn skill_write(project: String, name: String, content: String) -> Result<(), String> {
+    let skill = find(&project, &name)?;
+    if skill.source == ant_core::SkillSource::Builtin {
+        return Err("built-in skills cannot be changed".into());
+    }
+    check_content(&name, &content)?;
+    let path = skill.file();
+    let temp = path.with_extension("md.tmp");
+    fs::write(&temp, &content).map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
+    fs::rename(&temp, &path).map_err(|e| {
+        let _ = fs::remove_file(&temp);
+        format!("Could not save {}: {e}", path.display())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
