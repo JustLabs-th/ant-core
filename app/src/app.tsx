@@ -44,8 +44,22 @@ function UpdateNotice() {
   const update = useUpdate();
   const [dismissed, setDismissed] = useState(false);
   useEffect(() => {
-    const timer = setTimeout(() => void checkForUpdate(true), 5000);
-    return () => clearTimeout(timer);
+    // Shortly after start, then every 6 hours and when the window comes back after an hour away,
+    // so an app left open all day still hears about a new version.
+    let last = 0;
+    const check = () => {
+      last = Date.now();
+      void checkForUpdate(true);
+    };
+    const timer = setTimeout(check, 5000);
+    const every = setInterval(check, 6 * 60 * 60 * 1000);
+    const onFocus = () => Date.now() - last > 60 * 60 * 1000 && check();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      clearTimeout(timer);
+      clearInterval(every);
+      window.removeEventListener('focus', onFocus);
+    };
   }, []);
   if (dismissed || (update.status !== 'available' && update.status !== 'installing')) return null;
   return (

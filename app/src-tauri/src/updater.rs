@@ -27,9 +27,11 @@ pub async fn update_install(app: AppHandle) -> Result<(), String> {
     let Some(update) = updater.check().await.map_err(|e| format!("could not check for updates: {e}"))? else {
         return Err("already up to date".into());
     };
+    let bytes = update.download(|_, _| {}, || {}).await.map_err(|e| format!("could not download the update: {e}"))?;
+    // The installer is our child; without this the job kills it the moment the app exits.
+    crate::job::let_children_outlive_app();
     update
-        .download_and_install(|_, _| {}, || {})
-        .await
+        .install(bytes)
         .map_err(|e| format!("could not install the update: {e}"))?;
     // On Windows the installer has taken over by now; elsewhere, start the new version.
     app.restart();
