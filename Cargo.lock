@@ -93,10 +93,11 @@ dependencies = [
 
 [[package]]
 name = "ant-app"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "ant-core",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "croner",
  "reqwest 0.12.28",
@@ -116,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "ant-cli"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "ant-core",
  "anyhow",
@@ -134,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "ant-core"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "async-trait",
  "calamine",

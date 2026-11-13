@@ -2,6 +2,7 @@
 //! Ant Code desktop app: the page in `app/src`, ant-core behind it.
 
 mod changes;
+mod company;
 mod schedule;
 mod engine;
 mod files;
@@ -39,6 +40,11 @@ fn main() {
             skills::skill_save,
             files::open_local_file,
             changes::git_changes,
+            company::company_status,
+            company::company_sign_in_start,
+            company::company_sign_in_finish,
+            company::company_sign_in_cancel,
+            company::company_sign_out,
             settings_ui::settings_get,
             settings_ui::settings_put,
             settings_ui::rules_read,

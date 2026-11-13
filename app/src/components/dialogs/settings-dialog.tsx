@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { Cpu, GraduationCap, Info, Monitor, Moon, Palette, Search, ShieldCheck, Sun, Webhook, type LucideIcon } from 'lucide-react';
+import { Building2, Cpu, GraduationCap, Info, Monitor, Moon, Palette, Search, ShieldCheck, Sun, Webhook, type LucideIcon } from 'lucide-react';
 import { ModelSettingsPanel } from '@/components/dialogs/model-settings';
 import { HooksSettingsPanel, PermissionsSettingsPanel } from '@/components/dialogs/rules-settings';
 import { LearningSettingsPanel } from '@/components/dialogs/learning-settings';
@@ -8,6 +8,8 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/compone
 import { Input } from '@/components/ui/input';
 import type { ThemeMode } from '@/hooks/use-theme';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { CompanyAccountPanel } from '@/components/company-sign-in';
+import { useCompany } from '@/lib/company';
 import { checkForUpdate, installUpdate, useUpdate } from '@/lib/updates';
 
 interface SettingsDialogProps {
@@ -74,7 +76,10 @@ interface Section {
   ) => ReactNode;
 }
 
-const sections: Section[] = [
+/** The Enterprise build has no provider setup: the company account takes its place. */
+const accountSection: Section = { id: 'account', label: 'Account', icon: Building2, render: () => <CompanyAccountPanel /> };
+
+const personalSections: Section[] = [
   {
     id: 'model',
     label: 'Model & API',
@@ -159,6 +164,8 @@ export function SettingsDialog({
   onDraft,
 }: SettingsDialogProps) {
   const [query, setQuery] = useState('');
+  const enterprise = useCompany().status.enterprise;
+  const sections = enterprise ? [accountSection, ...personalSections.filter(s => s.id !== 'model')] : personalSections;
   const [activeId, setActiveId] = useState(sections[0].id);
   const visible = sections.filter(item => item.label.toLowerCase().includes(query.trim().toLowerCase()));
   const active = sections.find(item => item.id === activeId) ?? sections[0];

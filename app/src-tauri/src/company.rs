@@ -1,0 +1,663 @@
+//! Company sign-in for the Enterprise build. The person signs in with the company's Keycloak (OAuth device
+//! code: the app shows a short code, the browser does the sign-in), and every model call goes to the
+//! company's ant-queen gateway with their Keycloak access token. ant-queen checks the token, maps the
+//! person's groups to an access policy (models, rate, budget) and accounts usage per person. There is no
+//! provider setup in this build.
+//!
+//! What is kept:
+//! - the refresh token, in the system credential store; access tokens live only in memory and are
+//!   refreshed shortly before they expire. Neither goes into a file, a session or the agent's context;
+//! - `~/.ant/company.json`: who signed in (name, email, employee id, department, groups, roles...).
+//!   The agent is told who it works for from this profile.
+//!
+//! The URLs are fixed when the Enterprise installer is built (`ANT_COMPANY_*`, see
+//! `scripts/enterprise.env`); the same variables at run time override them for development.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use ant_core::LlmError;
+use ant_core::llm::{DeltaSink, ModelClient, ModelRequest, OpenAiClient};
+use ant_core::types::ModelResponse;
+
+/// The credential-store entry holding the refresh token.
+const REFRESH_ENTRY: &str = "company-refresh";
+const FILE: &str = "company.json";
+/// Refresh an access token this long before it expires.
+const EARLY: Duration = Duration::from_secs(60);
+
+/// Whether this is the Enterprise build.
+pub fn enabled() -> bool {
+    setting("ANT_EDITION", option_env!("ANT_EDITION")).is_some_and(|e| e.eq_ignore_ascii_case("enterprise"))
+}
+
+fn setting(name: &str, built: Option<&'static str>) -> Option<String> {
+    std::env::var(name).ok().or_else(|| built.map(str::to_owned)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub issuer: String,
+    pub client_id: String,
+    /// ant-queen, up to and including `/v1`.
+    pub gateway: String,
+    /// The model alias to start with; else the first one ant-queen allows.
+    pub model: Option<String>,
+    pub context_window: Option<u64>,
+}
+
+/// HTTPS without credentials or a query; plain HTTP only to this machine (development).
+fn plain_url(name: &str, url: &str) -> Result<(), String> {
+    let u = url::Url::parse(url).map_err(|_| format!("the {name} URL is not valid"))?;
+    let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(u.scheme() == "https" || (u.scheme() == "http" && local)) || !u.username().is_empty() || u.password().is_some() || u.query().is_some() {
+        return Err(format!("the {name} URL must be plain HTTPS"));
+    }
+    Ok(())
+}
+
+impl Config {
+    pub fn load() -> Result<Self, String> {
+        let need = |name: &str, built: Option<&'static str>| {
+            setting(name, built).ok_or_else(|| format!("this Enterprise build has no {name}; it is set when the installer is built"))
+        };
+        let c = Self {
+            issuer: need("ANT_COMPANY_ISSUER", option_env!("ANT_COMPANY_ISSUER"))?.trim_end_matches('/').to_owned(),
+            client_id: setting("ANT_COMPANY_CLIENT_ID", option_env!("ANT_COMPANY_CLIENT_ID")).unwrap_or_else(|| "ant-code".to_owned()),
+            gateway: need("ANT_COMPANY_GATEWAY", option_env!("ANT_COMPANY_GATEWAY"))?.trim_end_matches('/').to_owned(),
+            model: setting("ANT_COMPANY_MODEL", option_env!("ANT_COMPANY_MODEL")),
+            context_window: setting("ANT_COMPANY_CONTEXT", option_env!("ANT_COMPANY_CONTEXT")).and_then(|v| v.parse().ok()),
+        };
+        plain_url("sign-in", &c.issuer)?;
+        plain_url("gateway", &c.gateway)?;
+        Ok(c)
+    }
+
+    fn endpoint(&self, route: &str) -> String {
+        format!("{}/protocol/openid-connect/{route}", self.issuer)
+    }
+}
+
+/// Who signed in. Only what the identity provider said about the person; no tokens.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub employee_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    /// Other plain-text claims, kept as they came.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub other: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Saved {
+    pub issuer: String,
+    pub client_id: String,
+    pub subject: String,
+    pub profile: Profile,
+    /// When the refresh token runs out (RFC 3339); `None` when Keycloak did not say.
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    pub signed_in_at: String,
+}
+
+impl Saved {
+    fn expired(&self) -> bool {
+        self.expires_at.as_deref().is_some_and(|t| chrono::DateTime::parse_from_rfc3339(t).map_or(true, |t| t <= chrono::Utc::now()))
+    }
+}
+
+fn path(home: &Path) -> PathBuf {
+    home.join(FILE)
+}
+
+fn load(home: &Path) -> Option<Saved> {
+    serde_json::from_str(&std::fs::read_to_string(path(home)).ok()?).ok()
+}
+
+fn save(home: &Path, saved: &Saved) -> Result<(), String> {
+    let body = serde_json::to_string_pretty(saved).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
+    let tmp = path(home).with_extension("json.tmp");
+    std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, path(home))).map_err(|e| format!("could not save the sign-in: {e}"))
+}
+
+/// The signed-in person, when their sign-in is for this build's Keycloak and has not run out.
+pub fn current(home: &Path) -> Option<Saved> {
+    let config = Config::load().ok()?;
+    let saved = load(home)?;
+    if saved.expired() || saved.issuer != config.issuer || saved.client_id != config.client_id {
+        return None;
+    }
+    ant_core::keychain::stored_provider_key(REFRESH_ENTRY)?;
+    Some(saved)
+}
+
+/// The access token in memory and when it stops working.
+static ACCESS: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+/// The model aliases ant-queen allows this person, from the last `/v1/models`.
+static MODELS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// A device sign-in waiting for the person.
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+
+struct Pending {
+    device_code: String,
+    interval: Duration,
+    until: Instant,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The models to offer, and the one to start with.
+pub fn models() -> (Vec<String>, Option<String>) {
+    let list = lock(&MODELS).clone();
+    let want = Config::load().ok().and_then(|c| c.model);
+    let default = match want {
+        Some(m) if list.is_empty() || list.contains(&m) => Some(m),
+        _ => list.first().cloned(),
+    };
+    (list, default)
+}
+
+/// For the page: whether this is the Enterprise build and who is signed in.
+pub fn status(home: &Path) -> Value {
+    if !enabled() {
+        return json!({"enterprise": false});
+    }
+    let config = Config::load();
+    let signed = current(home);
+    let (list, model) = models();
+    json!({
+        "enterprise": true,
+        "configError": config.as_ref().err(),
+        "signedIn": signed.is_some(),
+        "profile": signed.as_ref().map(|s| &s.profile),
+        "expiresAt": signed.as_ref().and_then(|s| s.expires_at.as_ref()),
+        "model": model,
+        "models": list,
+        "gateway": config.as_ref().ok().map(|c| &c.gateway),
+    })
+}
+
+pub fn sign_out(home: &Path) {
+    let _ = std::fs::remove_file(path(home));
+    let _ = ant_core::keychain::delete_provider_key(REFRESH_ENTRY);
+    *lock(&ACCESS) = None;
+    lock(&MODELS).clear();
+}
+
+fn http() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("ant-code/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// A token endpoint's answer: the JSON, or the OAuth error code and its description.
+async fn oauth(resp: reqwest::Response) -> Result<Value, (String, String)> {
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    if status.is_success() {
+        return Ok(body);
+    }
+    let code = body.get("error").and_then(Value::as_str).unwrap_or("http_error").to_owned();
+    let said = body.get("error_description").and_then(Value::as_str).map_or_else(|| format!("HTTP {}", status.as_u16()), str::to_owned);
+    Err((code, said))
+}
+
+fn secs(v: &Value, key: &str) -> Option<u64> {
+    v.get(key).and_then(Value::as_u64)
+}
+
+/// Keeps what a token response gave: the refresh token (credential store), the access token (memory).
+fn keep_tokens(tokens: &Value) -> Result<String, String> {
+    let access = tokens.get("access_token").and_then(Value::as_str).filter(|t| !t.is_empty()).ok_or("the sign-in returned no access token")?;
+    if let Some(refresh) = tokens.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+        ant_core::keychain::store_provider_key(REFRESH_ENTRY, refresh).map_err(|e| format!("could not keep the sign-in: {e}"))?;
+    }
+    let life = Duration::from_secs(secs(tokens, "expires_in").unwrap_or(300));
+    *lock(&ACCESS) = Some((access.to_owned(), Instant::now() + life));
+    Ok(access.to_owned())
+}
+
+fn refresh_expiry(tokens: &Value) -> Option<String> {
+    // 0 means an offline token that does not run out.
+    secs(tokens, "refresh_expires_in")
+        .filter(|s| *s > 0)
+        .and_then(|s| i64::try_from(s).ok())
+        .map(|s| (chrono::Utc::now() + chrono::Duration::seconds(s)).to_rfc3339())
+}
+
+/// A working access token: the one in memory, else a fresh one from the refresh token. A refused refresh
+/// (signed out elsewhere, session ended, account disabled) signs out here too.
+pub async fn access_token(home: &Path) -> Result<String, String> {
+    if let Some((token, until)) = lock(&ACCESS).clone()
+        && until > Instant::now() + EARLY
+    {
+        return Ok(token);
+    }
+    let c = Config::load()?;
+    let refresh = ant_core::keychain::stored_provider_key(REFRESH_ENTRY).ok_or("Sign in with your company account to use Ant Code.")?;
+    let resp = http()?
+        .post(c.endpoint("token"))
+        .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", c.client_id.as_str())])
+        .send()
+        .await
+        .map_err(|e| format!("could not reach the company sign-in: {e}"))?;
+    match oauth(resp).await {
+        Ok(tokens) => {
+            let access = keep_tokens(&tokens)?;
+            if let (Some(mut saved), Some(exp)) = (load(home), refresh_expiry(&tokens)) {
+                saved.expires_at = Some(exp);
+                let _ = save(home, &saved);
+            }
+            Ok(access)
+        }
+        Err((code, said)) if code == "invalid_grant" || code == "unauthorized_client" => {
+            sign_out(home);
+            Err(format!("Your company sign-in ended ({said}). Sign in again."))
+        }
+        Err((_, said)) => Err(format!("could not renew the company sign-in: {said}")),
+    }
+}
+
+/// Asks ant-queen which models this person may use. Its refusal (no policy for their groups) is the
+/// message they see.
+pub async fn refresh_models(home: &Path) -> Result<Vec<String>, String> {
+    let c = Config::load()?;
+    let token = access_token(home).await?;
+    let resp = http()?
+        .get(format!("{}/models", c.gateway))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("could not reach ant-queen: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let said = body.pointer("/error/message").and_then(Value::as_str).unwrap_or("no reason given");
+        return Err(format!("ant-queen refused (HTTP {}): {said}", status.as_u16()));
+    }
+    let list: Vec<String> = body
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|d| d.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned)).collect())
+        .unwrap_or_default();
+    *lock(&MODELS) = list.clone();
+    Ok(list)
+}
+
+/// Starts a device sign-in: returns the code to show and the page to open.
+pub async fn start_sign_in() -> Result<Value, String> {
+    let c = Config::load()?;
+    let resp = http()?
+        .post(c.endpoint("auth/device"))
+        .form(&[("client_id", c.client_id.as_str()), ("scope", "openid profile email")])
+        .send()
+        .await
+        .map_err(|e| format!("could not reach the company sign-in: {e}"))?;
+    let d = oauth(resp).await.map_err(|(code, said)| format!("the company sign-in refused ({code}): {said}"))?;
+    let device_code = d.get("device_code").and_then(Value::as_str).ok_or("the company sign-in returned no device code")?;
+    let user_code = d.get("user_code").and_then(Value::as_str).unwrap_or("");
+    let uri = d.get("verification_uri").and_then(Value::as_str).unwrap_or("");
+    let complete = d.get("verification_uri_complete").and_then(Value::as_str).unwrap_or(uri);
+    for u in [uri, complete] {
+        plain_url("sign-in page", u)?;
+    }
+    *lock(&PENDING) = Some(Pending {
+        device_code: device_code.to_owned(),
+        interval: Duration::from_secs(secs(&d, "interval").unwrap_or(5).clamp(1, 60)),
+        until: Instant::now() + Duration::from_secs(secs(&d, "expires_in").unwrap_or(600).min(1800)),
+    });
+    Ok(json!({"userCode": user_code, "verificationUri": uri, "verificationUriComplete": complete}))
+}
+
+/// Waits for the person to finish the device sign-in, then keeps it. Returns [`status`].
+pub async fn finish_sign_in(home: &Path) -> Result<Value, String> {
+    let c = Config::load()?;
+    let http = http()?;
+    let (device_code, mut interval, until) = {
+        let p = lock(&PENDING);
+        let p = p.as_ref().ok_or("no sign-in was started")?;
+        (p.device_code.clone(), p.interval, p.until)
+    };
+    let tokens = loop {
+        if Instant::now() > until {
+            return Err("the sign-in code expired; try again".to_owned());
+        }
+        tokio::time::sleep(interval).await;
+        if lock(&PENDING).as_ref().is_none_or(|p| p.device_code != device_code) {
+            return Err("the sign-in was cancelled".to_owned());
+        }
+        let resp = http
+            .post(c.endpoint("token"))
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", device_code.as_str()),
+                ("client_id", c.client_id.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("could not reach the company sign-in: {e}"))?;
+        match oauth(resp).await {
+            Ok(t) => break t,
+            Err((code, _)) if code == "authorization_pending" => {}
+            Err((code, _)) if code == "slow_down" => interval += Duration::from_secs(5),
+            Err((code, _)) if code == "access_denied" => return Err("the sign-in was declined".to_owned()),
+            Err((code, _)) if code == "expired_token" => return Err("the sign-in code expired; try again".to_owned()),
+            Err((code, said)) => return Err(format!("the company sign-in refused ({code}): {said}")),
+        }
+    };
+    *lock(&PENDING) = None;
+    keep_tokens(&tokens)?;
+    // The access token carries the groups mapper; the ID token the person's details. Both came straight
+    // from Keycloak over TLS, so they are read, not verified; ant-queen verifies what it is sent.
+    let mut all = tokens.get("access_token").and_then(Value::as_str).map(claims).unwrap_or_default();
+    for (k, v) in tokens.get("id_token").and_then(Value::as_str).map(claims).unwrap_or_default() {
+        all.insert(k, v);
+    }
+    let saved = Saved {
+        issuer: c.issuer.clone(),
+        client_id: c.client_id.clone(),
+        subject: all.get("sub").and_then(text).unwrap_or_default(),
+        profile: profile(&all),
+        expires_at: refresh_expiry(&tokens),
+        signed_in_at: chrono::Utc::now().to_rfc3339(),
+    };
+    save(home, &saved)?;
+    with_models_error(home, refresh_models(home).await)
+}
+
+/// [`status`], plus why the models could not be listed. Not fatal: the person is signed in even if
+/// ant-queen has no policy for their groups yet; the page says why.
+fn with_models_error<T>(home: &Path, models: Result<T, String>) -> Result<Value, String> {
+    let mut out = status(home);
+    if let Err(e) = models {
+        out["modelsError"] = json!(e);
+    }
+    Ok(out)
+}
+
+/// The model client: ant-queen's Chat Completions with a fresh access token on every request.
+pub struct CompanyClient {
+    home: PathBuf,
+    gateway: String,
+    /// The client for the current token; rebuilt when the token changes.
+    inner: Mutex<Option<(String, Arc<OpenAiClient>)>>,
+}
+
+pub fn client(c: &Config, home: &Path) -> Arc<dyn ModelClient> {
+    Arc::new(CompanyClient { home: home.to_owned(), gateway: c.gateway.clone(), inner: Mutex::new(None) })
+}
+
+#[async_trait]
+impl ModelClient for CompanyClient {
+    async fn send(&self, request: &ModelRequest<'_>, on_delta: DeltaSink<'_>) -> Result<ModelResponse, LlmError> {
+        let token = access_token(&self.home)
+            .await
+            .map_err(|message| LlmError::Api { status: 401, kind: "company_sign_in".into(), message, request_id: None })?;
+        let client = {
+            let mut inner = lock(&self.inner);
+            match inner.as_ref() {
+                Some((t, c)) if *t == token => c.clone(),
+                _ => {
+                    let c = Arc::new(OpenAiClient::new(token.clone(), &self.gateway)?);
+                    *inner = Some((token, c.clone()));
+                    c
+                }
+            }
+        };
+        client.send(request, on_delta).await
+    }
+}
+
+/// The claims of a JWT, without checking its signature (see [`finish_sign_in`]).
+fn claims(token: &str) -> Map<String, Value> {
+    token
+        .split('.')
+        .nth(1)
+        .and_then(|p| B64.decode(p.trim_end_matches('=')).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Claims that are about the token, not the person.
+const TOKEN_CLAIMS: &[&str] = &[
+    "exp", "iat", "auth_time", "jti", "iss", "aud", "sub", "typ", "azp", "nonce", "session_state", "sid", "at_hash", "c_hash", "acr",
+    "allowed-origins", "scope", "realm_access", "resource_access", "email_verified",
+];
+
+fn text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().chars().take(300).collect()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Array(a) => a.first().and_then(text),
+        _ => None,
+    }
+}
+
+fn list(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(a)) => a.iter().filter_map(text).map(|g| g.trim_start_matches('/').to_owned()).take(100).collect(),
+        Some(v) => text(v).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+const NAME: &[&str] = &["name", "display_name", "displayName", "full_name"];
+const EMAIL: &[&str] = &["email", "mail"];
+const USERNAME: &[&str] = &["preferred_username", "username"];
+const EMPLOYEE: &[&str] = &["employee_id", "employeeId", "employee_number", "employeeNumber", "emp_id", "staff_id"];
+const DEPARTMENT: &[&str] = &["department", "dept", "division", "org_unit", "organization"];
+const TITLE: &[&str] = &["title", "job_title", "position"];
+
+/// The person, from the tokens' claims.
+fn profile(all: &Map<String, Value>) -> Profile {
+    let pick = |keys: &[&str]| keys.iter().find_map(|k| all.get(*k).and_then(text));
+    let mut out = Profile {
+        name: pick(NAME).or_else(|| match (pick(&["given_name"]), pick(&["family_name"])) {
+            (Some(g), Some(f)) => Some(format!("{g} {f}")),
+            (g, f) => g.or(f),
+        }),
+        email: pick(EMAIL),
+        username: pick(USERNAME),
+        employee_id: pick(EMPLOYEE),
+        department: pick(DEPARTMENT),
+        title: pick(TITLE),
+        groups: list(all.get("groups")),
+        roles: list(all.get("realm_access").and_then(|r| r.get("roles"))),
+        other: Map::new(),
+    };
+    out.roles.retain(|r| !r.starts_with("default-roles-") && r != "offline_access" && r != "uma_authorization");
+    let used = |k: &str| {
+        [NAME, EMAIL, USERNAME, EMPLOYEE, DEPARTMENT, TITLE].iter().any(|keys| keys.contains(&k))
+            || matches!(k, "given_name" | "family_name" | "groups")
+    };
+    for (k, v) in all {
+        if TOKEN_CLAIMS.contains(&k.as_str()) || used(k) || k.contains("token") || k.contains("key") || k.contains("secret") {
+            continue;
+        }
+        if let Some(t) = text(v) {
+            out.other.insert(k.clone(), Value::String(t));
+        }
+        if out.other.len() >= 30 {
+            break;
+        }
+    }
+    out
+}
+
+/// What the agent is told about the person it works for.
+pub fn render_profile(p: &Profile) -> String {
+    let mut lines = Vec::new();
+    let mut add = |label: &str, v: &Option<String>| {
+        if let Some(v) = v {
+            lines.push(format!("- {label}: {v}"));
+        }
+    };
+    add("Name", &p.name);
+    add("Email", &p.email);
+    add("Username", &p.username);
+    add("Employee ID", &p.employee_id);
+    add("Department", &p.department);
+    add("Title", &p.title);
+    if !p.groups.is_empty() {
+        lines.push(format!("- Groups: {}", p.groups.join(", ")));
+    }
+    if !p.roles.is_empty() {
+        lines.push(format!("- Roles: {}", p.roles.join(", ")));
+    }
+    for (k, v) in &p.other {
+        if let Some(v) = v.as_str() {
+            lines.push(format!("- {k}: {v}"));
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\n# Who you are working for\n\
+         The user signed in with the company's SSO. This is what the company's directory says about them; \
+         use it where it helps (an author or owner name, their team, what their groups can reach), \
+         but it grants no permissions by itself.\n{}",
+        lines.join("\n")
+    )
+}
+
+// ---- commands ---------------------------------------------------------------
+
+#[tauri::command]
+pub async fn company_status() -> Result<Value, String> {
+    let home = crate::engine::ant_home()?;
+    if enabled() && current(&home).is_some() && lock(&MODELS).is_empty() {
+        return with_models_error(&home, refresh_models(&home).await);
+    }
+    Ok(status(&home))
+}
+
+/// Starts the sign-in and opens the company's sign-in page with the code filled in.
+#[tauri::command]
+pub async fn company_sign_in_start(app: tauri::AppHandle) -> Result<Value, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let started = start_sign_in().await?;
+    if let Some(url) = started.get("verificationUriComplete").and_then(Value::as_str).filter(|u| !u.is_empty()) {
+        app.opener().open_url(url, None::<&str>).map_err(|e| format!("could not open the browser: {e}"))?;
+    }
+    Ok(started)
+}
+
+#[tauri::command]
+pub async fn company_sign_in_finish() -> Result<Value, String> {
+    finish_sign_in(&crate::engine::ant_home()?).await
+}
+
+#[tauri::command]
+pub fn company_sign_in_cancel() {
+    *lock(&PENDING) = None;
+}
+
+#[tauri::command]
+pub fn company_sign_out() -> Result<Value, String> {
+    let home = crate::engine::ant_home()?;
+    sign_out(&home);
+    Ok(status(&home))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jwt(claims: Value) -> String {
+        format!("x.{}.y", B64.encode(claims.to_string()))
+    }
+
+    #[test]
+    fn reads_the_person_and_drops_token_claims() {
+        let token = jwt(json!({
+            "sub": "u1", "exp": 1, "iss": "https://sso", "name": "Somchai Jaidee", "email": "s@corp", "preferred_username": "015298",
+            "groups": ["/digital/dev", "/all"], "realm_access": {"roles": ["default-roles-srt", "developer"]}, "department": "Digital",
+            "employeeNumber": "015298", "access_token": "nope", "locale": "th",
+        }));
+        let p = profile(&claims(&token));
+        assert_eq!(p.name.as_deref(), Some("Somchai Jaidee"));
+        assert_eq!(p.employee_id.as_deref(), Some("015298"));
+        assert_eq!(p.groups, ["digital/dev", "all"]);
+        assert_eq!(p.roles, ["developer"]);
+        assert_eq!(p.other.get("locale").and_then(Value::as_str), Some("th"));
+        assert!(!p.other.contains_key("access_token") && !p.other.contains_key("exp") && !p.other.contains_key("sub"));
+        let text = render_profile(&p);
+        assert!(text.contains("Somchai Jaidee") && text.contains("Department: Digital") && text.contains("developer"));
+        assert!(!text.contains("nope"));
+    }
+
+    /// Live: ant's own requests through a running ant-queen.
+    /// `ANT_QUEEN_TEST_URL=http://localhost:8080/v1 ANT_QUEEN_TEST_KEY=gw_... cargo test -p ant-app -- --ignored queen`
+    #[tokio::test]
+    #[ignore = "needs a running ant-queen"]
+    async fn queen_takes_ant_requests() {
+        use ant_core::types::{ContentBlock, Message, Role, ToolSpec};
+        let url = std::env::var("ANT_QUEEN_TEST_URL").unwrap();
+        let key = std::env::var("ANT_QUEEN_TEST_KEY").unwrap();
+        let model = std::env::var("ANT_QUEEN_TEST_MODEL").unwrap_or_else(|_| "chat-fast".into());
+        let client = OpenAiClient::new(key, &url).unwrap();
+        let tools = vec![ToolSpec { name: "read_file".into(), description: "Read a file".into(), input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}) }];
+        let seen = Mutex::new(String::new());
+        let sink = |d: ant_core::llm::StreamDelta<'_>| {
+            if let ant_core::llm::StreamDelta::Text(t) = d {
+                lock(&seen).push_str(t);
+            }
+        };
+        let first = vec![Message { role: Role::User, content: vec![ContentBlock::Text { text: "read a.rs".into() }] }];
+        let req = ModelRequest { model: &model, max_tokens: 256, system: "You are ant.", messages: &first, tools: &tools, thinking_budget: None };
+        let r1 = client.send(&req, &sink).await.expect("first turn");
+        println!("1: {:?} {:?}", r1.stop_reason, r1.content);
+        // A tool call and its result, as the agent sends them on the next step.
+        let mut convo = first.clone();
+        convo.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse { id: "call_1".into(), name: "read_file".into(), input: json!({"path": "a.rs"}) }],
+        });
+        convo.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult { tool_use_id: "call_1".into(), content: "fn main() {}".into(), is_error: false, attachments: vec![] }],
+        });
+        let req = ModelRequest { messages: &convo, ..req };
+        let r2 = client.send(&req, &sink).await.expect("turn with a tool result");
+        println!("2: {:?} {:?} usage={:?}", r2.stop_reason, r2.content, r2.usage);
+    }
+
+    #[test]
+    fn only_https_or_a_local_gateway() {
+        assert!(plain_url("g", "https://queen.corp/v1").is_ok());
+        assert!(plain_url("g", "http://localhost:8080/v1").is_ok());
+        assert!(plain_url("g", "http://queen.corp/v1").is_err());
+        assert!(plain_url("g", "https://u:p@queen.corp/v1").is_err());
+    }
+}

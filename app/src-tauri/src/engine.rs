@@ -216,13 +216,14 @@ pub async fn codex_connect(bridge: State<'_, Bridge>) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || ant_core::scratch::clean_old(&scratch_root));
     let settings = load_settings_files(Some(&home.join("settings.json")), &[])
         .map_err(|e| format!("~/.ant/settings.json: {}", error_chain(&e)))?;
-    // Fail early with a readable message if the API is not set up.
-    ant_core::default_client(&settings).map(|_| ()).map_err(|e| match e {
+    // Fail early with a readable message if the API is not set up. The Enterprise build has no API
+    // setup; its gateway key comes from the company sign-in, checked when a session starts.
+    if !crate::company::enabled() { ant_core::default_client(&settings).map(|_| ()).map_err(|e| match e {
         ant_core::LlmError::MissingApiKey | ant_core::LlmError::MissingBaseUrl => {
             format!("{} — open Settings › Model & API to set it up", error_chain(&e))
         }
         other => error_chain(&other),
-    })?;
+    })?; }
     // The user's own MCP servers; a project's start per folder once approved (see build_agent).
     let mcp = if settings.mcp_servers.is_empty() {
         McpManager::default()
@@ -373,6 +374,9 @@ fn settings_for(c: &Connection, cwd: &Path) -> Result<ant_core::Settings, String
 }
 
 fn account(c: &Connection) -> Result<Value, String> {
+    if crate::company::enabled() {
+        return Ok(json!({"account": {"type": "ant-queen"}}));
+    }
     let s = load_settings_files(Some(&c.home.join("settings.json")), &[]).map_err(|e| error_chain(&e))?;
     let provider = match s.api.provider {
         ApiProvider::Anthropic => "Anthropic API",
@@ -389,6 +393,17 @@ const PROVIDER_SEP: &str = "::";
 /// Every model of every registered provider (or the one model of the `api`
 /// section). Ids are `provider::model` so a turn can be sent to the right one.
 fn models(c: &Connection) -> Result<Value, String> {
+    if crate::company::enabled() {
+        let (list, default) = crate::company::models();
+        let data: Vec<Value> = list
+            .iter()
+            .map(|m| json!({
+                "id": m, "model": m, "displayName": m, "provider": "ant-queen", "isDefault": default.as_deref() == Some(m.as_str()),
+                "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [],
+            }))
+            .collect();
+        return Ok(json!({"data": data, "nextCursor": null}));
+    }
     let s = load_settings_files(Some(&c.home.join("settings.json")), &[]).map_err(|e| error_chain(&e))?;
     let entry = |id: String, model: &str, provider: &str, default: bool| {
         json!({
@@ -486,14 +501,29 @@ async fn build_agent(
     turn: Arc<StdMutex<String>>,
     extra_instructions: Option<&str>,
 ) -> Result<Agent, String> {
-    let s = settings_for(c, cwd)?;
-    let chosen = ant_core::default_client(&s).map_err(|e| error_chain(&e))?;
-    let client: Arc<dyn ModelClient> = chosen.client;
-    let model = chosen.model.unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+    let mut s = settings_for(c, cwd)?;
+    // The Enterprise build talks only to the company gateway, with the signed-in person's key.
+    let mut person = None;
+    let (client, model): (Arc<dyn ModelClient>, String) = if crate::company::enabled() {
+        let company = crate::company::Config::load()?;
+        let saved = crate::company::current(&c.home).ok_or("Sign in with your company account to use Ant Code.")?;
+        person = Some(saved.profile);
+        if s.context_window.is_none() {
+            s.context_window = company.context_window;
+        }
+        let model = crate::company::models().1.ok_or("ant-queen gives your account no models; ask the gateway admin for an access policy.")?;
+        (crate::company::client(&company, &c.home), model)
+    } else {
+        let chosen = ant_core::default_client(&s).map_err(|e| error_chain(&e))?;
+        (chosen.client, chosen.model.unwrap_or_else(|| DEFAULT_MODEL.to_owned()))
+    };
     let files = load_context_files(cwd, Some(&c.home.join(PROJECT_FILE)));
     let mut config = AgentConfig::new(model, cwd).with_project_context(&files);
     if let Some(extra) = extra_instructions.filter(|t| !t.trim().is_empty()) {
         config.system_prompt.push_str(&format!("\n\n# Instructions for this project\n{extra}"));
+    }
+    if let Some(p) = &person {
+        config.system_prompt.push_str(&crate::company::render_profile(p));
     }
     config.system_prompt.push_str(CHAT_FORMATTING);
     config.thinking_budget = s.thinking_budget;

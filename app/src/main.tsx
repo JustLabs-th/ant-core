@@ -1,6 +1,7 @@
 import { lazy, StrictMode, Suspense, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './app';
+import { CompanyGate } from './components/company-sign-in';
 import './style.css';
 
 // Open http://127.0.0.1:5173/#gallery to review every component and its states.
@@ -23,7 +24,11 @@ function Root() {
       </Suspense>
     );
   }
-  return <App />;
+  return (
+    <CompanyGate>
+      <App />
+    </CompanyGate>
+  );
 }
 
 createRoot(document.getElementById('app')!).render(
