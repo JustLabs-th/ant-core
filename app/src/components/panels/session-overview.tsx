@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { BrainIcon, CheckIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
+import { BrainIcon, CheckIcon, PlusIcon, SparklesIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
 import type { SandboxRunData } from '@/components/chat/sandbox-run';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { formatTokens } from '@/components/chat/turn-activity';
 import { useChanges } from '@/lib/changes';
 import { Markdown } from '@/components/chat/markdown';
-import { codex, useCodex, type ThreadUsage } from '@/lib/codex';
+import { codex, useCodex, type SlashCommand, type ThreadUsage } from '@/lib/codex';
+import { SaveSkillDialog } from '@/components/dialogs/save-skill-dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
 
 
@@ -111,11 +112,12 @@ function ThoughtsBox({ threadId }: { threadId: string | null }) {
   const last = [...messages].reverse().find(message => message.role === 'assistant');
   const thoughts = (last?.segments ?? []).flatMap(s => (s.kind === 'thinking' && (s.text || s.running) ? [s] : []));
   const thinking = !!last?.running && thoughts.some(t => t.running);
-  const end = useRef<HTMLDivElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
   const latest = thoughts.at(-1)?.text.length ?? 0;
   useEffect(() => {
-    // Braces matter: newer WebView2 returns a Promise from scrollIntoView, which React would take for a cleanup.
-    end.current?.scrollIntoView({ block: 'nearest' });
+    // Follow the newest thought, inside this box only.
+    const el = viewport.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, [thoughts.length, latest]);
   return (
     <Section title={thinking ? 'Thinking…' : `Thoughts${thoughts.length ? ` · ${thoughts.length}` : ''}`}>
@@ -125,14 +127,78 @@ function ThoughtsBox({ threadId }: { threadId: string | null }) {
           No thoughts in this turn yet
         </p>
       ) : (
-        <div className="flex max-h-96 flex-col gap-2 overflow-y-auto text-xs text-muted-foreground">
-          {thoughts.map(t => (
-            <div key={t.id} className="border-l pl-2">
-              {t.text ? <Markdown>{t.text}</Markdown> : <span className="animate-pulse">…</span>}
-            </div>
+        <ScrollArea viewportRef={viewport} viewportProps={{ className: 'max-h-96' }}>
+          <div className="flex flex-col gap-2 pr-2.5 text-xs text-muted-foreground">
+            {thoughts.map(t => (
+              <div key={t.id} className="border-l pl-2">
+                {t.text ? <Markdown>{t.text}</Markdown> : <span className="animate-pulse">…</span>}
+              </div>
+            ))}
+          </div>
+        </ScrollArea>
+      )}
+    </Section>
+  );
+}
+
+/** The skills this project can use (its own, the user's, and shared .claude / .agents ones), with a way to add one. */
+function SkillsBox({ project }: { project: Project | null }) {
+  const engine = useCodex();
+  const [skills, setSkills] = useState<SlashCommand[]>([]);
+  const [adding, setAdding] = useState(false);
+  const [version, setVersion] = useState(0);
+  const path = project?.path || '';
+  useEffect(() => {
+    if (!path || engine.status !== 'ready') {
+      setSkills([]);
+      return;
+    }
+    let live = true;
+    codex.commands(path).then(
+      list => live && setSkills(list.filter(c => c.kind === 'skill')),
+      () => live && setSkills([]),
+    );
+    return () => {
+      live = false;
+    };
+  }, [path, engine.status, version]);
+  return (
+    <Section title={`Skills${skills.length ? ` · ${skills.length}` : ''}`}>
+      {skills.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No skills yet</p>
+      ) : (
+        <ul className="flex flex-col">
+          {skills.map(skill => (
+            <li key={skill.name} className="flex min-w-0 items-baseline gap-2 py-0.5 text-sm" title={skill.description}>
+              <SparklesIcon className="size-3.5 shrink-0 self-center text-muted-foreground" aria-hidden="true" />
+              <span className="shrink-0 font-mono">/{skill.name}</span>
+              <span className="min-w-0 truncate text-xs text-muted-foreground">{skill.description}</span>
+            </li>
           ))}
-          <div ref={end} />
-        </div>
+        </ul>
+      )}
+      {project && (
+        <button
+          type="button"
+          onClick={() => setAdding(true)}
+          className="mt-1 flex w-fit items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-muted"
+        >
+          <PlusIcon className="size-3.5" aria-hidden="true" />
+          Add skill
+        </button>
+      )}
+      {adding && project && (
+        <SaveSkillDialog
+          draft={{ name: '', description: '', body: '' }}
+          title="Add skill"
+          subtitle="เขียนชื่อ คำอธิบาย และขั้นตอนของ skill แล้วเลือกว่าจะเก็บไว้ใน project นี้หรือใช้ได้ทุก project"
+          projectName={project.name}
+          projectPath={project.path || null}
+          onClose={() => {
+            setAdding(false);
+            setVersion(v => v + 1);
+          }}
+        />
       )}
     </Section>
   );
@@ -230,6 +296,8 @@ export function SessionOverview({
           <span className="text-destructive">−{removed}</span>
         </span>
       </Section>
+
+      <SkillsBox project={project} />
 
       <Section title="Background tasks">
         {runs.length === 0 && <p className="text-sm text-muted-foreground">ยังไม่มีงานที่รัน</p>}

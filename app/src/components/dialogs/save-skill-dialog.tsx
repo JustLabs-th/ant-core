@@ -26,10 +26,13 @@ interface SaveSkillDialogProps {
   projectName: string;
   projectPath: string | null;
   onClose: () => void;
+  /** Heading and line under it; default to saving the current session. */
+  title?: string;
+  subtitle?: string;
 }
 
 // Mount this only while saving, so the fields start from a fresh draft each time.
-export function SaveSkillDialog({ draft, projectName, projectPath, onClose }: SaveSkillDialogProps) {
+export function SaveSkillDialog({ draft, projectName, projectPath, onClose, title = 'Save session as skill', subtitle = 'ร่างจากบทสนทนาของ session นี้ แก้ให้เรียบร้อยก่อนบันทึก' }: SaveSkillDialogProps) {
   const [name, setName] = useState(draft.name);
   const [description, setDescription] = useState(draft.description);
   const [body, setBody] = useState(draft.body);
@@ -76,8 +79,8 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose }: Sa
       <DialogContent className="max-h-[90svh] overflow-y-auto sm:max-w-xl">
         <form onSubmit={submit} className="flex flex-col gap-4">
           <DialogHeader>
-            <DialogTitle>Save session as skill</DialogTitle>
-            <DialogDescription>ร่างจากบทสนทนาของ session นี้ แก้ให้เรียบร้อยก่อนบันทึก</DialogDescription>
+            <DialogTitle>{title}</DialogTitle>
+            <DialogDescription>{subtitle}</DialogDescription>
           </DialogHeader>
 
           {saved ? (
