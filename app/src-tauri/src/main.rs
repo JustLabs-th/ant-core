@@ -16,6 +16,7 @@ use tauri::Manager;
 
 fn main() {
     job::kill_children_on_exit();
+    git_tool::add_bundled_to_path();
     tauri::Builder::default()
         .manage(engine::Bridge::default())
         .manage(schedule::Scheduler::default())

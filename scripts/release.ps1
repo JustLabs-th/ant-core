@@ -17,6 +17,7 @@ $version = $conf.version
 $key = "$env:USERPROFILE\.tauri\ant-code.key"
 if (-not (Test-Path $key)) { throw "signing key not found at $key" }
 
+& "$PSScriptRoot\fetch-mingit.ps1"
 $env:TAURI_SIGNING_PRIVATE_KEY = Get-Content $key -Raw
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
 $vcvars = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
