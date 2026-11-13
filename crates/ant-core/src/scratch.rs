@@ -22,9 +22,12 @@ pub fn render(dir: &Path) -> String {
         "\n\n# Scratch folder\n\
          Put one-off files there, not in the project: scripts that dump or inspect data, test \
          queries, probes, temporary output. Folder: `{}`. It is yours: reading and writing there \
-         needs no permission, and it is deleted after a week. Use the full path. A script that \
-         must import the project's own code can go in the project, but delete it when you are done. \
-         Files the user asked for always go in the project.\n",
+         needs no permission, and it is deleted after a week. Use the full path. Scripts there can \
+         only use what is installed globally: Node and Python look for imports next to the script, \
+         so a script that imports the project's packages (node_modules, its venv) or its own code \
+         will not run from scratch. Put such a script in the project with `.tmp` in its name \
+         (e.g. `inspect.tmp.ts`), run it there, and delete it when you are done. Files the user \
+         asked for always go in the project.\n",
         crate::workspace::display_path(dir)
     )
 }
@@ -63,6 +66,8 @@ mod tests {
         let dir = dir_for(root.path(), "123-abcd").unwrap();
         assert!(dir.is_dir() && dir.ends_with("123-abcd"));
         assert_eq!(clean_old(root.path()), 0, "a new folder stays");
-        assert!(render(&dir).contains("123-abcd"));
+        let text = render(&dir);
+        assert!(text.contains("123-abcd"));
+        assert!(text.contains("node_modules") && text.contains(".tmp"), "says where scripts needing project packages go");
     }
 }

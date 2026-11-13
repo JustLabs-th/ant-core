@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -146,6 +146,38 @@ impl Jobs {
         Ok(out)
     }
 
+    /// Whether `id` has output not yet returned (containing `until`, if given) or has ended.
+    fn ready(&self, id: &str, until: Option<&str>) -> Result<bool, ToolError> {
+        let table = lock(&self.inner);
+        let job = table.jobs.get(id).ok_or_else(|| unknown(id, &table))?;
+        let buf = lock(&job.buffer);
+        if buf.status.is_some() {
+            return Ok(true);
+        }
+        let start = buf.read_to.saturating_sub(buf.dropped).min(buf.text.len());
+        let new = &buf.text[start..];
+        Ok(match until {
+            Some(text) => new.contains(text),
+            None => !new.trim().is_empty(),
+        })
+    }
+
+    /// Reads after waiting up to `wait` for new output (or for `until` to appear, or the command to end).
+    async fn read_waiting(&self, id: &str, wait: Duration, until: Option<&str>) -> Result<String, ToolError> {
+        let deadline = Instant::now() + wait;
+        while !self.ready(id, until)? && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let mut out = self.read(id)?;
+        if let Some(text) = until
+            && !out.contains(text)
+            && !wait.is_zero()
+        {
+            let _ = writeln!(out, "(`{text}` did not appear within {}s)", wait.as_secs());
+        }
+        Ok(out)
+    }
+
     fn kill(&self, id: &str) -> Result<String, ToolError> {
         let mut table = lock(&self.inner);
         let job = table.jobs.remove(id).ok_or_else(|| unknown(id, &table))?;
@@ -181,7 +213,11 @@ fn unknown(id: &str, table: &JobTable) -> ToolError {
     ToolError::InvalidInput {
         tool: "shell_output",
         message: if known.is_empty() {
-            format!("no background command `{id}`; none are running")
+            format!(
+                "no background command `{id}`; none are running. Background commands do not carry over \
+                 between sessions or app restarts, so a dev server started earlier is gone: start it \
+                 again with shell run_in_background instead of checking for it"
+            )
         } else {
             format!("no background command `{id}`; known: {}", known.join(", "))
         },
@@ -219,6 +255,24 @@ struct IdInput {
     id: String,
 }
 
+/// Longest a single `shell_output` call waits.
+const MAX_WAIT_SECS: u64 = 120;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct OutputInput {
+    /// The id `shell` returned, e.g. `bg1`.
+    id: String,
+    /// Wait up to this many seconds (max 120) for new output before returning, instead of
+    /// calling again and again. Returns as soon as there is new output, or `until` appears,
+    /// or the command ends.
+    #[serde(default)]
+    wait_seconds: Option<u64>,
+    /// With wait_seconds: keep waiting until this text appears in the output, e.g. "Ready"
+    /// or "Local:" for a dev server.
+    #[serde(default)]
+    until: Option<String>,
+}
+
 /// Returns new output from a background command.
 #[derive(Debug, Clone)]
 pub struct ShellOutput {
@@ -238,10 +292,12 @@ impl Tool for ShellOutput {
     }
     fn description(&self) -> &'static str {
         "Get output a background command (started with shell run_in_background) printed since \
-         the last call, and whether it is still running."
+         the last call, and whether it is still running. To wait for a dev server or a build, \
+         pass wait_seconds (and until, e.g. \"Ready\") in one call rather than calling repeatedly. \
+         Background commands end with the session: one from an earlier session is not running."
     }
     fn input_schema(&self) -> Value {
-        schema_for::<IdInput>()
+        schema_for::<OutputInput>()
     }
     fn operations(&self, _input: &Value, _ctx: &ToolContext) -> Vec<Operation> {
         Vec::new() // reads output of a command that was already approved
@@ -253,8 +309,10 @@ impl Tool for ShellOutput {
         str_field(input, "id").to_owned()
     }
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<String, ToolError> {
-        let input: IdInput = parse_input(self.name(), input)?;
-        self.jobs.read(input.id.trim())
+        let input: OutputInput = parse_input(self.name(), input)?;
+        let wait = Duration::from_secs(input.wait_seconds.unwrap_or(0).min(MAX_WAIT_SECS));
+        let until = input.until.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        self.jobs.read_waiting(input.id.trim(), wait, until).await
     }
 }
 

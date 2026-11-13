@@ -172,7 +172,8 @@ impl Tool for Shell {
             let id = self.jobs.add(&input.command, child)?;
             return Ok(format!(
                 "started in the background as {id}. Use shell_output with id \"{id}\" to see its \
-                 output, and shell_kill to stop it."
+                 output (pass wait_seconds and until, e.g. \"Ready\", to wait for it in one call), \
+                 and shell_kill to stop it."
             ));
         }
         command
@@ -348,6 +349,31 @@ mod tests {
         assert!(killed.contains("stopped"), "{killed}");
         let gone = output.call(json!({"id": "bg1"}), &ctx).await.unwrap_err();
         assert!(format!("{gone:?}").contains("none are running"), "{gone:?}");
+    }
+
+    #[tokio::test]
+    async fn shell_output_can_wait_for_a_line_in_one_call() {
+        use super::super::background::ShellOutput;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let jobs = Arc::new(Jobs::default());
+        let cmd = if cfg!(windows) {
+            "Write-Output starting; Start-Sleep 2; Write-Output 'Ready in 2s'; Start-Sleep 30"
+        } else {
+            "echo starting; sleep 2; echo 'Ready in 2s'; sleep 30"
+        };
+        Shell::new(jobs.clone()).call(json!({"command": cmd, "run_in_background": true}), &ctx).await.unwrap();
+        let output = ShellOutput::new(jobs.clone());
+        // One call waits past "starting" until the ready line shows up.
+        let out = output.call(json!({"id": "bg1", "wait_seconds": 30, "until": "Ready"}), &ctx).await.unwrap();
+        assert!(out.contains("Ready in 2s"), "{out}");
+        // A text that never comes: returns after the wait, saying so.
+        let late = output.call(json!({"id": "bg1", "wait_seconds": 1, "until": "never"}), &ctx).await.unwrap();
+        assert!(late.contains("did not appear within 1s"), "{late}");
+        // Nothing running: says to start it again rather than keep checking.
+        let gone = output.call(json!({"id": "bg9"}), &ToolContext::new(dir.path())).await;
+        let none = ShellOutput::new(Arc::new(Jobs::default())).call(json!({"id": "bg1"}), &ctx).await.unwrap_err();
+        assert!(gone.is_err() && format!("{none:?}").contains("start it again"), "{none:?}");
     }
 
     #[tokio::test]
