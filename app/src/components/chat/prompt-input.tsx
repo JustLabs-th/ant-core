@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { ArrowUpIcon, FileIcon, PlusIcon, SquareIcon, XIcon } from 'lucide-react';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from '@/components/ui/input-group';
 import type { SlashCommand } from '@/lib/codex';
@@ -118,6 +118,24 @@ export function PromptInput({
     event.target.value = '';
   }
 
+  // Ctrl+V of a screenshot or copied file attaches it; plain text pastes as usual.
+  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const pasted = Array.from(event.clipboardData.items)
+      .filter(item => item.kind === 'file')
+      .map(item => item.getAsFile())
+      .filter((file): file is File => !!file);
+    if (pasted.length === 0) return;
+    event.preventDefault();
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
+    const named = pasted.map((file, i) =>
+      // Screenshots arrive as "image.png"; give each its own name.
+      file.name && file.name !== 'image.png'
+        ? file
+        : new File([file], `pasted-${stamp}${pasted.length > 1 ? `-${i + 1}` : ''}.${file.type.split('/')[1] || 'png'}`, { type: file.type }),
+    );
+    setFiles(current => [...current, ...named]);
+  }
+
   return (
     <form ref={formRef} onSubmit={handleSubmit} className="relative">
       {matches.length > 0 && (
@@ -183,6 +201,7 @@ export function PromptInput({
           aria-expanded={matches.length > 0}
           aria-controls="slash-menu"
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
           placeholder={placeholder}
           value={text}
         />
