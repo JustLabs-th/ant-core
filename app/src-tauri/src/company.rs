@@ -274,14 +274,22 @@ pub async fn discover() -> Result<(), String> {
     let gateway = gateway.trim_end_matches('/');
     plain_url("gateway", gateway)?;
     let base = gateway.strip_suffix("/v1").unwrap_or(gateway);
-    let resp = http()?
-        .get(format!("{base}/.well-known/ant-queen"))
-        .send()
-        .await
-        .map_err(|e| format!("could not reach ant-queen: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("ant-queen gave no sign-in settings (HTTP {})", resp.status().as_u16()));
+    // `<gateway>/discovery` first: proxies in front of ant-queen often forward only /v1/*. Then the
+    // well-known path, which older ant-queen versions serve alone.
+    let http = http()?;
+    let mut last = String::new();
+    let mut found = None;
+    for url in [format!("{gateway}/discovery"), format!("{base}/.well-known/ant-queen")] {
+        match http.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                found = Some(resp);
+                break;
+            }
+            Ok(resp) => last = format!("ant-queen gave no sign-in settings (HTTP {})", resp.status().as_u16()),
+            Err(e) => last = format!("could not reach ant-queen: {e}"),
+        }
     }
+    let resp = found.ok_or(last)?;
     let body: Value = resp.json().await.map_err(|_| "ant-queen's sign-in settings are not valid JSON".to_owned())?;
     let issuer = body.get("issuer").and_then(Value::as_str).ok_or("ant-queen's sign-in settings have no issuer")?.trim_end_matches('/').to_owned();
     plain_url("sign-in", &issuer)?;
