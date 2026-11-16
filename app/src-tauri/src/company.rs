@@ -10,8 +10,10 @@
 //! - `~/.ant/company.json`: who signed in (name, email, employee id, department, groups, roles...).
 //!   The agent is told who it works for from this profile.
 //!
-//! The URLs are fixed when the Enterprise installer is built (`ANT_COMPANY_*`, see
-//! `scripts/enterprise.env`); the same variables at run time override them for development.
+//! The one URL fixed when the Enterprise installer is built is the gateway (`ANT_COMPANY_GATEWAY`, see
+//! `scripts/enterprise.env`). The sign-in settings (issuer, client) are read from ant-queen's
+//! `/.well-known/ant-queen`, and each model's context window from its `/v1/models`, so they are set in
+//! one place. `ANT_COMPANY_*` variables, at build or run time, still override what ant-queen says.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -68,9 +70,15 @@ impl Config {
         let need = |name: &str, built: Option<&'static str>| {
             setting(name, built).ok_or_else(|| format!("this Enterprise build has no {name}; it is set when the installer is built"))
         };
+        let found = lock(&FOUND).clone();
+        let issuer = setting("ANT_COMPANY_ISSUER", option_env!("ANT_COMPANY_ISSUER"))
+            .or_else(|| found.as_ref().map(|f| f.issuer.clone()))
+            .ok_or("the company sign-in settings have not been read from ant-queen yet")?;
         let c = Self {
-            issuer: need("ANT_COMPANY_ISSUER", option_env!("ANT_COMPANY_ISSUER"))?.trim_end_matches('/').to_owned(),
-            client_id: setting("ANT_COMPANY_CLIENT_ID", option_env!("ANT_COMPANY_CLIENT_ID")).unwrap_or_else(|| "ant-code".to_owned()),
+            issuer: issuer.trim_end_matches('/').to_owned(),
+            client_id: setting("ANT_COMPANY_CLIENT_ID", option_env!("ANT_COMPANY_CLIENT_ID"))
+                .or_else(|| found.map(|f| f.client_id))
+                .unwrap_or_else(|| "ant-code".to_owned()),
             gateway: need("ANT_COMPANY_GATEWAY", option_env!("ANT_COMPANY_GATEWAY"))?.trim_end_matches('/').to_owned(),
             model: setting("ANT_COMPANY_MODEL", option_env!("ANT_COMPANY_MODEL")),
             context_window: setting("ANT_COMPANY_CONTEXT", option_env!("ANT_COMPANY_CONTEXT")).and_then(|v| v.parse().ok()),
@@ -155,6 +163,51 @@ pub fn current(home: &Path) -> Option<Saved> {
     Some(saved)
 }
 
+/// What ant-queen says about signing in, from `/.well-known/ant-queen`.
+#[derive(Clone)]
+struct Found {
+    issuer: String,
+    client_id: String,
+}
+static FOUND: Mutex<Option<Found>> = Mutex::new(None);
+/// Each model's context window, from the last `/v1/models`.
+static CONTEXTS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+/// The context window ant-queen gives this model alias, when it said.
+pub fn context_window(model: &str) -> Option<u64> {
+    lock(&CONTEXTS).iter().find(|(m, _)| m == model).map(|(_, w)| *w)
+}
+
+/// Reads the sign-in settings from ant-queen when the build does not carry them. Cheap once done, so
+/// every entry point calls it first.
+pub async fn discover() -> Result<(), String> {
+    if lock(&FOUND).is_some() {
+        return Ok(());
+    }
+    if setting("ANT_COMPANY_ISSUER", option_env!("ANT_COMPANY_ISSUER")).is_some() && setting("ANT_COMPANY_CLIENT_ID", option_env!("ANT_COMPANY_CLIENT_ID")).is_some() {
+        return Ok(());
+    }
+    let gateway = setting("ANT_COMPANY_GATEWAY", option_env!("ANT_COMPANY_GATEWAY"))
+        .ok_or("this Enterprise build has no ANT_COMPANY_GATEWAY; it is set when the installer is built")?;
+    let gateway = gateway.trim_end_matches('/');
+    plain_url("gateway", gateway)?;
+    let base = gateway.strip_suffix("/v1").unwrap_or(gateway);
+    let resp = http()?
+        .get(format!("{base}/.well-known/ant-queen"))
+        .send()
+        .await
+        .map_err(|e| format!("could not reach ant-queen: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("ant-queen gave no sign-in settings (HTTP {})", resp.status().as_u16()));
+    }
+    let body: Value = resp.json().await.map_err(|_| "ant-queen's sign-in settings are not valid JSON".to_owned())?;
+    let issuer = body.get("issuer").and_then(Value::as_str).ok_or("ant-queen's sign-in settings have no issuer")?.trim_end_matches('/').to_owned();
+    plain_url("sign-in", &issuer)?;
+    let client_id = body.get("client_id").and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or("ant-code").to_owned();
+    *lock(&FOUND) = Some(Found { issuer, client_id });
+    Ok(())
+}
+
 /// The access token in memory and when it stops working.
 static ACCESS: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 /// The model aliases ant-queen allows this person, from the last `/v1/models`.
@@ -208,6 +261,7 @@ pub fn sign_out(home: &Path) {
     let _ = ant_core::keychain::delete_provider_key(REFRESH_ENTRY);
     *lock(&ACCESS) = None;
     lock(&MODELS).clear();
+    lock(&CONTEXTS).clear();
 }
 
 fn http() -> Result<reqwest::Client, String> {
@@ -262,6 +316,7 @@ pub async fn access_token(home: &Path) -> Result<String, String> {
     {
         return Ok(token);
     }
+    discover().await?;
     let c = Config::load()?;
     let refresh = ant_core::keychain::stored_provider_key(REFRESH_ENTRY).ok_or("Sign in with your company account to use Ant Code.")?;
     let resp = http()?
@@ -290,6 +345,7 @@ pub async fn access_token(home: &Path) -> Result<String, String> {
 /// Asks ant-queen which models this person may use. Its refusal (no policy for their groups) is the
 /// message they see.
 pub async fn refresh_models(home: &Path) -> Result<Vec<String>, String> {
+    discover().await?;
     let c = Config::load()?;
     let token = access_token(home).await?;
     let resp = http()?
@@ -309,12 +365,19 @@ pub async fn refresh_models(home: &Path) -> Result<Vec<String>, String> {
         .and_then(Value::as_array)
         .map(|d| d.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned)).collect())
         .unwrap_or_default();
+    let contexts: Vec<(String, u64)> = body
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|d| d.iter().filter_map(|m| Some((m.get("id")?.as_str()?.to_owned(), m.get("context_window")?.as_u64()?))).collect())
+        .unwrap_or_default();
+    *lock(&CONTEXTS) = contexts;
     *lock(&MODELS) = list.clone();
     Ok(list)
 }
 
 /// Starts a device sign-in: returns the code to show and the page to open.
 pub async fn start_sign_in() -> Result<Value, String> {
+    discover().await?;
     let c = Config::load()?;
     let resp = http()?
         .post(c.endpoint("auth/device"))
@@ -340,6 +403,7 @@ pub async fn start_sign_in() -> Result<Value, String> {
 
 /// Waits for the person to finish the device sign-in, then keeps it. Returns [`status`].
 pub async fn finish_sign_in(home: &Path) -> Result<Value, String> {
+    discover().await?;
     let c = Config::load()?;
     let http = http()?;
     let (device_code, mut interval, until) = {
@@ -556,10 +620,15 @@ pub fn render_profile(p: &Profile) -> String {
 #[tauri::command]
 pub async fn company_status() -> Result<Value, String> {
     let home = crate::engine::ant_home()?;
+    let found = if enabled() { discover().await } else { Ok(()) };
     if enabled() && current(&home).is_some() && lock(&MODELS).is_empty() {
         return with_models_error(&home, refresh_models(&home).await);
     }
-    Ok(status(&home))
+    let mut out = status(&home);
+    if let Err(e) = found {
+        out["configError"] = json!(e);
+    }
+    Ok(out)
 }
 
 /// Starts the sign-in and opens the company's sign-in page with the code filled in.

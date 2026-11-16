@@ -508,10 +508,11 @@ async fn build_agent(
         let company = crate::company::Config::load()?;
         let saved = crate::company::current(&c.home).ok_or("Sign in with your company account to use Ant Code.")?;
         person = Some(saved.profile);
-        if s.context_window.is_none() {
-            s.context_window = company.context_window;
-        }
         let model = crate::company::models().1.ok_or("ant-queen gives your account no models; ask the gateway admin for an access policy.")?;
+        // The person's own setting wins, then an ANT_COMPANY_CONTEXT override, then what ant-queen says.
+        if s.context_window.is_none() {
+            s.context_window = company.context_window.or_else(|| crate::company::context_window(&model));
+        }
         (crate::company::client(&company, &c.home), model)
     } else {
         let chosen = ant_core::default_client(&s).map_err(|e| error_chain(&e))?;
