@@ -105,7 +105,15 @@ pub fn default_system_prompt(cwd: &Path) -> String {
          - After changing code, verify it (build, run tests) when practical.\n\
          - If a tool call fails, read the error, fix the cause, and try again rather than repeating \
            the same call.\n\
-         - Keep replies short and concrete.",
+         - Before your first tool call in a turn, say in one short sentence what you are about to \
+           do. Do not start working silently.\n\
+         - During multi-step work, post a one-line status update after each meaningful stage (what \
+           you found or finished, and what you do next) instead of chaining many tool calls with \
+           no text.\n\
+         - End every turn with a short summary: what you did, what you changed, and anything you \
+           could not do or verify.\n\
+         - Keep replies short and concrete, but never skip the announcement, the status updates \
+           or the final summary.",
         cwd = cwd.display(),
         os = std::env::consts::OS,
         shell = SHELL_NAME,

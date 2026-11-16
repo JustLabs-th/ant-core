@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useCompany } from '@/lib/company';
 import {
   CalendarClock,
   ChevronDown,
@@ -339,15 +340,7 @@ export function AppSidebar({
 
       <SidebarFooter className="border-t border-sidebar-border p-2">
         <div className="flex items-center justify-between gap-1 group-data-[collapsible=icon]:flex-col">
-          <div className="flex min-w-0 items-center gap-2 px-1 py-1 text-sm">
-            <Avatar className="size-6 shrink-0">
-              <AvatarFallback className="bg-muted text-xs font-medium uppercase text-foreground">A</AvatarFallback>
-            </Avatar>
-            <span className="min-w-0 truncate group-data-[collapsible=icon]:hidden">
-              <span className="font-medium">Ant Code</span>
-              {footerDetail && <span className="text-muted-foreground"> · {footerDetail}</span>}
-            </span>
-          </div>
+          <FooterIdentity detail={footerDetail} />
           <button
             type="button"
             aria-label="Settings"
@@ -361,5 +354,33 @@ export function AppSidebar({
       </SidebarFooter>
       <SidebarRail aria-label="Toggle sidebar from edge" />
     </Sidebar>
+  );
+}
+
+/** Who is using the app: the signed-in person and their department in the Enterprise build, else "Ant Code". */
+function FooterIdentity({ detail }: { detail?: string | null }) {
+  const profile = useCompany().status.profile;
+  const name = profile?.name || profile?.username || profile?.email;
+  const sub = profile?.department || profile?.title;
+  const initials = name
+    ? name.split(/\s+/).filter(Boolean).slice(0, 2).map(w => [...w][0]).join('')
+    : 'A';
+  return (
+    <div className="flex min-w-0 items-center gap-2 px-1 py-1 text-sm" title={name ? [name, sub, profile?.email].filter(Boolean).join('\n') : undefined}>
+      <Avatar className="size-7 shrink-0">
+        <AvatarFallback className="bg-muted text-xs font-medium uppercase text-foreground">{initials}</AvatarFallback>
+      </Avatar>
+      {name ? (
+        <span className="flex min-w-0 flex-col leading-tight group-data-[collapsible=icon]:hidden">
+          <span className="truncate font-medium">{name}</span>
+          {sub && <span className="truncate text-xs text-muted-foreground">{sub}</span>}
+        </span>
+      ) : (
+        <span className="min-w-0 truncate group-data-[collapsible=icon]:hidden">
+          <span className="font-medium">Ant Code</span>
+          {detail && <span className="text-muted-foreground"> · {detail}</span>}
+        </span>
+      )}
+    </div>
   );
 }

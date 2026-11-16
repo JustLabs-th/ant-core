@@ -390,8 +390,13 @@ pub async fn start_sign_in() -> Result<Value, String> {
     let user_code = d.get("user_code").and_then(Value::as_str).unwrap_or("");
     let uri = d.get("verification_uri").and_then(Value::as_str).unwrap_or("");
     let complete = d.get("verification_uri_complete").and_then(Value::as_str).unwrap_or(uri);
+    // The page link carries the code in its query (`?user_code=...`); only its scheme and host matter.
     for u in [uri, complete] {
-        plain_url("sign-in page", u)?;
+        let parsed = url::Url::parse(u).map_err(|_| "the company sign-in returned no valid page link".to_owned())?;
+        let host = |x: &str| url::Url::parse(x).ok().and_then(|p| p.host_str().map(str::to_owned));
+        if parsed.scheme() != "https" || parsed.host_str().map(str::to_owned) != host(&c.issuer) {
+            return Err(format!("the company sign-in returned a page on another site ({u})"));
+        }
     }
     *lock(&PENDING) = Some(Pending {
         device_code: device_code.to_owned(),
@@ -621,7 +626,9 @@ pub fn render_profile(p: &Profile) -> String {
 pub async fn company_status() -> Result<Value, String> {
     let home = crate::engine::ant_home()?;
     let found = if enabled() { discover().await } else { Ok(()) };
-    if enabled() && current(&home).is_some() && lock(&MODELS).is_empty() {
+    // Asked again each time (the window regains focus too), so models the admin adds show without a restart.
+    // A failed refresh keeps the last list.
+    if enabled() && current(&home).is_some() {
         return with_models_error(&home, refresh_models(&home).await);
     }
     let mut out = status(&home);

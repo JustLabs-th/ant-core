@@ -45,6 +45,13 @@ const PRESETS: Preset[] = [
   { id: 'deepseek', label: 'DeepSeek', provider: 'anthropic', baseUrl: 'https://api.deepseek.com/anthropic', models: ['deepseek-chat', 'deepseek-reasoner'], hint: 'api.deepseek.com (Anthropic-compatible)' },
   { id: 'openai', label: 'OpenAI', provider: 'openai', baseUrl: 'https://api.openai.com/v1', models: [], hint: 'api.openai.com' },
   { id: 'openrouter', label: 'OpenRouter', provider: 'openai', baseUrl: 'https://openrouter.ai/api/v1', models: [], hint: 'openrouter.ai' },
+  { id: 'gemini', label: 'Google Gemini', provider: 'openai', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', models: [], hint: 'generativelanguage.googleapis.com (OpenAI-compatible)' },
+  { id: 'groq', label: 'Groq', provider: 'openai', baseUrl: 'https://api.groq.com/openai/v1', models: [], hint: 'api.groq.com' },
+  { id: 'mistral', label: 'Mistral', provider: 'openai', baseUrl: 'https://api.mistral.ai/v1', models: [], hint: 'api.mistral.ai' },
+  { id: 'xai', label: 'xAI', provider: 'openai', baseUrl: 'https://api.x.ai/v1', models: [], hint: 'api.x.ai' },
+  { id: 'together', label: 'Together AI', provider: 'openai', baseUrl: 'https://api.together.xyz/v1', models: [], hint: 'api.together.xyz' },
+  { id: 'moonshot', label: 'Moonshot (Kimi)', provider: 'openai', baseUrl: 'https://api.moonshot.ai/v1', models: [], hint: 'api.moonshot.ai' },
+  { id: 'qwen', label: 'Qwen (Alibaba Cloud)', provider: 'openai', baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', models: [], hint: 'dashscope-intl.aliyuncs.com' },
   { id: 'ollama', label: 'Ollama', provider: 'openai', baseUrl: 'http://localhost:11434/v1', keyless: true, models: [], hint: 'Runs on this computer at localhost:11434. No key needed.' },
   { id: 'lmstudio', label: 'LM Studio', provider: 'openai', baseUrl: 'http://localhost:1234/v1', keyless: true, models: [], hint: 'Runs on this computer at localhost:1234. No key needed.' },
   { id: 'custom-openai', label: 'Custom (OpenAI-compatible)', provider: 'openai', baseUrl: null, models: [], hint: 'vLLM, gateways and other servers that speak the OpenAI API.' },
@@ -201,8 +208,8 @@ function ProviderEditor({ draft: initial, onDone, onCancel }: { draft: Draft; on
 
       {custom && (
         <label className="flex flex-col gap-1.5 text-sm">
-          Server URL
-          <Input value={draft.baseUrl} onChange={e => set({ baseUrl: e.target.value })} placeholder="https://" spellCheck={false} aria-label="Server URL" />
+          Base URL
+          <Input value={draft.baseUrl} onChange={e => set({ baseUrl: e.target.value })} placeholder={preset.provider === 'openai' ? 'https://your-server.com/v1' : 'https://your-server.com'} spellCheck={false} aria-label="Base URL" />
         </label>
       )}
 
