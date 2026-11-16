@@ -98,6 +98,9 @@ export function CompanyAccountPanel() {
         <Row label="Sign-in expires" value={expires} />
       </div>
       {status.modelsError && <p className="text-sm text-destructive">{status.modelsError}</p>}
+      {status.notice && (
+        <p className="whitespace-pre-line rounded-lg border px-4 py-3 text-sm text-muted-foreground">{status.notice}</p>
+      )}
       <p className="text-xs text-muted-foreground">Agent จะรู้ข้อมูลด้านบนว่ากำลังทำงานให้ใคร ส่วน token ของการเข้าสู่ระบบเก็บไว้ใน credential store ของ Windows และไม่ส่งให้ agent</p>
       <Button variant="outline" onClick={() => void companySignOut()}>
         <LogOut aria-hidden="true" />

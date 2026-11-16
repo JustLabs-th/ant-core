@@ -504,15 +504,42 @@ async fn build_agent(
     let mut s = settings_for(c, cwd)?;
     // The Enterprise build talks only to the company gateway, with the signed-in person's key.
     let mut person = None;
+    // What ant-queen says about the chosen model, and the company's instructions (Enterprise only).
+    let mut company_model = crate::company::ModelInfo::default();
+    let mut company_instructions = String::new();
     let (client, model): (Arc<dyn ModelClient>, String) = if crate::company::enabled() {
         let company = crate::company::Config::load()?;
         let saved = crate::company::current(&c.home).ok_or("Sign in with your company account to use Ant Code.")?;
         person = Some(saved.profile);
         let model = crate::company::models().1.ok_or("ant-queen gives your account no models; ask the gateway admin for an access policy.")?;
         // The person's own setting wins, then an ANT_COMPANY_CONTEXT override, then what ant-queen says.
+        company_model = crate::company::model_info(&model);
         if s.context_window.is_none() {
-            s.context_window = company.context_window.or_else(|| crate::company::context_window(&model));
+            s.context_window = company.context_window.or(company_model.context_window);
         }
+        if s.max_tokens.is_none() {
+            s.max_tokens = company_model.default_max_tokens;
+        }
+        // A model ant-queen marks as not thinking gets no budget; otherwise the person's, then the alias's.
+        if company_model.thinking == Some(false) {
+            s.thinking_budget = None;
+        } else if s.thinking_budget.is_none() {
+            s.thinking_budget = company_model.thinking_budget;
+        }
+        let rules = crate::company::client_config().unwrap_or_default();
+        if s.max_steps.is_none() && rules.max_steps > 0 {
+            s.max_steps = Some(rules.max_steps);
+        }
+        let mode = s.mode.or_else(|| PermissionMode::parse(&rules.default_mode)).unwrap_or_default();
+        s.mode = Some(crate::company::allowed_mode(mode));
+        // Company deny rules add to the person's own; one ant-queen accepted but this build cannot parse is skipped.
+        for raw in &rules.deny_rules {
+            match ant_core::policy::Rule::parse(raw) {
+                Ok(rule) => s.permissions.deny.push(rule),
+                Err(e) => eprintln!("company deny rule skipped: {e}"),
+            }
+        }
+        company_instructions = rules.instructions;
         (crate::company::client(&company, &c.home), model)
     } else {
         let chosen = ant_core::default_client(&s).map_err(|e| error_chain(&e))?;
@@ -525,6 +552,9 @@ async fn build_agent(
     }
     if let Some(p) = &person {
         config.system_prompt.push_str(&crate::company::render_profile(p));
+    }
+    if !company_instructions.trim().is_empty() {
+        config.system_prompt.push_str(&format!("\n\n# Company instructions\n{}", company_instructions.trim()));
     }
     config.system_prompt.push_str(CHAT_FORMATTING);
     config.thinking_budget = s.thinking_budget;
@@ -541,6 +571,8 @@ async fn build_agent(
         config.context = ContextLimits { window, ..ContextLimits::default() };
     }
     let (images, pdf) = s.media.map_or((true, true), MediaSettings::flags);
+    // Never send what ant-queen says the model cannot read.
+    let (images, pdf) = (images && company_model.images != Some(false), pdf && company_model.pdf != Some(false));
     let permissions: Arc<dyn PermissionHandler> = Arc::new(UiPermissions {
         app: app.clone(),
         connection: c.id,
@@ -928,7 +960,11 @@ async fn start_turn(app: &AppHandle, c: &Arc<Connection>, params: &Value) -> Res
             return Err(e);
         }
         if let Some(mode) = params.get("mode").and_then(Value::as_str) {
-            a.set_mode(PermissionMode::parse(mode).ok_or_else(|| format!("unknown mode `{mode}`"))?);
+            let mut mode = PermissionMode::parse(mode).ok_or_else(|| format!("unknown mode `{mode}`"))?;
+            if crate::company::enabled() {
+                mode = crate::company::allowed_mode(mode);
+            }
+            a.set_mode(mode);
         }
     }
     crate::changes::note_baseline(&thread_id, &cwd);

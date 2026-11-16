@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use ant_core::LlmError;
+use ant_core::PermissionMode;
 use ant_core::llm::{DeltaSink, ModelClient, ModelRequest, OpenAiClient};
 use ant_core::types::ModelResponse;
 
@@ -170,12 +171,93 @@ struct Found {
     client_id: String,
 }
 static FOUND: Mutex<Option<Found>> = Mutex::new(None);
-/// Each model's context window, from the last `/v1/models`.
-static CONTEXTS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+/// What ant-queen says about a model alias, from the last `/v1/models`. `None` means it did not
+/// say, so the app's own default applies.
+#[derive(Debug, Clone, Default)]
+pub struct ModelInfo {
+    pub context_window: Option<u64>,
+    pub images: Option<bool>,
+    pub pdf: Option<bool>,
+    pub thinking: Option<bool>,
+    pub thinking_budget: Option<u32>,
+    pub default_max_tokens: Option<u32>,
+}
+static MODEL_INFO: Mutex<Vec<(String, ModelInfo)>> = Mutex::new(Vec::new());
 
-/// The context window ant-queen gives this model alias, when it said.
-pub fn context_window(model: &str) -> Option<u64> {
-    lock(&CONTEXTS).iter().find(|(m, _)| m == model).map(|(_, w)| *w)
+/// What ant-queen says about this model alias.
+pub fn model_info(model: &str) -> ModelInfo {
+    lock(&MODEL_INFO).iter().find(|(m, _)| m == model).map(|(_, i)| i.clone()).unwrap_or_default()
+}
+
+fn read_model_info(m: &Value) -> Option<(String, ModelInfo)> {
+    let n = |k: &str| m.get(k).and_then(Value::as_u64);
+    let b = |k: &str| m.get(k).and_then(Value::as_bool);
+    Some((
+        m.get("id")?.as_str()?.to_owned(),
+        ModelInfo {
+            context_window: n("context_window"),
+            images: b("images"),
+            pdf: b("pdf"),
+            thinking: b("thinking"),
+            thinking_budget: n("thinking_budget").and_then(|v| u32::try_from(v).ok()),
+            default_max_tokens: n("default_max_tokens").and_then(|v| u32::try_from(v).ok()),
+        },
+    ))
+}
+
+/// The company's settings for the app, set by an ant-queen Owner (`/v1/client-config`). Empty
+/// values leave the app's defaults. The app applies them itself; the gateway enforces models,
+/// rates, budgets and logging whatever the app does.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ClientConfig {
+    pub default_model: String,
+    pub default_mode: String,
+    pub max_mode: String,
+    pub max_steps: usize,
+    pub deny_rules: Vec<String>,
+    pub instructions: String,
+    pub notice: String,
+    pub retention_days: u32,
+    pub capture_encryption: bool,
+}
+static CLIENT: Mutex<Option<ClientConfig>> = Mutex::new(None);
+
+/// The company's settings, from the last successful `/v1/client-config`.
+pub fn client_config() -> Option<ClientConfig> {
+    lock(&CLIENT).clone()
+}
+
+fn mode_rank(m: PermissionMode) -> u8 {
+    match m {
+        PermissionMode::Plan => 0,
+        PermissionMode::Default => 1,
+        PermissionMode::AcceptEdits => 2,
+        PermissionMode::Auto => 3,
+    }
+}
+
+/// `wanted`, unless the company allows only less permissive modes; then the most permissive one
+/// it allows. Modes from most to least restrictive: plan, default, accept-edits, auto.
+pub fn allowed_mode(wanted: PermissionMode) -> PermissionMode {
+    match client_config().and_then(|c| PermissionMode::parse(&c.max_mode)) {
+        Some(max) if mode_rank(wanted) > mode_rank(max) => max,
+        _ => wanted,
+    }
+}
+
+/// What people are told about recording: the company's notice, else one built from how ant-queen
+/// keeps conversations.
+pub fn notice() -> Option<String> {
+    let c = client_config()?;
+    if !c.notice.is_empty() {
+        return Some(c.notice);
+    }
+    Some(format!(
+        "Conversations through the company gateway are recorded{} and kept for {} days.",
+        if c.capture_encryption { ", encrypted," } else { "" },
+        c.retention_days
+    ))
 }
 
 /// Reads the sign-in settings from ant-queen when the build does not carry them. Cheap once done, so
@@ -228,7 +310,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The models to offer, and the one to start with.
 pub fn models() -> (Vec<String>, Option<String>) {
     let list = lock(&MODELS).clone();
-    let want = Config::load().ok().and_then(|c| c.model);
+    // An ANT_COMPANY_MODEL override first, then the company's default from ant-queen.
+    let want = Config::load()
+        .ok()
+        .and_then(|c| c.model)
+        .or_else(|| client_config().map(|c| c.default_model).filter(|m| !m.is_empty()));
     let default = match want {
         Some(m) if list.is_empty() || list.contains(&m) => Some(m),
         _ => list.first().cloned(),
@@ -253,6 +339,8 @@ pub fn status(home: &Path) -> Value {
         "model": model,
         "models": list,
         "gateway": config.as_ref().ok().map(|c| &c.gateway),
+        "notice": notice(),
+        "maxMode": client_config().map(|c| c.max_mode).filter(|m| !m.is_empty()),
     })
 }
 
@@ -261,7 +349,8 @@ pub fn sign_out(home: &Path) {
     let _ = ant_core::keychain::delete_provider_key(REFRESH_ENTRY);
     *lock(&ACCESS) = None;
     lock(&MODELS).clear();
-    lock(&CONTEXTS).clear();
+    lock(&MODEL_INFO).clear();
+    *lock(&CLIENT) = None;
 }
 
 fn http() -> Result<reqwest::Client, String> {
@@ -350,7 +439,7 @@ pub async fn refresh_models(home: &Path) -> Result<Vec<String>, String> {
     let token = access_token(home).await?;
     let resp = http()?
         .get(format!("{}/models", c.gateway))
-        .bearer_auth(token)
+        .bearer_auth(&token)
         .send()
         .await
         .map_err(|e| format!("could not reach ant-queen: {e}"))?;
@@ -365,13 +454,20 @@ pub async fn refresh_models(home: &Path) -> Result<Vec<String>, String> {
         .and_then(Value::as_array)
         .map(|d| d.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned)).collect())
         .unwrap_or_default();
-    let contexts: Vec<(String, u64)> = body
+    let info: Vec<(String, ModelInfo)> = body
         .get("data")
         .and_then(Value::as_array)
-        .map(|d| d.iter().filter_map(|m| Some((m.get("id")?.as_str()?.to_owned(), m.get("context_window")?.as_u64()?))).collect())
+        .map(|d| d.iter().filter_map(read_model_info).collect())
         .unwrap_or_default();
-    *lock(&CONTEXTS) = contexts;
+    *lock(&MODEL_INFO) = info;
     *lock(&MODELS) = list.clone();
+    // The company's settings for the app. A failure keeps the last ones; an older ant-queen has none.
+    if let Ok(resp) = http()?.get(format!("{}/client-config", c.gateway)).bearer_auth(&token).send().await
+        && resp.status().is_success()
+        && let Ok(cfg) = resp.json::<ClientConfig>().await
+    {
+        *lock(&CLIENT) = Some(cfg);
+    }
     Ok(list)
 }
 
@@ -735,5 +831,26 @@ mod tests {
         assert!(plain_url("g", "http://localhost:8080/v1").is_ok());
         assert!(plain_url("g", "http://queen.corp/v1").is_err());
         assert!(plain_url("g", "https://u:p@queen.corp/v1").is_err());
+    }
+
+    #[test]
+    fn reads_model_info_and_company_limits() {
+        let (id, info) = read_model_info(&json!({"id": "SRT-V1", "context_window": 32768, "images": false, "thinking": true, "thinking_budget": 500, "default_max_tokens": 800})).unwrap();
+        assert_eq!(id, "SRT-V1");
+        assert_eq!((info.context_window, info.images, info.pdf, info.thinking), (Some(32768), Some(false), None, Some(true)));
+        assert_eq!((info.thinking_budget, info.default_max_tokens), (Some(500), Some(800)));
+
+        // One test, because these read the shared company settings.
+        *lock(&CLIENT) = None;
+        assert_eq!(allowed_mode(PermissionMode::Auto), PermissionMode::Auto);
+        assert_eq!(notice(), None);
+        *lock(&CLIENT) = Some(ClientConfig { max_mode: "accept-edits".into(), retention_days: 30, capture_encryption: true, ..Default::default() });
+        assert_eq!(allowed_mode(PermissionMode::Auto), PermissionMode::AcceptEdits);
+        assert_eq!(allowed_mode(PermissionMode::Plan), PermissionMode::Plan);
+        assert_eq!(notice().as_deref(), Some("Conversations through the company gateway are recorded, encrypted, and kept for 30 days."));
+        *lock(&CLIENT) = Some(ClientConfig { max_mode: "plan".into(), notice: "Read the policy.".into(), ..Default::default() });
+        assert_eq!(allowed_mode(PermissionMode::Default), PermissionMode::Plan);
+        assert_eq!(notice().as_deref(), Some("Read the policy."));
+        *lock(&CLIENT) = None;
     }
 }
