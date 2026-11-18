@@ -1,11 +1,18 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Plug, RefreshCw, Search, Server } from 'lucide-react';
+import { Building2, Plug, RefreshCw, Search, Server } from 'lucide-react';
 import { BrandIcon, LogoImage, brandFor } from '@/components/connectors/brand-icon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { codex, type Connector, type McpServer } from '@/lib/codex';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import {
+  companyConnectors,
+  connectCompanyConnector,
+  disconnectCompanyConnector,
+  useCompany,
+  type CompanyConnector,
+} from '@/lib/company';
 
 const statusLabels: Record<string, string> = {
   connected: 'Connected',
@@ -71,20 +78,63 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
   const [apps, setApps] = useState<Connector[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const company = useCompany();
+  const companyOn = company.status.enterprise && !!company.status.signedIn;
+  const [companyList, setCompanyList] = useState<CompanyConnector[]>([]);
+  const [companyError, setCompanyError] = useState('');
+  /** Connectors whose sign-in page was opened; the tools appear after a reload. */
+  const [opened, setOpened] = useState<string[]>([]);
 
-  const loadEngine = useCallback(async (reload: boolean) => {
-    setBusy(true);
-    setError('');
+  const loadCompany = useCallback(async () => {
+    if (!companyOn) return;
     try {
-      if (reload) await codex.reloadMcp();
-      setServers(await codex.mcpServers());
-            setApps(await codex.connectors().catch(() => []));
+      setCompanyList(await companyConnectors());
+      setCompanyError('');
     } catch (reason) {
-      setError(String(reason));
+      setCompanyError(String(reason));
+    }
+  }, [companyOn]);
+
+  const loadEngine = useCallback(
+    async (reload: boolean) => {
+      setBusy(true);
+      setError('');
+      try {
+        if (reload) await codex.reloadMcp();
+        setServers(await codex.mcpServers());
+        setApps(await codex.connectors().catch(() => []));
+        await loadCompany();
+        if (reload) setOpened([]);
+      } catch (reason) {
+        setError(String(reason));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [loadCompany],
+  );
+
+  const connect = async (name: string) => {
+    try {
+      await connectCompanyConnector(name);
+      setOpened(list => [...new Set([...list, name])]);
+    } catch (reason) {
+      setCompanyError(String(reason));
+    }
+  };
+  const disconnect = async (name: string) => {
+    setBusy(true);
+    try {
+      await disconnectCompanyConnector(name);
+      await codex.reloadMcp();
+      setServers(await codex.mcpServers());
+      await loadCompany();
+    } catch (reason) {
+      setCompanyError(String(reason));
     } finally {
       setBusy(false);
     }
-  }, []);
+  };
 
   useEffect(() => {
     if (engineReady) void loadEngine(false);
@@ -161,6 +211,52 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
 
         {tab === 'yours' ? (
           <>
+            {companyOn && (
+              <Section title="Company connectors" count={companyList.length}>
+                {companyList.map(c => (
+                  <Card
+                    key={c.name}
+                    icon={
+                      <BrandIcon brand={brandFor(c.name)} fallback={<Building2 className="size-6" aria-hidden="true" />} />
+                    }
+                    name={c.name}
+                    description={
+                      c.auth === 'shared'
+                        ? 'Uses the company account'
+                        : c.connected
+                          ? `Connected as ${c.account || 'you'}`
+                          : opened.includes(c.name)
+                            ? 'After allowing access in the browser, press โหลดใหม่ and start a new chat'
+                            : 'Connect your own account to use its tools'
+                    }
+                    by="company gateway"
+                    action={
+                      c.auth === 'shared' ? (
+                        <Badge variant="secondary">Ready</Badge>
+                      ) : c.connected ? (
+                        <Button variant="outline" size="sm" disabled={busy} onClick={() => void disconnect(c.name)}>
+                          Disconnect
+                        </Button>
+                      ) : (
+                        <Button size="sm" disabled={busy} onClick={() => void connect(c.name)}>
+                          Connect
+                        </Button>
+                      )
+                    }
+                  />
+                ))}
+              </Section>
+            )}
+            {companyOn && companyError && (
+              <p role="alert" className="text-sm text-destructive">
+                {companyError}
+              </p>
+            )}
+            {companyOn && !companyError && companyList.length === 0 && (
+              <p className="text-sm text-muted-foreground">
+                The company has not given your account any connectors yet.
+              </p>
+            )}
             <Section title="MCP servers" count={yoursServers.length}>
               {yoursServers.map(server => (
                 <Card

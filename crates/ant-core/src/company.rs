@@ -511,6 +511,65 @@ pub async fn refresh_models(home: &Path) -> Result<Vec<String>, String> {
     Ok(list)
 }
 
+/// The MCP server name the company's connectors appear under: their tools are
+/// `mcp__ant-queen__<connector>__<tool>`.
+pub const MCP_SERVER: &str = "ant-queen";
+
+/// Adds the company's connectors (ant-queen's `/v1/mcp`) to `manager` when this is the Enterprise
+/// build and someone is signed in. Every request carries a fresh company access token, so the
+/// connection keeps working as tokens are refreshed. Which connectors and tools appear is up to
+/// ant-queen (the person's access policy); one that needs the person's own account offers a
+/// `<connector>__connect_account` tool until they connect it.
+pub async fn add_mcp(manager: &mut crate::McpManager, home: &Path) {
+    if !enabled() || current(home).is_none() {
+        return;
+    }
+    let Ok(c) = Config::load() else { return };
+    let home = home.to_owned();
+    let token: crate::mcp::TokenSource = Arc::new(move || {
+        let home = home.clone();
+        Box::pin(async move { access_token(&home).await })
+    });
+    manager.add_with_token(MCP_SERVER, &format!("{}/mcp", c.gateway), token).await;
+}
+
+/// The company connectors this person may use, from ant-queen's `/v1/connectors`:
+/// `[{name, auth, connected, account?, connect_url?}]`. `connect_url` is a personal link, valid
+/// for a few minutes, that connects the person's own account.
+pub async fn connectors(home: &Path) -> Result<Value, String> {
+    discover().await?;
+    let c = Config::load()?;
+    let token = access_token(home).await?;
+    let resp = http()?.get(format!("{}/connectors", c.gateway)).bearer_auth(&token).send().await.map_err(|e| unreachable("ant-queen", &e))?;
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let said = body.pointer("/error/message").and_then(Value::as_str).unwrap_or("no reason given");
+        return Err(format!("ant-queen refused (HTTP {}): {said}", status.as_u16()));
+    }
+    Ok(body.get("connectors").cloned().unwrap_or_else(|| json!([])))
+}
+
+/// Forgets this person's account for a company connector (ant-queen keeps no token for it afterwards).
+pub async fn disconnect_connector(home: &Path, name: &str) -> Result<(), String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("not a connector name".to_owned());
+    }
+    discover().await?;
+    let c = Config::load()?;
+    let token = access_token(home).await?;
+    let resp = http()?
+        .delete(format!("{}/connectors/{name}/connection", c.gateway))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| unreachable("ant-queen", &e))?;
+    match resp.status().as_u16() {
+        204 | 404 => Ok(()),
+        s => Err(format!("ant-queen refused (HTTP {s})")),
+    }
+}
+
 /// Starts a device sign-in: returns the code to show and the page to open.
 pub async fn start_sign_in() -> Result<Value, String> {
     discover().await?;

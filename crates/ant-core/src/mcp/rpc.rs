@@ -164,6 +164,9 @@ pub(crate) struct HttpConn {
     http: reqwest::Client,
     url: String,
     headers: BTreeMap<String, String>,
+    /// Where a bearer token comes from when it changes over time (a sign-in that refreshes); asked
+    /// before every request.
+    token: Option<super::TokenSource>,
     session: Mutex<Option<String>>,
     next_id: AtomicU64,
 }
@@ -175,7 +178,14 @@ impl HttpConn {
             .user_agent(concat!("ant-code/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| McpError::Http(e.to_string()))?;
-        Ok(Self { http, url, headers, session: Mutex::new(None), next_id: AtomicU64::new(1) })
+        Ok(Self { http, url, headers, token: None, session: Mutex::new(None), next_id: AtomicU64::new(1) })
+    }
+
+    /// A connection that sends `Authorization: Bearer <token>` with a token fetched for each request.
+    pub fn with_token(url: String, token: super::TokenSource) -> Result<Self, McpError> {
+        let mut conn = Self::new(url, BTreeMap::new())?;
+        conn.token = Some(token);
+        Ok(conn)
     }
 
     async fn post(&self, body: &Value, timeout: Duration) -> Result<reqwest::Response, McpError> {
@@ -188,6 +198,10 @@ impl HttpConn {
         for (k, v) in &self.headers {
             req = req.header(k, v);
         }
+        if let Some(token) = &self.token {
+            let t = token().await.map_err(McpError::Http)?;
+            req = req.bearer_auth(t);
+        }
         if let Some(session) = lock(&self.session).clone() {
             req = req.header("Mcp-Session-Id", session);
         }
@@ -198,6 +212,7 @@ impl HttpConn {
         if !resp.status().is_success() {
             let status = resp.status();
             let hint = match status.as_u16() {
+                401 | 403 if self.token.is_some() => " (sign in again)",
                 401 | 403 => " (check the `headers` for this server in settings.json)",
                 _ => "",
             };

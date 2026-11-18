@@ -72,6 +72,28 @@ export async function companySignOut(): Promise<void> {
   set({ status: await invoke<CompanyStatus>('company_sign_out'), error: null });
 }
 
+/** A company connector (from ant-queen): its tools come through the company gateway. */
+export interface CompanyConnector {
+  name: string;
+  /** shared: everyone uses the company's account; per_user: each person connects their own. */
+  auth: 'shared' | 'per_user';
+  connected: boolean;
+  account?: string;
+}
+
+export async function companyConnectors(): Promise<CompanyConnector[]> {
+  return invoke<CompanyConnector[]>('company_connectors');
+}
+
+/** Opens the browser to connect the person's own account; afterwards reload the connectors. */
+export async function connectCompanyConnector(name: string): Promise<void> {
+  await invoke('company_connector_connect', { name });
+}
+
+export async function disconnectCompanyConnector(name: string): Promise<void> {
+  await invoke('company_connector_disconnect', { name });
+}
+
 void refreshCompany();
 
 export function useCompany(): State {

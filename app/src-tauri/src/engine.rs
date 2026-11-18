@@ -94,7 +94,9 @@ struct Connection {
     id: u64,
     home: PathBuf,
     store: SessionStore,
-    mcp: Arc<McpManager>,
+    /// The user's own MCP servers and, in the Enterprise build, the company's connectors. Replaced
+    /// on reload; threads keep the tools they started with.
+    mcp: StdMutex<Arc<McpManager>>,
     /// MCP servers from a project's settings, started once it was approved.
     project_mcp: Mutex<HashMap<PathBuf, Arc<McpManager>>>,
     threads: Mutex<HashMap<String, Thread>>,
@@ -224,24 +226,43 @@ pub async fn codex_connect(bridge: State<'_, Bridge>) -> Result<Value, String> {
         }
         other => error_chain(&other),
     })?; }
-    // The user's own MCP servers; a project's start per folder once approved (see build_agent).
-    let mcp = if settings.mcp_servers.is_empty() {
-        McpManager::default()
-    } else {
-        McpManager::connect(&settings.mcp_servers, &home).await
-    };
+    // The user's own MCP servers and the company's connectors; a project's start per folder once
+    // approved (see build_agent).
+    let mcp = connect_mcp(&settings.mcp_servers, &home).await;
     let id = bridge.generation.fetch_add(1, Ordering::Relaxed) + 1;
     let c = Arc::new(Connection {
         id,
         store: SessionStore::new(home.join("sessions")),
         home,
-        mcp: Arc::new(mcp),
+        mcp: StdMutex::new(Arc::new(mcp)),
         project_mcp: Mutex::new(HashMap::new()),
         threads: Mutex::new(HashMap::new()),
     });
     let out = info(&c);
     *guard = Some(c);
     Ok(out)
+}
+
+async fn connect_mcp(servers: &std::collections::BTreeMap<String, ant_core::McpServerConfig>, home: &Path) -> McpManager {
+    let mut m = if servers.is_empty() { McpManager::default() } else { McpManager::connect(servers, home).await };
+    crate::company::add_mcp(&mut m, home).await;
+    m
+}
+
+impl Connection {
+    fn mcp(&self) -> Arc<McpManager> {
+        self.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Connects the MCP servers again: after settings.json changed, after signing in, or after the
+    /// person connected an account to a company connector (which changes the tools it offers).
+    async fn reload_mcp(&self) -> Result<(), String> {
+        let settings = load_settings_files(Some(&self.home.join("settings.json")), &[])
+            .map_err(|e| format!("~/.ant/settings.json: {}", error_chain(&e)))?;
+        let m = connect_mcp(&settings.mcp_servers, &self.home).await;
+        *self.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(m);
+        Ok(())
+    }
 }
 
 fn info(c: &Connection) -> Value {
@@ -354,8 +375,8 @@ pub async fn codex_request(app: AppHandle, bridge: State<'_, Bridge>, method: St
             c.threads.lock().await.remove(&id);
             Ok(json!({}))
         }
-        "mcpServerStatus/list" => Ok(mcp_status(&c.mcp)),
-        "config/mcpServer/reload" => Ok(json!({})),
+        "mcpServerStatus/list" => Ok(mcp_status(&c.mcp())),
+        "config/mcpServer/reload" => c.reload_mcp().await.map(|()| json!({})),
         "app/list" => Ok(json!({"data": [], "nextCursor": null})),
         other => Err(format!("ant does not support `{other}` yet")),
     }
@@ -603,7 +624,15 @@ async fn build_agent(
     agent.set_scratch_root(c.home.join("scratch"));
     agent.set_agent_definitions(load_custom(Some(&c.home), Some(&cwd.join(".ant"))).agents);
     agent.enable_subagents();
-    for tool in c.mcp.tools() {
+    // Signed in after the app connected: bring in the company's connectors now.
+    if crate::company::enabled()
+        && crate::company::current(&c.home).is_some()
+        && !c.mcp().has(crate::company::MCP_SERVER)
+        && let Err(e) = c.reload_mcp().await
+    {
+        eprintln!("could not reload MCP servers: {e}");
+    }
+    for tool in c.mcp().tools() {
         agent.register_tool(tool);
     }
     if !s.project_mcp_servers.is_empty() && trust::is_trusted(&c.home, trust::Kind::McpServers, cwd, &s.project_mcp_servers) {

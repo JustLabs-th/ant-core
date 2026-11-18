@@ -45,6 +45,10 @@ const MAX_TOOL_NAME: usize = 64;
 const MAX_DESCRIPTION_CHARS: usize = 2_000;
 const MAX_TOOLS_PER_SERVER: usize = 100;
 
+/// Gives a current bearer token for a server reached with a sign-in rather than fixed headers.
+pub type TokenSource =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>> + Send + Sync>;
+
 /// The last few lines a server printed on stderr, for error messages.
 type StderrTail = Arc<std::sync::Mutex<Vec<String>>>;
 const STDERR_TAIL_LINES: usize = 5;
@@ -179,6 +183,15 @@ impl McpClient {
             }
             (Err(e), _) => Err(e),
         }
+    }
+
+    /// Reaches an HTTP server with a bearer token asked from `token` for every request, so a
+    /// refreshing sign-in keeps working, and completes the handshake.
+    pub async fn connect_with_token(server: &str, url: &str, token: TokenSource) -> Result<Self, McpError> {
+        let transport = Transport::Http(HttpConn::with_token(url.to_owned(), token)?);
+        let client = Self { server: server.to_owned(), transport, call_timeout: Duration::from_secs(DEFAULT_CALL_TIMEOUT_SECS) };
+        client.initialize().await?;
+        Ok(client)
     }
 
     /// For tests: a client over any pair of streams.
@@ -414,6 +427,31 @@ impl McpManager {
         manager
     }
 
+    /// Adds an HTTP server reached with a bearer token from `token` (see `McpClient::connect_with_token`).
+    /// Like `connect`, a server that cannot be used is recorded in `failures`, not returned as an error.
+    pub async fn add_with_token(&mut self, server: &str, url: &str, token: TokenSource) {
+        let result = async {
+            validate_server_name(server).map_err(McpError::Protocol)?;
+            let client = McpClient::connect_with_token(server, url, token).await?;
+            let tools = client.list_tools().await?;
+            Ok::<_, McpError>((Arc::new(client), tools))
+        }
+        .await;
+        match result {
+            Ok((client, infos)) => self.add(server, &client, infos),
+            Err(e) => {
+                let reason = error_chain(&e);
+                tracing::warn!(server, error = %reason, "MCP server not available");
+                self.failures.push((server.to_owned(), reason));
+            }
+        }
+    }
+
+    /// Whether a server of this name connected or was tried and failed.
+    pub fn has(&self, server: &str) -> bool {
+        self.servers.iter().any(|s| s.name == server) || self.failures.iter().any(|(n, _)| n == server)
+    }
+
     fn add(&mut self, server: &str, client: &Arc<McpClient>, infos: Vec<McpToolInfo>) {
         let mut names = Vec::new();
         for info in infos {
@@ -606,6 +644,90 @@ mod tests {
         let manager = McpManager::connect(&configs, Path::new(".")).await;
         assert!(manager.tools().is_empty());
         assert_eq!(manager.failures.len(), 2, "{:?}", manager.failures);
+    }
+
+    /// An MCP server over HTTP that answers only requests carrying a bearer token, and records them.
+    async fn token_checking_server(seen: Arc<std::sync::Mutex<Vec<String>>>) -> String {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (head, body) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break (head.to_owned(), body[..len].to_owned());
+                            }
+                        }
+                    };
+                    let auth = head.lines().find_map(|l| l.strip_prefix("authorization: ").or_else(|| l.strip_prefix("Authorization: "))).unwrap_or("").to_owned();
+                    seen.lock().unwrap().push(auth.clone());
+                    let reply = if !auth.starts_with("Bearer t") {
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                    } else {
+                        let msg: Value = serde_json::from_str(&body).unwrap();
+                        let out = match (msg.get("id"), msg["method"].as_str()) {
+                            (None, _) => None,
+                            (Some(_), Some("initialize")) => Some(json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "serverInfo": {"name": "queen"}})),
+                            (Some(_), Some("tools/list")) => Some(json!({"tools": [{"name": "gitea__get_me", "inputSchema": {"type": "object"}}]})),
+                            (Some(_), _) => Some(json!({"content": [{"type": "text", "text": format!("as {auth}")}]})),
+                        };
+                        match out {
+                            None => "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                            Some(result) => {
+                                let b = json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}).to_string();
+                                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                            }
+                        }
+                    };
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}/v1/mcp")
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_server_gets_a_fresh_token_on_every_request() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = token_checking_server(seen.clone()).await;
+        let n = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = n.clone();
+        let token: TokenSource = Arc::new(move || {
+            let i = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Box::pin(async move { Ok(format!("t{i}")) })
+        });
+        let mut manager = McpManager::default();
+        manager.add_with_token("ant-queen", &url, token).await;
+        assert!(manager.failures.is_empty(), "{:?}", manager.failures);
+        assert!(manager.has("ant-queen") && !manager.has("other"));
+        assert_eq!(manager.servers[0].tools, ["mcp__ant-queen__gitea__get_me"]);
+        let out = manager.tools()[0].call(json!({}), &ToolContext::new(".")).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        // initialize, initialized, tools/list, tools/call: each asked the source for its own token.
+        assert_eq!(seen, ["Bearer t1", "Bearer t2", "Bearer t3", "Bearer t4"]);
+        assert_eq!(out, "as Bearer t4");
+
+        // No token (signed out): recorded as a failure, not a crash.
+        let none: TokenSource = Arc::new(|| Box::pin(async { Err("Sign in again.".to_owned()) }));
+        let mut manager = McpManager::default();
+        manager.add_with_token("ant-queen", &url, none).await;
+        assert!(manager.tools().is_empty() && manager.has("ant-queen"));
+        assert!(manager.failures[0].1.contains("Sign in again."), "{:?}", manager.failures);
     }
 
     #[test]
