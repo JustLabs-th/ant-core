@@ -140,6 +140,41 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
     if (engineReady) void loadEngine(false);
   }, [engineReady, loadEngine]);
 
+  // While a sign-in page is open in the browser, watch for the connection to land; then connect the
+  // MCP servers again so the connector's own tools replace its connect tool. Coming back to the
+  // window checks at once. Gives up after five minutes (the sign-in link has expired by then).
+  useEffect(() => {
+    if (!engineReady || opened.length === 0) return;
+    let stopped = false;
+    const until = Date.now() + 5 * 60_000;
+    const check = async () => {
+      if (stopped) return;
+      if (Date.now() > until) {
+        setOpened([]);
+        return;
+      }
+      try {
+        const list = await companyConnectors();
+        if (stopped) return;
+        setCompanyList(list);
+        if (list.some(c => opened.includes(c.name) && c.connected)) {
+          stopped = true;
+          await loadEngine(true);
+        }
+      } catch {
+        // Keep waiting; the reload button still works.
+      }
+    };
+    const timer = window.setInterval(() => void check(), 3000);
+    const onFocus = () => void check();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [engineReady, opened, loadEngine]);
+
   const needle = query.trim().toLowerCase();
   const yoursServers = useMemo(
     () =>
