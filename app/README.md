@@ -68,3 +68,22 @@ runtime environment overrides as before. Cargo tracks changes to these build set
 - No scheduled tasks (the original UI had them, tied to its old engine).
 
 See [SHADCN-LICENSE.md](SHADCN-LICENSE.md) for the upstream component license.
+
+## Releases and updates
+
+Personal and Enterprise check the same public GitHub releases repository. Personal reads
+`latest.json`; Enterprise reads `latest-enterprise.json`. Each manifest points to that edition's
+signed installer. Enterprise retains its separate application identity and compiled company
+settings; it never installs the Personal artifact.
+
+Run `scripts/release.ps1 -NoPublish` to build and stage both editions, or omit `-NoPublish` to
+publish both installers and manifests in one release. The script requires the signing key and
+`scripts/enterprise.env` (or `-EnterpriseEnvFile`). It builds Personal with company overrides
+cleared, then Enterprise with its company settings, and restores the caller's environment.
+Both manifests must be included in every latest release. Continue using the same company
+gateway settings for Enterprise releases intended for those installations.
+
+Existing Enterprise versions that skip update checks need a one-time manual installation of
+a build containing this updater change; subsequent releases can be installed from the app.
+Public Enterprise installers contain their compiled gateway/SSO configuration. User tokens
+are obtained at sign-in and are not part of release artifacts.

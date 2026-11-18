@@ -1,5 +1,5 @@
 # Builds the Enterprise installer: company SSO sign-in, the company gateway only, no provider setup and
-# no updates from the public feed. Company settings come from scripts\enterprise.env (or -EnvFile).
+# updates from the Enterprise manifest in the public releases repo. Company settings come from scripts\enterprise.env (or -EnvFile).
 #
 #   .\scripts\build-enterprise.ps1
 param([string]$EnvFile = "$PSScriptRoot\enterprise.env")

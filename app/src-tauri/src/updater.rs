@@ -15,10 +15,7 @@ pub struct UpdateInfo {
 /// The newer version, if there is one.
 #[tauri::command]
 pub async fn update_check(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
-    // The public feed carries the personal build; the Enterprise build is handed out by the company.
-    if crate::company::enabled() {
-        return Ok(None);
-    }
+    // Each edition selects its signed installer through its configured public manifest.
     let updater = app.updater().map_err(|e| e.to_string())?;
     let update = updater.check().await.map_err(|e| format!("could not check for updates: {e}"))?;
     Ok(update.map(|u| UpdateInfo { version: u.version.clone(), current: u.current_version.clone(), notes: u.body.clone() }))
