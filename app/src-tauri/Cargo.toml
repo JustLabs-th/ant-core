@@ -29,8 +29,6 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 url = "2"
 tauri-plugin-updater = "2"
-# Reads the company sign-in's tokens in the Enterprise build.
-base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 # A job object so commands and MCP servers end with the app.

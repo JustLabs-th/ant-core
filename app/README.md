@@ -44,6 +44,21 @@ pnpm build
 - `src/components/` is grouped by role (`layout/`, `chat/`, `panels/`, `dialogs/`, `connectors/`);
   `gallery.tsx` shows every component at `/#gallery` in dev.
 
+## Ant Queen integration
+
+`ant_core::company` owns gateway discovery, device sign-in and cancellation, token storage and
+refresh, model metadata, company configuration and the authenticated `ModelClient`. It has no
+Tauri dependency and is available to both desktop and CLI frontends. Refresh tokens stay in the
+system credential store and access tokens stay in memory.
+
+`src-tauri/src/company.rs` only adapts the shared functions to Tauri commands and opens the
+browser. The existing frontend command names and response shapes are preserved. The CLI does
+not yet expose company sign-in commands. Company permission settings are applied by the desktop
+engine; other frontends must also apply them when constructing an agent.
+
+Enterprise build settings (`ANT_EDITION`, `ANT_COMPANY_*`) are compiled into `ant-core`, with
+runtime environment overrides as before. Cargo tracks changes to these build settings.
+
 ## Not yet
 
 - Project hooks and project MCP servers are not loaded (the CLI asks before trusting them; the app

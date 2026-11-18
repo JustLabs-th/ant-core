@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod checkpoint;
+pub mod company;
 pub mod context;
 pub mod custom;
 pub mod error;
