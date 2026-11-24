@@ -143,6 +143,9 @@ pub struct Agent {
     lessons: Option<crate::lessons::Lessons>,
     /// Where per-session scratch folders go (~/.ant/scratch).
     scratch_root: Option<std::path::PathBuf>,
+    /// Where "always allow" answers are kept between sessions; `None` keeps
+    /// them for this session only.
+    grant_store: Option<crate::grant_store::GrantStore>,
     /// Behind a mutex because tools run from `&self` (in parallel).
     checkpoints: std::sync::Mutex<Checkpoints>,
     hooks: Hooks,
@@ -203,6 +206,7 @@ impl Agent {
             skills: None,
             lessons: None,
             scratch_root: None,
+            grant_store: None,
             checkpoints: std::sync::Mutex::default(),
             hooks: Hooks::default(),
             subagents: false,
@@ -265,6 +269,23 @@ impl Agent {
     pub fn set_agent_definitions(&mut self, agents: Vec<crate::custom::AgentDefinition>) {
         self.agents = agents;
         self.refresh_subagents();
+    }
+
+    /// Remembers "always allow" answers between sessions, per workspace:
+    /// what the store holds for this workspace applies from now on, and
+    /// every new "always" is saved to it. `None` goes back to this session only.
+    pub fn set_grant_store(&mut self, store: Option<crate::grant_store::GrantStore>) {
+        self.grant_store = store;
+        self.load_remembered_grants();
+    }
+
+    fn load_remembered_grants(&mut self) {
+        let Some(store) = &self.grant_store else { return };
+        let grants = store.load(&self.ctx.cwd);
+        info!(count = grants.len(), "loaded remembered approvals");
+        for grant in grants {
+            self.policy.grant(grant);
+        }
     }
 
     /// Shares another agent's "always allow" answers (used for subagents).
@@ -502,6 +523,7 @@ impl Agent {
         self.total_usage = Usage::default();
         *self.subagent_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Usage::default();
         self.policy.clear_grants();
+        self.load_remembered_grants();
         self.tracker.reset();
         self.ctx.forget_reads();
         self.session = None;
@@ -1040,7 +1062,15 @@ impl Agent {
                     PermissionDecision::Allow => Ok(tool),
                     PermissionDecision::AllowAlways => {
                         if let Some(grant) = ask.remember {
-                            info!(tool = name, grant = %grant.describe(), "permission remembered for this session");
+                            if let Some(store) = &self.grant_store {
+                                info!(tool = name, grant = %grant.describe(), "permission remembered");
+                                if let Err(e) = store.add(&self.ctx.cwd, grant.clone()) {
+                                    // Still allowed for this session; it will be asked again next time.
+                                    tracing::warn!(error = %e, "could not save the remembered approval");
+                                }
+                            } else {
+                                info!(tool = name, grant = %grant.describe(), "permission remembered for this session");
+                            }
                             self.policy.grant(grant);
                         }
                         Ok(tool)

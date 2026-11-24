@@ -11,6 +11,7 @@ pub mod context;
 pub mod custom;
 pub mod error;
 pub mod event;
+pub mod grant_store;
 pub mod hooks;
 pub mod keychain;
 pub mod llm;
@@ -41,7 +42,8 @@ pub use permission::{
 pub use custom::{AgentDefinition, CustomCommand, CustomDefinitions, load_custom};
 pub use mcp::{McpError, McpManager, McpServerConfig, McpServerStatus, McpTool};
 pub use mentions::{Expanded, expand_mentions};
-pub use policy::{PermissionMode, PermissionRules, SharedGrants};
+pub use grant_store::{GrantStore, StoredGrants};
+pub use policy::{Grant, PermissionMode, PermissionRules, SharedGrants};
 pub use skills::{
     SKILL_FILE, Skill, SkillLibrary, SkillProblem, SkillSet, SkillSource, load_skills, skill_prompt,
 };

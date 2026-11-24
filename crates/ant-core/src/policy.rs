@@ -48,8 +48,10 @@ pub struct Ask {
     pub remember: Option<Grant>,
 }
 
-/// A session-scoped approval created by answering "always".
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// An approval created by answering "always". It lasts for the session, or
+/// longer when the grant store remembers it (see `grant_store`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Grant {
     /// Every file edit inside the workspace.
     WriteInWorkspace,

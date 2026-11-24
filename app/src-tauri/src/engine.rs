@@ -609,9 +609,15 @@ async fn build_agent(
         ToolContext::new(cwd).with_media(MediaSupport { images, pdf }),
         config,
     );
+    // Read before `s.permissions` moves out of `s`.
+    let remember_approvals = s.remembers_approvals();
     agent.set_permission_rules(s.permissions);
     if let Some(mode) = s.mode {
         agent.set_mode(mode);
+    }
+    // "Always allow" answers last beyond this session, unless the user turned that off.
+    if remember_approvals {
+        agent.set_grant_store(Some(ant_core::GrantStore::in_home(&c.home)));
     }
     // The project's hooks and MCP servers run only once the user approved them (see `project/trust`).
     let mut hooks = s.hooks.clone();

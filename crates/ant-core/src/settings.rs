@@ -232,6 +232,9 @@ pub struct Settings {
     pub max_tokens: Option<u32>,
     /// Permission mode to start in.
     pub mode: Option<crate::policy::PermissionMode>,
+    /// Keep "always allow" answers between sessions (`remember_approvals`).
+    /// Not set means yes.
+    pub remember_approvals: Option<bool>,
     /// MCP servers from the user's own settings.
     pub mcp_servers: std::collections::BTreeMap<String, crate::mcp::McpServerConfig>,
     /// MCP servers from the project's settings. Starting them runs commands
@@ -266,6 +269,7 @@ struct SettingsFile {
     max_steps: Option<usize>,
     max_tokens: Option<u32>,
     mode: Option<crate::policy::PermissionMode>,
+    remember_approvals: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -363,6 +367,7 @@ fn merge(settings: &mut Settings, path: &Path, is_user: bool) -> Result<(), Sett
     settings.max_steps = file.max_steps.or(settings.max_steps);
     settings.max_tokens = file.max_tokens.or(settings.max_tokens);
     settings.mode = file.mode.or(settings.mode);
+    settings.remember_approvals = file.remember_approvals.or(settings.remember_approvals);
     for (name, config) in file.mcp_servers {
         crate::mcp::validate_server_name(&name)
             .map_err(|message| SettingsError::Mcp { path: path.to_owned(), message })?;
@@ -406,6 +411,11 @@ fn validate_providers(providers: &[ProviderEntry]) -> Result<(), String> {
 }
 
 impl Settings {
+    /// Whether "always allow" answers are kept between sessions (on unless turned off).
+    pub fn remembers_approvals(&self) -> bool {
+        self.remember_approvals.unwrap_or(true)
+    }
+
     /// The provider new sessions use: `default_provider`, else the first
     /// registered one. `None` when no providers are registered (then `api`
     /// is used).
@@ -464,6 +474,16 @@ mod tests {
         assert_eq!(s.context_window, Some(1000));
         assert_eq!((s.permissions.allow.len(), s.permissions.deny.len()), (1, 1));
         assert!(!format!("{s:?}").contains("k-secret"), "key must not appear in Debug");
+    }
+
+    #[test]
+    fn remembering_approvals_is_on_unless_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_settings(Some(&dir.path().join("none.json")), None).unwrap().remembers_approvals());
+        let off = write(dir.path(), "off.json", r#"{"remember_approvals":false}"#);
+        assert!(!load_settings(Some(&off), None).unwrap().remembers_approvals());
+        let project_on = write(dir.path(), "p.json", r#"{"remember_approvals":true}"#);
+        assert!(load_settings(Some(&off), Some(&project_on)).unwrap().remembers_approvals(), "later file wins");
     }
 
     #[test]

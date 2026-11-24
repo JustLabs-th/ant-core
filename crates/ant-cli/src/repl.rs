@@ -107,6 +107,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
 
     let (images, pdf) = settings.media.map_or((true, true), MediaSettings::flags);
     let media = MediaSupport { images, pdf };
+    let remember_approvals = settings.remembers_approvals();
     let rules = settings.permissions;
     let rule_counts = (rules.allow.len(), rules.deny.len());
 
@@ -188,6 +189,9 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     agent.set_permission_rules(rules);
     agent.set_auto_approve(args.yes);
     agent.set_mode(mode);
+    if remember_approvals {
+        agent.set_grant_store(Some(ant_core::GrantStore::in_home(&home)));
+    }
     agent.set_hooks(Hooks::new(&hook_settings));
     agent.set_skills(skills.clone());
     agent.set_lessons(ant_core::lessons::Lessons::new(Some(&home), Some(&cwd)));

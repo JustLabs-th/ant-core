@@ -15,6 +15,8 @@ interface Rules {
   allow: string[];
   deny: string[];
   mode: string;
+  /** Keep "Always allow" answers from the permission prompt between sessions. */
+  rememberApprovals: boolean;
   preTool: Hook[];
   postTool: Hook[];
 }
@@ -115,6 +117,63 @@ function RuleList({ label, rules, onChange }: { label: string; rules: string[]; 
   );
 }
 
+/** What `grants_list` returns; `grant` is sent back unchanged to forget it. */
+interface WorkspaceGrants {
+  workspace: string;
+  grants: { grant: unknown; label: string }[];
+}
+
+/** The answers the user gave with "Always allow", per project, each one removable. */
+function RememberedList() {
+  const [items, setItems] = useState<WorkspaceGrants[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = () => invoke<WorkspaceGrants[]>('grants_list').then(setItems, e => setError(String(e)));
+  useEffect(() => {
+    if (isTauri()) void load();
+  }, []);
+  async function run(action: Promise<unknown>) {
+    setError(null);
+    try {
+      await action;
+    } catch (e) {
+      setError(String(e));
+    }
+    await load();
+  }
+  if (!items) return error ? <p role="alert" className="text-sm text-destructive break-words">{error}</p> : null;
+  return (
+    <div className="flex flex-col gap-2">
+      {items.length === 0 && <p className="text-sm text-muted-foreground">Nothing remembered yet.</p>}
+      {items.map(w => (
+        <div key={w.workspace} className="flex flex-col gap-1 rounded-md border p-2">
+          <span className="font-mono text-xs break-all text-muted-foreground">{w.workspace}</span>
+          {w.grants.map((g, index) => (
+            <div key={index} className="flex items-center gap-1.5">
+              <span className="min-w-0 flex-1 text-sm break-words">Allowed: {g.label}</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={`Forget: ${g.label}`}
+                onClick={() => void run(invoke('grants_revoke', { workspace: w.workspace, grant: g.grant }))}
+              >
+                <Trash2Icon aria-hidden="true" />
+              </Button>
+            </div>
+          ))}
+        </div>
+      ))}
+      {items.length > 0 && (
+        <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => void run(invoke('grants_clear'))}>
+          <Trash2Icon aria-hidden="true" />
+          Forget all
+        </Button>
+      )}
+      {error && <p role="alert" className="text-sm text-destructive break-words">{error}</p>}
+    </div>
+  );
+}
+
 export function PermissionsSettingsPanel() {
   const { rules, setRules, busy, note, save } = useRules();
   return (
@@ -133,6 +192,17 @@ export function PermissionsSettingsPanel() {
                 </label>
               ))}
             </div>
+          </Section>
+          <Section
+            title="Remember my approvals"
+            hint="When you choose “Always allow” in a permission prompt, ant keeps that answer for the project, so it does not ask again next time. Secrets, writes outside the project and destructive commands always ask."
+          >
+            <label className="flex cursor-pointer items-center gap-2 text-sm">
+              <input type="checkbox" checked={r.rememberApprovals} onChange={event => setRules({ ...r, rememberApprovals: event.target.checked })} />
+              Remember “Always allow” answers between sessions
+            </label>
+            <RememberedList />
+            {!r.rememberApprovals && <p className="text-xs text-muted-foreground">Off: answers last for one conversation. What is listed above is kept, but not used.</p>}
           </Section>
           <Section title="Always allow" hint={<>Runs without asking. For example {RULE_HELP}. <code>*</code> matches anything.</>}>
             <RuleList label="Allow" rules={r.allow} onChange={allow => setRules({ ...r, allow })} />

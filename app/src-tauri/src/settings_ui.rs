@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use ant_core::keychain;
 use ant_core::llm::{ModelRequest, StreamDelta};
 use ant_core::{
-    ApiProvider, ContentBlock, Message, ProviderEntry, Settings, client_from_settings, error_chain, load_settings_files,
-    provider_client,
+    ApiProvider, ContentBlock, Grant, GrantStore, Message, ProviderEntry, Settings, client_from_settings, error_chain,
+    load_settings_files, provider_client,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -476,10 +476,17 @@ pub struct RulesSettings {
     /// `default`, `accept-edits`, `plan` or `auto`.
     #[serde(default)]
     mode: String,
+    /// Keep "always allow" answers between sessions. On unless turned off.
+    #[serde(default = "yes")]
+    remember_approvals: bool,
     #[serde(default)]
     pre_tool: Vec<HookView>,
     #[serde(default)]
     post_tool: Vec<HookView>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -520,6 +527,7 @@ fn rules_from(map: &Map<String, Value>) -> RulesSettings {
         allow: strings(perms.and_then(|p| p.get("allow"))),
         deny: strings(perms.and_then(|p| p.get("deny"))),
         mode: map.get("mode").and_then(Value::as_str).unwrap_or("default").to_owned(),
+        remember_approvals: map.get("remember_approvals").and_then(Value::as_bool).unwrap_or(true),
         pre_tool: hooks_of(hooks.and_then(|h| h.get("pre_tool"))),
         post_tool: hooks_of(hooks.and_then(|h| h.get("post_tool"))),
     }
@@ -544,6 +552,11 @@ fn apply_rules(map: &mut Map<String, Value>, input: &RulesSettings) -> Result<()
             map.insert("mode".into(), json!(m));
         }
         m => return Err(format!("unknown permission mode `{m}`")),
+    }
+    if input.remember_approvals {
+        map.remove("remember_approvals");
+    } else {
+        map.insert("remember_approvals".into(), json!(false));
     }
     let hooks = |list: &[HookView]| -> Vec<Value> {
         list.iter()
@@ -591,9 +604,69 @@ pub fn rules_save(input: RulesSettings) -> Result<(), String> {
     write_checked(&path, &map)
 }
 
+/// One remembered "always allow" answer, for the settings page.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantView {
+    /// Sent back as it is to forget this answer.
+    grant: Grant,
+    /// What it allows, in words.
+    label: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGrants {
+    /// The project folder the answers were given in.
+    workspace: String,
+    grants: Vec<GrantView>,
+}
+
+fn grant_store() -> Result<GrantStore, String> {
+    Ok(GrantStore::in_home(&ant_home()?))
+}
+
+/// What the user chose "always allow" for, per project folder.
+#[tauri::command]
+pub fn grants_list() -> Result<Vec<WorkspaceGrants>, String> {
+    Ok(grant_store()?
+        .all()
+        .into_iter()
+        .map(|w| WorkspaceGrants {
+            workspace: w.workspace,
+            grants: w.grants.into_iter().map(|g| GrantView { label: g.describe(), grant: g }).collect(),
+        })
+        .collect())
+}
+
+/// Forgets one answer; new conversations ask again.
+#[tauri::command]
+pub fn grants_revoke(workspace: String, grant: Grant) -> Result<(), String> {
+    grant_store()?.remove(&workspace, &grant).map_err(|e| format!("could not update the remembered approvals: {e}"))
+}
+
+/// Forgets every answer.
+#[tauri::command]
+pub fn grants_clear() -> Result<(), String> {
+    grant_store()?.clear().map_err(|e| format!("could not clear the remembered approvals: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembering_approvals_is_written_only_when_off() {
+        let mut map = Map::new();
+        let mut input = RulesSettings { remember_approvals: false, ..Default::default() };
+        apply_rules(&mut map, &input).unwrap();
+        assert_eq!(map["remember_approvals"], json!(false));
+        assert!(!rules_from(&map).remember_approvals);
+        input.remember_approvals = true;
+        apply_rules(&mut map, &input).unwrap();
+        assert!(!map.contains_key("remember_approvals"), "on is the default, so it is not written");
+        assert!(rules_from(&map).remember_approvals);
+    }
 
     #[test]
     fn rules_round_trip_and_bad_rules_are_refused() {
@@ -605,6 +678,7 @@ mod tests {
             allow: vec!["shell(cargo *)".into(), "  ".into()],
             deny: vec!["write(.env)".into()],
             mode: "accept-edits".into(),
+            remember_approvals: true,
             pre_tool: vec![],
             post_tool: vec![HookView { matcher: "write_file".into(), command: "cargo fmt".into(), timeout_secs: None }],
         };
