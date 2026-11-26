@@ -594,7 +594,7 @@ impl Policy {
         if self.allowed_by_rule(&op) || granted || self.approving() {
             return Verdict::Allow;
         }
-        ask("runs a command".to_owned(), Some(Grant::Command(suggest_pattern(cmd))))
+        ask("runs a command".to_owned(), suggest_pattern(cmd).map(Grant::Command))
     }
 }
 
@@ -802,19 +802,44 @@ const SUBCOMMAND_TOOLS: &[&str] = &[
     "uv", "rustup", "gh",
 ];
 
-/// `cargo build --release` → `cargo build *`; `ls -la` → `ls *`.
-fn suggest_pattern(cmd: &str) -> String {
+/// Programs that run whatever their arguments say (interpreters, shells,
+/// package runners, `xargs`, `find -exec`, `sudo`...). Allowing `python *`
+/// would allow everything, so "always" remembers only the exact command.
+const OPEN_ENDED: &[&str] = &[
+    "bash", "sh", "zsh", "dash", "fish", "pwsh", "powershell", "cmd", "py", "node", "deno", "ruby",
+    "perl", "php", "lua", "npx", "pnpx", "bunx", "uvx", "pipx", "xargs", "find", "ssh", "sudo",
+    "env", "nohup", "time", "eval", "exec", "watch",
+];
+
+fn is_open_ended(first: &str) -> bool {
+    let name = first.rsplit(['/', '\\']).next().unwrap_or(first).to_ascii_lowercase();
+    let name = match name.strip_suffix(".exe") {
+        Some(n) => n.to_owned(),
+        None => name,
+    };
+    OPEN_ENDED.contains(&name.as_str()) || name.starts_with("python")
+}
+
+/// What "always allow" remembers for a command, or `None` when no safe
+/// pattern exists.
+///
+/// `cargo build --release` → `cargo build *`; `ls -la` → `ls *`. An
+/// interpreter, or a tool whose subcommand hides behind an option
+/// (`git -C x status`), is remembered exactly as typed rather than as
+/// `python *` / `git *`, which would cover far more than the user approved.
+fn suggest_pattern(cmd: &str) -> Option<String> {
     let mut words = cmd.split_whitespace();
-    let first = words.next().unwrap_or_default();
-    match words.next() {
-        Some(second)
-            if SUBCOMMAND_TOOLS.contains(&first.to_ascii_lowercase().as_str())
-                && !second.starts_with('-') =>
-        {
-            format!("{first} {second} *")
-        }
-        _ => format!("{first} *"),
+    let first = words.next()?;
+    let second = words.next();
+    let has_subcommands = SUBCOMMAND_TOOLS.contains(&first.to_ascii_lowercase().as_str());
+    if is_open_ended(first) || (has_subcommands && second.is_some_and(|s| s.starts_with(['-', '+']))) {
+        // A literal `*` in the command would turn into a wildcard.
+        return (!cmd.contains('*')).then(|| cmd.to_owned());
     }
+    Some(match second {
+        Some(second) if has_subcommands => format!("{first} {second} *"),
+        _ => format!("{first} *"),
+    })
 }
 
 #[cfg(test)]
@@ -1073,9 +1098,50 @@ mod tests {
 
     #[test]
     fn suggests_patterns() {
-        assert_eq!(suggest_pattern("cargo build --release"), "cargo build *");
-        assert_eq!(suggest_pattern("git -C x status"), "git *");
-        assert_eq!(suggest_pattern("ls -la"), "ls *");
+        let s = |c: &str| suggest_pattern(c);
+        assert_eq!(s("cargo build --release").as_deref(), Some("cargo build *"));
+        assert_eq!(s("ls -la").as_deref(), Some("ls *"));
+        assert_eq!(s("ls").as_deref(), Some("ls *"));
+        assert_eq!(s("git status").as_deref(), Some("git status *"));
+    }
+
+    #[test]
+    fn broad_patterns_are_never_suggested_for_open_ended_commands() {
+        let s = |c: &str| suggest_pattern(c);
+        // Remembered exactly, not as `git *` / `python *`.
+        assert_eq!(s("git -C x status").as_deref(), Some("git -C x status"));
+        assert_eq!(s("cargo +nightly build").as_deref(), Some("cargo +nightly build"));
+        for cmd in [
+            "python script.py",
+            "python3.12 -c print(1)",
+            "/usr/bin/python3 x.py",
+            "python.exe x.py",
+            "node app.js",
+            "bash run.sh",
+            "pwsh -File x.ps1",
+            "npx some-tool --flag",
+            "xargs rm",
+            "find . -name a",
+            "sudo ls",
+        ] {
+            assert_eq!(s(cmd).as_deref(), Some(cmd), "{cmd}");
+        }
+        // A `*` in the command would become a wildcard, so nothing is remembered.
+        assert_eq!(s("python *.py"), None);
+        assert_eq!(s("git -C * status"), None);
+    }
+
+    #[test]
+    fn always_allowing_python_does_not_allow_other_python() {
+        let (_dir, _root, mut policy) = setup();
+        let Verdict::Ask(Ask { remember: Some(g), .. }) = policy.check(&Operation::Execute("python build.py".into()))
+        else {
+            panic!("expected a rememberable ask")
+        };
+        policy.grant(g);
+        assert_eq!(policy.check(&Operation::Execute("python build.py".into())), Verdict::Allow);
+        assert!(is_ask(&policy.check(&Operation::Execute("python evil.py".into())), true));
+        assert!(is_ask(&policy.check(&Operation::Execute(r#"python -c "import os""#.into())), true));
     }
 
     #[test]
