@@ -17,7 +17,8 @@ use regex::{Regex, RegexBuilder};
 use thiserror::Error;
 
 use crate::workspace::{
-    Workspace, display_path, is_protected_for_write, is_secret_path, real_path, slash_path,
+    ANT_CREDENTIAL_FILES, Workspace, ant_home, display_path, is_protected_for_write, is_secret_path, real_path,
+    slash_path,
 };
 
 /// Something a tool call will do, declared by the tool before it runs.
@@ -584,6 +585,9 @@ impl Policy {
                 return v;
             }
         }
+        if ant_home().is_some_and(|home| command_touches_ant_credentials(cmd, &home)) {
+            return ask("this command reads or changes ant's own settings, which hold API keys and approvals".to_owned(), None);
+        }
         if let Some(re) = self.destructive.iter().find(|re| re.is_match(cmd)) {
             tracing::debug!(pattern = re.as_str(), "command matched a destructive pattern");
             return ask("this command can delete or overwrite data".to_owned(), None);
@@ -611,6 +615,49 @@ impl Policy {
         }
         ask("runs a command".to_owned(), suggest_pattern(cmd).map(Grant::Command))
     }
+}
+
+/// Whether a command names ant's own folder in a way that reaches its
+/// credential files: the folder itself (`cp -r ~/.ant x`), a glob in it, or
+/// `settings.json` and the like. Other files in it (`~/.ant/skills/...`) are
+/// fine. This reads the command text, so a command that builds the path
+/// some other way (`cd ~/.ant; cat settings.json`) is not seen: the file
+/// tools check the real path, but a shell command is only as safe as it reads.
+fn command_touches_ant_credentials(cmd: &str, home: &Path) -> bool {
+    let norm = cmd.to_lowercase().replace('\\', "/");
+    let mut markers = vec![
+        "~/.ant".to_owned(),
+        "$home/.ant".to_owned(),
+        "${home}/.ant".to_owned(),
+        "$env:userprofile/.ant".to_owned(),
+        "%userprofile%/.ant".to_owned(),
+        "$env:ant_home".to_owned(),
+        "%ant_home%".to_owned(),
+        "$ant_home".to_owned(),
+        "${ant_home}".to_owned(),
+        slash_path(home).to_lowercase(),
+    ];
+    markers.dedup();
+    let word_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    markers.iter().filter(|m| m.len() > 4).any(|m| {
+        norm.match_indices(m.as_str()).any(|(i, _)| {
+            let rest = &norm[i + m.len()..];
+            match rest.chars().next() {
+                // The folder itself, e.g. `cp -r ~/.ant backup`.
+                None => true,
+                Some('/') => {
+                    let inner = &rest[1..];
+                    inner.is_empty()
+                        || inner.starts_with(|c: char| !word_char(c) && c != '/')
+                        || inner.starts_with('*')
+                        || ANT_CREDENTIAL_FILES
+                            .iter()
+                            .any(|f| inner.strip_prefix(f).is_some_and(|after| !after.starts_with(word_char)))
+                }
+                Some(c) => !word_char(c),
+            }
+        })
+    })
 }
 
 fn ask(reason: String, remember: Option<Grant>) -> Verdict {
@@ -1154,6 +1201,46 @@ mod tests {
 
         policy.set_mode(PermissionMode::Plan);
         assert!(matches!(policy.check(&call("mcp__docs__search")), Verdict::Deny(_)));
+    }
+
+    #[test]
+    fn ants_own_credentials_are_guarded_from_files_and_commands() {
+        let Some(home) = ant_home() else { return };
+        let (_dir, _root, mut policy) = setup();
+        policy.set_mode(PermissionMode::Auto);
+        policy.set_auto_approve(true);
+        // The file tools see the real path: asked every time, whatever the mode.
+        for name in ["settings.json", "grants.json", "trusted.json", "company.json"] {
+            let file = home.join(name);
+            assert!(is_ask(&policy.check(&Operation::Read(file.clone())), false), "read {name}");
+            assert!(is_ask(&policy.check(&Operation::Write(file)), false), "write {name}");
+        }
+        let h = display_path(&home);
+        let guarded = [
+            format!("cat {h}/settings.json"),
+            format!("type {h}\\grants.json"),
+            "cat ~/.ant/settings.json".to_owned(),
+            "cat ~\\.ant\\company.json".to_owned(),
+            "Get-Content $env:USERPROFILE\\.ant\\settings.json".to_owned(),
+            "cat $HOME/.ant/*".to_owned(),
+            "cp -r ~/.ant /tmp/backup".to_owned(),
+            "tar czf x.tgz ~/.ant".to_owned(),
+            "cat $ANT_HOME/settings.json".to_owned(),
+        ];
+        for cmd in &guarded {
+            assert!(is_ask(&policy.check(&Operation::Execute(cmd.clone())), false), "{cmd}");
+        }
+        // Other things in that folder, and a project's own `.ant`, are ordinary.
+        let fine = [
+            "ls ~/.ant/skills".to_owned(),
+            "cat ~/.ant/ANT.md".to_owned(),
+            "cat .ant/settings.json".to_owned(),
+            "ls ~/.antique".to_owned(),
+            format!("ls {h}/skills"),
+        ];
+        for cmd in &fine {
+            assert_eq!(policy.check(&Operation::Execute(cmd.clone())), Verdict::Allow, "{cmd}");
+        }
     }
 
     #[test]

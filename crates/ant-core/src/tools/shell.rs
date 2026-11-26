@@ -74,6 +74,14 @@ impl Shell {
 }
 
 /// Credentials for the agent itself; commands the model runs never see them.
+///
+/// `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` are the variables ant reads
+/// (see `resolve_credentials`); the other two are names a key for the same
+/// services commonly goes under. Variables of the user's own tools (a
+/// `GITHUB_TOKEN` for `gh`, AWS keys) stay: hiding them would break the
+/// commands the user asks for. Windows matches names without regard to case.
+/// The keys kept in files are guarded by `is_secret_path` and the command
+/// check in the policy instead.
 pub(crate) const HIDDEN_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "BRAVE_API_KEY"];
 
 pub(crate) fn command_for(script: &str) -> Command {
@@ -457,6 +465,19 @@ mod tests {
             }
         }
         assert!(streamed.contains("one") && streamed.contains("two"), "{streamed:?}");
+    }
+
+    #[test]
+    fn the_agents_own_credentials_are_removed_from_every_command() {
+        // Hooks, MCP servers and background commands are all built with `command_for`.
+        let command = command_for("echo hi");
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        for name in HIDDEN_ENV {
+            assert!(
+                envs.iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && v.is_none()),
+                "{name} must be removed from the child's environment"
+            );
+        }
     }
 
     #[test]

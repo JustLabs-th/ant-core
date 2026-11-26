@@ -94,7 +94,37 @@ const SECRET_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx", "jks", "keystor
 const SECRET_DIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".azure", ".kube"];
 const SAFE_ENV_SUFFIXES: &[&str] = &["example", "sample", "template", "dist"];
 
-/// Whether a file probably holds secrets (keys, tokens, `.env`).
+/// ant's own folder: `ANT_HOME`, else `.ant` in the user's home. It holds
+/// `settings.json` (API keys), remembered approvals and sign-in details.
+pub fn ant_home() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("ANT_HOME").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".ant"))
+}
+
+/// Files in ant's own folder that hold credentials or decide what the agent
+/// may do. A project's `.ant/settings.json` is not one of them: it cannot hold keys.
+pub(crate) const ANT_CREDENTIAL_FILES: &[&str] = &["settings.json", "grants.json", "trusted.json", "company.json"];
+
+/// Whether `path` is one of ant's credential files inside `home`.
+pub(crate) fn is_ant_credential_file(path: &Path, home: &Path) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else {
+        return false;
+    };
+    if !ANT_CREDENTIAL_FILES.contains(&name.as_str()) {
+        return false;
+    }
+    let Some(parent) = path.parent() else { return false };
+    let (parent, home) = (display_path(&real_path(parent)), display_path(&real_path(home)));
+    if cfg!(windows) { parent.eq_ignore_ascii_case(&home) } else { parent == home }
+}
+
+/// Whether a file probably holds secrets (keys, tokens, `.env`), including
+/// ant's own settings and remembered approvals.
 pub fn is_secret_path(path: &Path) -> bool {
     let in_secret_dir = path.components().any(|c| {
         let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
@@ -106,7 +136,7 @@ pub fn is_secret_path(path: &Path) -> bool {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else {
         return false;
     };
-    if SECRET_NAMES.contains(&name.as_str()) {
+    if SECRET_NAMES.contains(&name.as_str()) || ant_home().is_some_and(|home| is_ant_credential_file(path, &home)) {
         return true;
     }
     if let Some(rest) = name.strip_prefix(".env.") {
@@ -125,6 +155,25 @@ pub fn is_protected_for_write(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ants_own_credential_files_are_secret_but_a_projects_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".ant");
+        std::fs::create_dir_all(home.join("skills")).unwrap();
+        for name in ["settings.json", "grants.json", "trusted.json", "company.json", "Settings.JSON"] {
+            assert!(is_ant_credential_file(&home.join(name), &home), "{name}");
+        }
+        // A path spelled differently still resolves to the same folder.
+        assert!(is_ant_credential_file(&home.join("skills").join("..").join("settings.json"), &home));
+        assert!(!is_ant_credential_file(&home.join("skills").join("settings.json"), &home), "another folder");
+        assert!(!is_ant_credential_file(&home.join("ANT.md"), &home));
+        assert!(!is_ant_credential_file(&home.join("sessions.json"), &home));
+        // A project's own `.ant/settings.json` cannot hold keys and stays readable.
+        let project = dir.path().join("repo").join(".ant");
+        std::fs::create_dir_all(&project).unwrap();
+        assert!(!is_ant_credential_file(&project.join("settings.json"), &home));
+    }
 
     #[test]
     fn dotdot_escape_is_outside() {
