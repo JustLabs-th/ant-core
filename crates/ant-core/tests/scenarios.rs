@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use ant_core::llm::mock::{ScriptedClient, text_response};
 use ant_core::types::ModelResponse;
 use ant_core::{
-    Agent, AgentConfig, AgentError, AgentEvent, CancellationToken, ContentBlock, PermissionDecision,
-    PermissionHandler, PermissionRequest, Role, SessionStore, StopReason, ToolContext,
-    ToolRegistry, Usage, load_permission_rules,
+    Agent, AgentConfig, AgentError, AgentEvent, CancellationToken, ContentBlock, Grant, GrantStore,
+    PermissionDecision, PermissionHandler, PermissionRequest, Role, SessionStore, StopReason,
+    ToolContext, ToolRegistry, Usage, load_permission_rules,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -243,6 +243,72 @@ async fn always_allow_is_scoped() {
     assert!(root.join("notes/a.md").exists());
     assert_eq!(std::fs::read_to_string(root.join("README.md")).unwrap(), "# Demo\n");
     assert!(!dir.path().join("outside.txt").exists());
+}
+
+/// "Always" is saved to the grant store, so a later agent in the same project
+/// does not ask again; without a store it asks every time. Default mode: Auto
+/// would approve everything and never ask, so nothing could be remembered.
+#[tokio::test]
+async fn always_allow_is_remembered_between_sessions() {
+    let dir = project();
+    let root = root(&dir);
+    let home = dir.path().join("home");
+    let store = GrantStore::in_home(&home);
+    let write = |id: &str, path: &str| calls(vec![tool(id, "write_file", json!({"path": path, "content": "x"}))]);
+
+    // Session 1: the user answers "always" once; the next edit does not ask.
+    let model = Arc::new(ScriptedClient::new([
+        write("w1", "notes/a.md"),
+        text_response("done"),
+        write("w2", "notes/a2.md"),
+        text_response("done"),
+    ]));
+    let user = ScriptedUser::answering([PermissionDecision::AllowAlways]);
+    let mut first = agent(&root, model, user.clone());
+    first.set_grant_store(Some(store.clone()));
+    run(&mut first, "write a").await.result.unwrap();
+    assert_eq!(user.asked().len(), 1);
+    assert!(root.join("notes/a.md").exists());
+
+    // The answer is on disk, for this project only.
+    let saved = std::fs::read_to_string(home.join("grants.json")).expect("grants.json is written");
+    assert!(saved.contains("write_in_workspace"), "{saved}");
+    assert_eq!(store.load(&root), [Grant::WriteInWorkspace]);
+    assert!(store.load(dir.path()).is_empty(), "another folder has nothing remembered");
+
+    // A new conversation in the same agent keeps it too (clear() drops the
+    // session's grants, then loads the remembered ones back).
+    first.clear();
+    run(&mut first, "write a2").await.result.unwrap();
+    assert_eq!(user.asked().len(), 1, "asked again after clear(): {:?}", user.asked());
+    assert!(root.join("notes/a2.md").exists());
+
+    // Session 2: a brand-new agent starts with the answer and never asks.
+    let model = Arc::new(ScriptedClient::new([write("w3", "notes/b.md"), text_response("done")]));
+    let user = ScriptedUser::answering([]);
+    let mut second = agent(&root, model, user.clone());
+    second.set_grant_store(Some(store.clone()));
+    run(&mut second, "write b").await.result.unwrap();
+    assert!(user.asked().is_empty(), "asked again: {:?}", user.asked());
+    assert!(root.join("notes/b.md").exists());
+
+    // Remembering switched off (no store): it asks again, and a "no" is final.
+    let model = Arc::new(ScriptedClient::new([write("w4", "notes/c.md"), text_response("done")]));
+    let user = ScriptedUser::answering([PermissionDecision::Deny]);
+    let mut off = agent(&root, model, user.clone());
+    run(&mut off, "write c").await.result.unwrap();
+    assert_eq!(user.asked().len(), 1, "nothing remembered, so it asks");
+    assert!(!root.join("notes/c.md").exists());
+
+    // Forgetting the answer makes new sessions ask again.
+    store.clear().unwrap();
+    let model = Arc::new(ScriptedClient::new([write("w5", "notes/d.md"), text_response("done")]));
+    let user = ScriptedUser::answering([PermissionDecision::Deny]);
+    let mut forgotten = agent(&root, model, user.clone());
+    forgotten.set_grant_store(Some(store));
+    run(&mut forgotten, "write d").await.result.unwrap();
+    assert_eq!(user.asked().len(), 1);
+    assert!(!root.join("notes/d.md").exists());
 }
 
 /// With --yes, ordinary work runs unprompted, but secrets, outside writes
