@@ -825,6 +825,25 @@ fn is_open_ended(first: &str) -> bool {
     OPEN_ENDED.contains(&name.as_str()) || name.starts_with("python")
 }
 
+/// Whether a command pattern saved by an older version covers far more than
+/// "always allow" should: anything for an interpreter (`python *`), or every
+/// subcommand of a tool (`git *`, from answering for `git -C x status`).
+/// `suggest_pattern` no longer produces these; the grant store drops them.
+pub(crate) fn command_grant_is_too_broad(pattern: &str) -> bool {
+    let pattern = normalize_command(pattern);
+    let mut words = pattern.split(' ');
+    let first = words.next().unwrap_or_default();
+    if first.contains('*') {
+        return true;
+    }
+    if is_open_ended(first) {
+        return pattern.contains('*');
+    }
+    SUBCOMMAND_TOOLS.contains(&first.to_ascii_lowercase().as_str())
+        && words.next() == Some("*")
+        && words.next().is_none()
+}
+
 /// What "always allow" remembers for a command, or `None` when no safe
 /// pattern exists.
 ///

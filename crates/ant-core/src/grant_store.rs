@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::policy::Grant;
+use crate::policy::{Grant, command_grant_is_too_broad};
 use crate::workspace::{display_path, real_path};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -53,7 +53,35 @@ impl GrantStore {
         Self::new(home.join("grants.json"))
     }
 
+    /// The file's contents, without command answers that cover too much.
+    ///
+    /// Older versions saved `python *` for `python x.py` and `git *` for
+    /// `git -C x status`, which allow far more than was approved. They are
+    /// removed here, and from the file, so the user is asked again and the
+    /// settings list does not show approvals that no longer apply.
     fn read(&self) -> Data {
+        let mut data = self.read_file();
+        let mut dropped = Vec::new();
+        for (workspace, list) in &mut data.workspaces {
+            list.retain(|g| {
+                let broad = matches!(g, Grant::Command(p) if command_grant_is_too_broad(p));
+                if broad {
+                    dropped.push(format!("{workspace}: {}", g.describe()));
+                }
+                !broad
+            });
+        }
+        if !dropped.is_empty() {
+            data.workspaces.retain(|_, list| !list.is_empty());
+            tracing::warn!(removed = ?dropped, "dropped remembered approvals that were too broad; they will be asked again");
+            if let Err(e) = self.write(&data) {
+                tracing::warn!(error = %e, "could not update the remembered approvals file");
+            }
+        }
+        data
+    }
+
+    fn read_file(&self) -> Data {
         match std::fs::read_to_string(&self.path) {
             Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_else(|e| {
                 tracing::warn!(path = %self.path.display(), error = %e, "remembered approvals are unreadable; ignoring them");
@@ -170,6 +198,53 @@ mod tests {
             store.add(&root, g.clone()).unwrap();
         }
         assert_eq!(store.load(&root), grants);
+    }
+
+    #[test]
+    fn answers_that_cover_too_much_are_dropped_and_removed_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GrantStore::in_home(dir.path());
+        let root = dir.path().join("p");
+        std::fs::create_dir_all(&root).unwrap();
+        let key = workspace_key(&root);
+        let keep = [
+            Grant::WriteInWorkspace,
+            Grant::Command("cargo build *".into()),
+            Grant::Command("git status *".into()),
+            Grant::Command("python build.py".into()),
+            Grant::Command("git -C x status".into()),
+            Grant::Command("ls *".into()),
+        ];
+        let drop = [
+            Grant::Command("python *".into()),
+            Grant::Command("python3 *".into()),
+            Grant::Command("bash -c *".into()),
+            Grant::Command("npx *".into()),
+            Grant::Command("git *".into()),
+            Grant::Command("cargo *".into()),
+            Grant::Command("*".into()),
+        ];
+        // What an older version wrote, in the file's own format.
+        let mut all: Vec<&Grant> = keep.iter().collect();
+        all.extend(drop.iter());
+        let json = serde_json::json!({ "workspaces": { key.clone(): all } });
+        std::fs::write(dir.path().join("grants.json"), json.to_string()).unwrap();
+
+        assert_eq!(store.load(&root), keep);
+        let on_disk = std::fs::read_to_string(dir.path().join("grants.json")).unwrap();
+        assert!(!on_disk.contains("python *") && !on_disk.contains("\"git *\""), "{on_disk}");
+        assert_eq!(store.all()[0].grants, keep);
+    }
+
+    #[test]
+    fn a_workspace_with_only_broad_answers_disappears() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GrantStore::in_home(dir.path());
+        let root = dir.path().join("p");
+        std::fs::create_dir_all(&root).unwrap();
+        store.add(&root, Grant::Command("python *".into())).unwrap();
+        assert!(store.load(&root).is_empty());
+        assert!(store.all().is_empty());
     }
 
     #[test]
