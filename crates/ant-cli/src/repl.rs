@@ -70,6 +70,9 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         &[&cwd.join(".ant").join("settings.json"), &cwd.join(".ant").join("settings.local.json")],
     )
     .context("fix or remove the settings file; it may contain deny rules, so it is not skipped")?;
+    for ignored in &settings.ignored_project_settings {
+        eprintln!("note: ignoring a project setting that would loosen permissions (put it in your own settings.json if you want it): {ignored}");
+    }
     // Registered providers (set up in the app) win over the `api` section.
     let mut provider_model = None;
     let (client, creds) = if settings.active_provider().is_some() {

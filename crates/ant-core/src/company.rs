@@ -228,20 +228,11 @@ pub fn client_config() -> Option<ClientConfig> {
     lock(&CLIENT).clone()
 }
 
-fn mode_rank(m: PermissionMode) -> u8 {
-    match m {
-        PermissionMode::Plan => 0,
-        PermissionMode::Default => 1,
-        PermissionMode::AcceptEdits => 2,
-        PermissionMode::Auto => 3,
-    }
-}
-
 /// `wanted`, unless the company allows only less permissive modes; then the most permissive one
 /// it allows. Modes from most to least restrictive: plan, default, accept-edits, auto.
 pub fn allowed_mode(wanted: PermissionMode) -> PermissionMode {
     match client_config().and_then(|c| PermissionMode::parse(&c.max_mode)) {
-        Some(max) if mode_rank(wanted) > mode_rank(max) => max,
+        Some(max) if wanted.rank() > max.rank() => max,
         _ => wanted,
     }
 }

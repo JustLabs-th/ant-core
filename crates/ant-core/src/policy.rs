@@ -279,6 +279,16 @@ pub enum PermissionMode {
 }
 
 impl PermissionMode {
+    /// How much is allowed without asking: plan < default < accept-edits < auto.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Plan => 0,
+            Self::Default => 1,
+            Self::AcceptEdits => 2,
+            Self::Auto => 3,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Default => "default",

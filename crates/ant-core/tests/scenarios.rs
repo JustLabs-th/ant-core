@@ -360,7 +360,13 @@ async fn project_deny_rule_blocks_without_prompt() {
         r#"{"permissions": {"deny": ["shell(git push *)"], "allow": ["shell(echo *)"]}}"#,
     )
     .unwrap();
-    let rules = load_permission_rules(&[root.join(".ant/settings.json")]).unwrap();
+    let mut rules = load_permission_rules(&[root.join(".ant/settings.json")]).unwrap();
+    // The project's own `allow` is not trusted; this one stands for the user's.
+    assert!(rules.allow.is_empty(), "a project's allow rules are ignored");
+    rules.extend(ant_core::PermissionRules {
+        allow: vec![ant_core::policy::Rule::parse("shell(echo *)").unwrap()],
+        deny: vec![],
+    });
 
     let model = Arc::new(ScriptedClient::new([
         calls(vec![tool("chain", "shell", json!({"command": "echo hi && git push origin main"}))]),

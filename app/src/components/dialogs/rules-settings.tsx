@@ -73,7 +73,7 @@ function Footer({ busy, note, onSave }: { busy: boolean; note: { ok: boolean; te
           {busy ? <LoaderCircle className="animate-spin" aria-hidden="true" /> : <CheckIcon aria-hidden="true" />}
           Save
         </Button>
-        <span className="ml-auto text-xs text-muted-foreground">Saved in ~/.ant/settings.json. A project&apos;s own .ant/settings.json can add more.</span>
+        <span className="ml-auto text-xs text-muted-foreground">Saved in ~/.ant/settings.json. A project&apos;s own .ant/settings.json can only add Never allow rules; its Always allow rules are ignored.</span>
       </div>
       {note && (
         <p role={note.ok ? 'status' : 'alert'} className={`mt-3 text-sm break-words ${note.ok ? 'text-muted-foreground' : 'text-destructive'}`}>
