@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
-use crate::tools::{KillTreeOnDrop, command_for, truncate_output};
+use crate::tools::{KillTreeOnDrop, command_for, read_capped, truncate_output};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 600;
@@ -214,17 +214,20 @@ async fn run(hook: &Hook, tool: &str, payload: &Value, cwd: &std::path::Path) ->
         // A hook that doesn't read stdin closes the pipe; that's fine.
         let _ = stdin.write_all(payload.to_string().as_bytes()).await;
     }
-    let Ok(result) = tokio::time::timeout(hook.timeout, child.wait_with_output()).await else {
+    // Not `wait_with_output`: a hook that prints without end must not fill the memory.
+    let (mut stdout_pipe, mut stderr_pipe) = (child.stdout.take(), child.stderr.take());
+    let waiting = async { tokio::join!(child.wait(), read_capped(&mut stdout_pipe, |_| {}), read_capped(&mut stderr_pipe, |_| {})) };
+    let Ok((status, stdout, stderr)) = tokio::time::timeout(hook.timeout, waiting).await else {
         return Ran::Broken(format!("timed out after {}s", hook.timeout.as_secs()));
     };
     guard.disarm();
-    let output = match result {
-        Ok(o) => o,
+    let status = match status {
+        Ok(s) => s,
         Err(e) => return Ran::Broken(format!("failed: {e}")),
     };
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
-    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
-    match output.status.code() {
+    let (stdout, stderr) = (text(&stdout), text(&stderr));
+    match status.code() {
         Some(0) => Ran::Ok,
         Some(2) => {
             let message = if stderr.is_empty() { stdout } else { stderr };
@@ -303,6 +306,21 @@ mod tests {
         let post = h.post("shell", &json!({}), "", false, dir.path()).await;
         assert_eq!(post.feedback.as_deref(), Some("lint: unused import"));
         assert_eq!(post.warnings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_hook_that_prints_a_lot_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        // ~20 MB on stderr, then "block".
+        let noisy = sh(
+            "head -c 20000000 /dev/zero | tr '\\0' x >&2; echo; echo done >&2; exit 2",
+            "$s = 'x' * 1000000; 1..20 | ForEach-Object { [Console]::Error.WriteLine($s) }; [Console]::Error.WriteLine('done'); exit 2",
+        );
+        let h = hooks(&[("", noisy)], &[]);
+        let out = h.pre("shell", &json!({}), dir.path()).await;
+        let reason = out.blocked.expect("exit code 2 still blocks");
+        assert!(reason.chars().count() < 5_000, "{} chars", reason.chars().count());
+        assert!(reason.contains("characters truncated") && reason.ends_with("done"), "{}", &reason[reason.len().saturating_sub(80)..]);
     }
 
     #[test]

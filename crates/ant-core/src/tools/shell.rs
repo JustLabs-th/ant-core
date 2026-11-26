@@ -228,33 +228,96 @@ impl Tool for Shell {
     }
 }
 
-/// Reads a pipe to the end, streaming each piece to the front-end as it
-/// arrives (only whole UTF-8 characters are reported).
-async fn read_all<R: tokio::io::AsyncRead + Unpin>(pipe: &mut Option<R>, ctx: &ToolContext) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let Some(p) = pipe.as_mut() else { return buf };
+/// What is kept of one stream: the first and the last part of long output,
+/// which is where the command line, the first error and the final result are.
+/// The model sees at most ~30,000 characters anyway (`truncate_output`).
+const KEEP_HEAD_BYTES: usize = 64 * 1024;
+const KEEP_TAIL_BYTES: usize = 192 * 1024;
+/// Most that is streamed live to the front-end per stream.
+const LIVE_BYTES: usize = 256 * 1024;
+
+/// Output of a command, bounded: a command that prints without end (`yes`,
+/// a runaway log) must not fill the computer's memory before its timeout.
+#[derive(Debug, Default)]
+pub(crate) struct Capture {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    omitted: usize,
+}
+
+impl Capture {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
+        let room = KEEP_HEAD_BYTES.saturating_sub(self.head.len()).min(bytes.len());
+        let (head, rest) = bytes.split_at(room);
+        self.head.extend_from_slice(head);
+        self.tail.extend_from_slice(rest);
+        // Trim in big steps, so the cost stays small however much arrives.
+        if self.tail.len() > 2 * KEEP_TAIL_BYTES {
+            self.trim_tail();
+        }
+    }
+
+    fn trim_tail(&mut self) {
+        let cut = self.tail.len().saturating_sub(KEEP_TAIL_BYTES);
+        self.tail.drain(..cut);
+        self.omitted += cut;
+    }
+
+    /// Everything kept, with a note where the middle was left out.
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        self.trim_tail();
+        let mut out = self.head;
+        if self.omitted > 0 {
+            out.extend_from_slice(format!("\n... [{} bytes of output omitted] ...\n", self.omitted).as_bytes());
+        }
+        out.extend_from_slice(&self.tail);
+        out
+    }
+}
+
+/// Reads a pipe to the end, keeping a bounded part of it (see [`Capture`]) and
+/// passing each piece to `live` as it arrives (only whole UTF-8 characters,
+/// and only the first [`LIVE_BYTES`]). The pipe is read to the end even when
+/// nothing more is kept, so the command never blocks on a full pipe.
+pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(pipe: &mut Option<R>, mut live: impl FnMut(&str)) -> Vec<u8> {
+    let mut capture = Capture::default();
+    let Some(p) = pipe.as_mut() else { return capture.finish() };
     let mut chunk = vec![0u8; 8192];
-    let mut reported = 0;
+    let mut incomplete: Vec<u8> = Vec::new();
+    let mut shown = 0usize;
+    let mut told = false;
     loop {
         match p.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                let pending = &buf[reported..];
-                let valid = match std::str::from_utf8(pending) {
-                    Ok(_) => pending.len(),
+                capture.push(&chunk[..n]);
+                if shown >= LIVE_BYTES {
+                    if !told {
+                        told = true;
+                        live("\n[... a lot of output: the rest is not shown live; the result keeps its start and end ...]\n");
+                    }
+                    continue;
+                }
+                shown += n;
+                incomplete.extend_from_slice(&chunk[..n]);
+                let valid = match std::str::from_utf8(&incomplete) {
+                    Ok(_) => incomplete.len(),
                     Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                    Err(_) => pending.len(),
+                    Err(_) => incomplete.len(),
                 };
-                ctx.report_output(&String::from_utf8_lossy(&pending[..valid]));
-                reported += valid;
+                live(&String::from_utf8_lossy(&incomplete[..valid]));
+                incomplete.drain(..valid);
             }
         }
     }
-    if reported < buf.len() {
-        ctx.report_output(&String::from_utf8_lossy(&buf[reported..]));
+    if !incomplete.is_empty() && shown < LIVE_BYTES {
+        live(&String::from_utf8_lossy(&incomplete));
     }
-    buf
+    capture.finish()
+}
+
+async fn read_all<R: tokio::io::AsyncRead + Unpin>(pipe: &mut Option<R>, ctx: &ToolContext) -> Vec<u8> {
+    read_capped(pipe, |text| ctx.report_output(text)).await
 }
 
 /// Kills a process and everything it started when dropped, unless disarmed.
@@ -394,6 +457,71 @@ mod tests {
             }
         }
         assert!(streamed.contains("one") && streamed.contains("two"), "{streamed:?}");
+    }
+
+    #[test]
+    fn capture_keeps_small_output_exactly() {
+        let mut c = Capture::default();
+        c.push(b"hello ");
+        c.push(b"world");
+        assert_eq!(c.finish(), b"hello world");
+        let mut c = Capture::default();
+        let all: Vec<u8> = (0..KEEP_HEAD_BYTES + KEEP_TAIL_BYTES).map(|i| (i % 251) as u8).collect();
+        for part in all.chunks(7000) {
+            c.push(part);
+        }
+        assert_eq!(c.finish(), all, "output that fits is not touched");
+    }
+
+    #[test]
+    fn capture_keeps_the_start_and_the_end_of_endless_output() {
+        let mut c = Capture::default();
+        let total: usize = 40 * 1024 * 1024;
+        let mut sent = 0;
+        c.push(b"START");
+        sent += 5;
+        let block = vec![b'x'; 8192];
+        while sent < total {
+            c.push(&block);
+            sent += block.len();
+            assert!(c.head.len() + c.tail.len() <= KEEP_HEAD_BYTES + 2 * KEEP_TAIL_BYTES + 8192, "memory stays bounded");
+        }
+        c.push(b"END");
+        sent += 3;
+        let out = c.finish();
+        assert!(out.len() < KEEP_HEAD_BYTES + KEEP_TAIL_BYTES + 100, "{}", out.len());
+        assert!(out.starts_with(b"START") && out.ends_with(b"END"));
+        let text = String::from_utf8_lossy(&out);
+        let omitted = sent - KEEP_HEAD_BYTES - KEEP_TAIL_BYTES;
+        assert!(text.contains(&format!("[{omitted} bytes of output omitted]")), "expected {omitted} omitted");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_prints_endlessly_is_bounded_and_streamed_briefly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ToolContext::new(dir.path()).with_progress("t1".into(), tx);
+        // ~20 MB of output, ending with a marker.
+        let cmd = if cfg!(windows) {
+            "$s = 'x' * 1000000; 1..20 | ForEach-Object { $s }; Write-Output FINISHED"
+        } else {
+            "head -c 20000000 /dev/zero | tr '\\0' x; echo; echo FINISHED"
+        };
+        let out = Shell::default().call(json!({"command": cmd, "timeout_secs": 120}), &ctx).await.unwrap();
+        assert!(out.starts_with("exit code: 0"), "{}", &out[..60.min(out.len())]);
+        assert!(out.len() < 2 * (KEEP_HEAD_BYTES + KEEP_TAIL_BYTES), "{} bytes returned", out.len());
+        assert!(out.contains("bytes of output omitted") && out.trim_end().ends_with("FINISHED"));
+
+        let mut live = 0;
+        let mut told = false;
+        while let Ok(e) = rx.try_recv() {
+            if let crate::event::AgentEvent::ToolOutputDelta { text, .. } = e {
+                live += text.len();
+                told |= text.contains("not shown live");
+            }
+        }
+        assert!(live < LIVE_BYTES + 4096, "{live} bytes streamed");
+        assert!(told, "the front-end is told that the rest is not shown");
     }
 
     #[tokio::test]
