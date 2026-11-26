@@ -244,7 +244,8 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
 
     println!("Ant Code · {model} · {}", cwd.display());
     for f in &context_files {
-        println!("instructions: {}", f.path.display());
+        let source = if f.from_user { "" } else { " (from the project: given to the model as untrusted notes)" };
+        println!("instructions: {}{source}", f.path.display());
     }
     if let Some(id) = agent.session_id() {
         println!("session: {id}");
