@@ -308,7 +308,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
                         PermissionMode::Default => "mode: default — asks before changing files or running commands",
                         PermissionMode::AcceptEdits => "mode: accept-edits — file edits in the workspace don't ask; commands still do",
                         PermissionMode::Plan => "mode: plan — read-only; the agent investigates and proposes a plan. /mode default to let it start",
-                        PermissionMode::Auto => "mode: auto — edits and commands go ahead; secrets, outside writes and destructive commands still ask",
+                        PermissionMode::Auto => "mode: auto — edits and commands go ahead; secrets, outside writes, destructive commands and new web hosts still ask",
                     });
                 }
                 None => println!("unknown mode `{arg}`; use default, accept-edits, plan or auto"),

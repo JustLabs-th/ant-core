@@ -25,7 +25,7 @@ const MODES = [
   ['default', 'Ask first', 'Ask before changing files or running commands.'],
   ['accept-edits', 'Accept edits', 'File edits in the project go ahead; commands still ask.'],
   ['plan', 'Plan only', 'Read-only: the agent can look around and propose, not change anything.'],
-  ['auto', 'Auto', 'Edits, commands, web and MCP tools go ahead without asking. Deny rules still apply; secrets, writes outside the project and destructive commands (delete, overwrite, force-push) still ask.'],
+  ['auto', 'Auto', 'Edits, commands and MCP tools go ahead without asking. Deny rules still apply; secrets, writes outside the project, destructive commands (delete, overwrite, force-push) and web requests to a new host still ask.'],
 ] as const;
 
 const RULE_HELP = 'shell(git status), shell(cargo *), read(src/**), write(.env), fetch(github.com), mcp(server)';
