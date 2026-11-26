@@ -17,8 +17,8 @@ use regex::{Regex, RegexBuilder};
 use thiserror::Error;
 
 use crate::workspace::{
-    ANT_CREDENTIAL_FILES, Workspace, ant_home, display_path, is_protected_for_write, is_secret_path, real_path,
-    slash_path,
+    ANT_CREDENTIAL_FILES, PROC_SECRET_FILES, Workspace, ant_home, display_path, is_protected_for_write, is_secret_path,
+    real_path, slash_path,
 };
 
 /// Something a tool call will do, declared by the tool before it runs.
@@ -588,6 +588,9 @@ impl Policy {
         if ant_home().is_some_and(|home| command_touches_ant_credentials(cmd, &home)) {
             return ask("this command reads or changes ant's own settings, which hold API keys and approvals".to_owned(), None);
         }
+        if command_reads_process_secrets(cmd) {
+            return ask("this command reads a process's environment, command line or memory, which can hold API keys".to_owned(), None);
+        }
         if let Some(re) = self.destructive.iter().find(|re| re.is_match(cmd)) {
             tracing::debug!(pattern = re.as_str(), "command matched a destructive pattern");
             return ask("this command can delete or overwrite data".to_owned(), None);
@@ -615,6 +618,27 @@ impl Policy {
         }
         ask("runs a command".to_owned(), suggest_pattern(cmd).map(Grant::Command))
     }
+}
+
+/// Whether a command reads `environ`, `cmdline`, `mem` or `kcore` under `/proc`.
+/// The commands ant starts do not get its API key (`HIDDEN_ENV`), but a command
+/// can read it from ant's own `/proc/$PPID/environ`, which is the environment
+/// ant was started with. Like the other checks on command text, it does not see
+/// a path built some other way (`cd /proc/$PPID; cat environ`), and not `ps e`.
+fn command_reads_process_secrets(cmd: &str) -> bool {
+    let norm = cmd.to_lowercase().replace('\\', "/");
+    let word_char = |c: char| c.is_alphanumeric() || c == '_';
+    norm.match_indices("/proc/").any(|(i, _)| {
+        // The real /proc starts a path; `/srv/proc/...` or `x/proc/...` is some other folder.
+        if norm[..i].chars().next_back().is_some_and(|c| word_char(c) || matches!(c, '/' | '.' | '-')) {
+            return false;
+        }
+        let rest = &norm[i + "/proc/".len()..];
+        PROC_SECRET_FILES.iter().any(|name| {
+            rest.match_indices(&format!("/{name}"))
+                .any(|(j, _)| !rest[j + 1 + name.len()..].starts_with(word_char))
+        })
+    })
 }
 
 /// Whether a command names ant's own folder in a way that reaches its
@@ -1240,6 +1264,35 @@ mod tests {
         ];
         for cmd in &fine {
             assert_eq!(policy.check(&Operation::Execute(cmd.clone())), Verdict::Allow, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_process_environment_cannot_be_read_without_asking() {
+        let (_dir, _root, mut policy) = setup();
+        policy.set_mode(PermissionMode::Auto);
+        policy.set_auto_approve(true);
+        // The file tools: ant's own environment is where ANTHROPIC_API_KEY sits. (On Windows
+        // `/proc/...` resolves to a drive path, so this half is for the systems that have /proc.)
+        if cfg!(unix) {
+            for p in ["/proc/self/environ", "/proc/1/environ", "/proc/self/cmdline", "/proc/self/mem"] {
+                assert!(is_ask(&policy.check(&Operation::Read(PathBuf::from(p))), false), "{p}");
+            }
+        }
+        // Commands: a child can read its parent's environment, which `HIDDEN_ENV` does not remove.
+        for cmd in [
+            "cat /proc/$PPID/environ",
+            "cat /proc/self/environ | tr '\\0' '\\n'",
+            "strings /proc/1234/environ",
+            "xargs -0 -n1 < /proc/$PPID/environ",
+            "cat /proc/*/cmdline",
+            "head -c 100 /PROC/1/ENVIRON",
+        ] {
+            assert!(is_ask(&policy.check(&Operation::Execute(cmd.into())), false), "{cmd}");
+        }
+        // Other /proc files, and look-alike names, are ordinary.
+        for cmd in ["cat /proc/cpuinfo", "cat /proc/meminfo", "cat /proc/self/status", "ls /proc", "cat /proc/self/environment.txt", "cat /srv/proc/x/environ.md"] {
+            assert_eq!(policy.check(&Operation::Execute(cmd.into())), Verdict::Allow, "{cmd}");
         }
     }
 

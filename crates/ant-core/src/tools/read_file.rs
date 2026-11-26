@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::{Tool, ToolContext, ToolOutput, base64, path_op, parse_input, schema_for, str_field, truncate_chars};
 use crate::error::ToolError;
@@ -31,6 +32,36 @@ const MAX_LINE_CHARS: usize = 2000;
 /// Office files hold pictures, so they may be larger; only their text is read.
 const MAX_OFFICE_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Reads at most `max` bytes: `None` when there is more. A file's reported
+/// size cannot be trusted. Files under `/proc` and `/sys` report 0 and still
+/// produce data, and a device such as `/dev/zero` never ends, so reading "the
+/// whole file" would fill the memory.
+async fn read_to_end_capped<R: AsyncRead + Unpin>(reader: R, max: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    reader.take(max.saturating_add(1)).read_to_end(&mut bytes).await?;
+    Ok((u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= max).then_some(bytes))
+}
+
+async fn read_capped(path: &std::path::Path, max: u64) -> Result<Vec<u8>, ToolError> {
+    let file = tokio::fs::File::open(path).await.map_err(|e| ToolError::io("read", path, e))?;
+    read_to_end_capped(file, max)
+        .await
+        .map_err(|e| ToolError::io("read", path, e))?
+        .ok_or_else(|| {
+            ToolError::Failed(format!(
+                "`{}` is over the {max} byte limit; use the shell tool to inspect parts of it",
+                path.display()
+            ))
+        })
+}
+
+fn not_a_file(path: &std::path::Path) -> ToolError {
+    ToolError::Failed(format!(
+        "`{}` is not a regular file (a device, pipe or socket); read_file only reads files",
+        path.display()
+    ))
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct Input {
@@ -99,6 +130,9 @@ impl Tool for ReadFile {
             )));
         }
         let meta = tokio::fs::metadata(&path).await.map_err(|e| ToolError::io("read", &path, e))?;
+        if !meta.is_file() {
+            return Err(not_a_file(&path));
+        }
         let limit = if media == "application/pdf" { MAX_PDF_BYTES } else { MAX_IMAGE_BYTES };
         if meta.len() > limit {
             return Err(ToolError::Failed(format!(
@@ -107,7 +141,7 @@ impl Tool for ReadFile {
                 meta.len()
             )));
         }
-        let bytes = tokio::fs::read(&path).await.map_err(|e| ToolError::io("read", &path, e))?;
+        let bytes = read_capped(&path, limit).await?;
         Ok(ToolOutput {
             text: format!("{} ({media}, {} bytes) is attached.", path.display(), bytes.len()),
             attachments: vec![Attachment { media_type: media.to_owned(), data: base64::encode(&bytes) }],
@@ -126,6 +160,9 @@ impl Tool for ReadFile {
                 "`{}` is a directory, not a file",
                 path.display()
             )));
+        }
+        if !meta.is_file() {
+            return Err(not_a_file(&path));
         }
         let office = super::office::kind(&path);
         let max = if office.is_some() { MAX_OFFICE_BYTES } else { MAX_FILE_BYTES };
@@ -171,9 +208,7 @@ impl ReadFile {
                 .map_err(|e| ToolError::Failed(e.to_string()))?
                 .map_err(|why| ToolError::Failed(format!("`{}`: {why}", path.display())))?
         } else {
-            let bytes = tokio::fs::read(&path)
-                .await
-                .map_err(|e| ToolError::io("read", &path, e))?;
+            let bytes = read_capped(&path, MAX_FILE_BYTES).await?;
             if super::notebook::is_notebook(&path) {
                 if let Ok(text) = std::str::from_utf8(&bytes) {
                     return super::notebook::render(text, &path);
@@ -215,6 +250,50 @@ impl ReadFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn endless_input_is_cut_off_instead_of_filling_the_memory() {
+        // `repeat` never ends, like /dev/zero; its reported size would be 0.
+        assert_eq!(read_to_end_capped(tokio::io::repeat(b'x'), 1000).await.unwrap(), None);
+        // Exactly at the limit is fine; one byte more is not.
+        assert_eq!(read_to_end_capped(&[7u8; 1000][..], 1000).await.unwrap().map(|b| b.len()), Some(1000));
+        assert_eq!(read_to_end_capped(&[7u8; 1001][..], 1000).await.unwrap(), None);
+        assert_eq!(read_to_end_capped(&b""[..], 1000).await.unwrap(), Some(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn a_file_over_the_cap_is_refused_whatever_its_reported_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.txt");
+        std::fs::write(&big, vec![b'a'; 3000]).unwrap();
+        let err = read_capped(&big, 2000).await.unwrap_err();
+        assert!(format!("{err:?}").contains("over the 2000 byte limit"), "{err:?}");
+        assert_eq!(read_capped(&big, 3000).await.unwrap().len(), 3000);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn devices_and_pipes_are_not_read() {
+        let ctx = ToolContext::new("/");
+        for path in ["/dev/zero", "/dev/urandom", "/dev/null"] {
+            let err = ReadFile.call(serde_json::json!({"path": path}), &ctx).await.unwrap_err();
+            assert!(format!("{err:?}").contains("not a regular file"), "{path}: {err:?}");
+        }
+        // Not named like an image or PDF, so `call_rich` takes the text way and refuses too.
+        let err = ReadFile.call_rich(serde_json::json!({"path": "/dev/zero"}), &ctx).await.unwrap_err();
+        assert!(format!("{err:?}").contains("not a regular file"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn directories_and_ordinary_files_still_behave() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path());
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+        let out = ReadFile.call(serde_json::json!({"path": "a.txt"}), &ctx).await.unwrap();
+        assert!(out.contains("one") && out.contains("two"), "{out}");
+        let err = ReadFile.call(serde_json::json!({"path": "."}), &ctx).await.unwrap_err();
+        assert!(format!("{err:?}").contains("is a directory"), "{err:?}");
+    }
 
     #[tokio::test]
     async fn images_become_attachments_unless_media_is_off() {

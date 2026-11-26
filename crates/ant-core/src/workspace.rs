@@ -123,9 +123,29 @@ pub(crate) fn is_ant_credential_file(path: &Path, home: &Path) -> bool {
     if cfg!(windows) { parent.eq_ignore_ascii_case(&home) } else { parent == home }
 }
 
+/// Files under `/proc` that give away what a process holds. `environ` is the
+/// environment ant itself was started with, where `ANTHROPIC_API_KEY` sits when
+/// it came from the shell: `HIDDEN_ENV` takes it out of the commands ant
+/// starts, but not out of this process, which is what `read_file` runs in.
+/// `cmdline` can carry passwords given as arguments; `mem` and `kcore` are memory.
+pub(crate) const PROC_SECRET_FILES: &[&str] = &["environ", "cmdline", "mem", "kcore"];
+
+fn is_proc_secret(path: &Path) -> bool {
+    let mut parts = path.components();
+    let under_proc = parts.next() == Some(Component::RootDir)
+        && matches!(parts.next(), Some(Component::Normal(s)) if s.eq_ignore_ascii_case("proc"));
+    under_proc
+        && path
+            .file_name()
+            .is_some_and(|n| PROC_SECRET_FILES.contains(&n.to_string_lossy().to_ascii_lowercase().as_str()))
+}
+
 /// Whether a file probably holds secrets (keys, tokens, `.env`), including
-/// ant's own settings and remembered approvals.
+/// ant's own settings and remembered approvals and what `/proc` shows of a process.
 pub fn is_secret_path(path: &Path) -> bool {
+    if is_proc_secret(path) {
+        return true;
+    }
     let in_secret_dir = path.components().any(|c| {
         let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
         SECRET_DIRS.contains(&s.as_str())
@@ -155,6 +175,24 @@ pub fn is_protected_for_write(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_proc_shows_of_a_process_is_secret() {
+        for p in [
+            "/proc/self/environ",
+            "/proc/1234/environ",
+            "/proc/self/task/77/environ",
+            "/proc/self/cmdline",
+            "/proc/self/mem",
+            "/proc/kcore",
+            "/PROC/self/ENVIRON",
+        ] {
+            assert!(is_secret_path(Path::new(p)), "{p}");
+        }
+        for p in ["/proc/cpuinfo", "/proc/self/status", "/proc/meminfo", "/home/u/proc/x/environ", "proc/self/environ", "/proc"] {
+            assert!(!is_secret_path(Path::new(p)), "{p}");
+        }
+    }
 
     #[test]
     fn ants_own_credential_files_are_secret_but_a_projects_are_not() {
