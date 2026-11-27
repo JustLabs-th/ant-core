@@ -7,6 +7,7 @@
 //! them when the file is opened.
 
 mod chart;
+mod eval;
 
 use std::collections::BTreeMap;
 
@@ -101,7 +102,8 @@ enum Cell {
     Text(String),
     Number(String),
     Bool(bool),
-    Formula(String),
+    /// The formula, and its calculated result when it could be calculated.
+    Formula(String, Option<f64>),
 }
 
 /// Row number to column number to what goes there.
@@ -122,13 +124,13 @@ fn to_cell(v: &Value) -> Result<Cell, String> {
         Value::Bool(b) => Ok(Cell::Bool(*b)),
         Value::Number(n) => Ok(Cell::Number(n.to_string())),
         Value::String(s) => match s.strip_prefix('=') {
-            Some(f) if !f.trim().is_empty() => Ok(Cell::Formula(text(f)?)),
+            Some(f) if !f.trim().is_empty() => Ok(Cell::Formula(text(f)?, None)),
             _ => Ok(Cell::Text(text(s)?)),
         },
         // {"text": "=not a formula"} is text however it starts; {"formula": "SUM(A1:A3)"} is a formula.
         Value::Object(o) if o.len() == 1 => match (o.get("text"), o.get("formula")) {
             (Some(Value::String(s)), _) => Ok(Cell::Text(text(s)?)),
-            (_, Some(Value::String(s))) => Ok(Cell::Formula(text(s.strip_prefix('=').unwrap_or(s))?)),
+            (_, Some(Value::String(s))) => Ok(Cell::Formula(text(s.strip_prefix('=').unwrap_or(s))?, None)),
             _ => Err("an object value must be {\"text\": \"...\"} or {\"formula\": \"...\"}".to_owned()),
         },
         _ => Err("a value must be text, a number, true/false, null (to clear the cell), or {\"text\"|\"formula\": \"...\"}".to_owned()),
@@ -175,6 +177,11 @@ fn cell_ref(col: u32, row: u32) -> String {
 
 // ---- the worksheet XML ----
 
+/// A result as the number Excel stores.
+fn number_text(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") }
+}
+
 fn cell_xml(col: u32, row: u32, style: Option<&str>, cell: &Cell) -> Option<String> {
     let r = cell_ref(col, row);
     let s = style.map(|s| format!(" s=\"{s}\"")).unwrap_or_default();
@@ -183,7 +190,8 @@ fn cell_xml(col: u32, row: u32, style: Option<&str>, cell: &Cell) -> Option<Stri
         Cell::Text(t) => format!("<c r=\"{r}\"{s} t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>", xml_escape(t)),
         Cell::Number(n) => format!("<c r=\"{r}\"{s}><v>{n}</v></c>"),
         Cell::Bool(b) => format!("<c r=\"{r}\"{s} t=\"b\"><v>{}</v></c>", u8::from(*b)),
-        Cell::Formula(f) => format!("<c r=\"{r}\"{s}><f>{}</f></c>", xml_escape(f)),
+        Cell::Formula(f, None) => format!("<c r=\"{r}\"{s}><f>{}</f></c>", xml_escape(f)),
+        Cell::Formula(f, Some(v)) => format!("<c r=\"{r}\"{s}><f>{}</f><v>{}</v></c>", xml_escape(f), number_text(*v)),
     })
 }
 
@@ -667,6 +675,8 @@ fn new_package(first_sheet: &str) -> Result<Package, String> {
 struct Summary {
     cells: usize,
     formulas: usize,
+    /// Formulas that got a calculated result.
+    results: usize,
     cleared: usize,
     added: Vec<String>,
     touched: Vec<String>,
@@ -754,7 +764,7 @@ fn apply(pkg: &mut Package, ops: &[Op], created: bool) -> Result<Summary, String
                     }
                     match &cell {
                         Cell::Clear => sum.cleared += 1,
-                        Cell::Formula(_) => {
+                        Cell::Formula(..) => {
                             sum.cells += 1;
                             sum.formulas += 1;
                         }
@@ -790,8 +800,9 @@ fn apply(pkg: &mut Package, ops: &[Op], created: bool) -> Result<Summary, String
         }
     }
 
-    for (part, grid) in &work {
+    for (part, grid) in &mut work {
         let xml = pkg.get_str(part).ok_or_else(|| format!("the sheet part `{part}` is missing from the file"))?;
+        sum.results += eval::fill(grid, &eval::known_cells(&xml));
         let new = edit_sheet(&xml, grid).map_err(|m| format!("{part}: {m}"))?;
         pkg.set(part, new.into_bytes());
     }
@@ -842,8 +853,13 @@ fn run(path: &std::path::Path, ops: &[Op]) -> Result<String, String> {
         out.push_str(&format!("; added {} chart(s)", sum.charts));
     }
     out.push('.');
-    if sum.formulas > 0 {
-        out.push_str(" Formulas have no stored result: Excel calculates them when it opens the file, so read_file shows them empty until then.");
+    if sum.results == sum.formulas && sum.formulas > 0 {
+        out.push_str(" The formula results are stored in the file, so read_file shows them; Excel recalculates them when it opens it.");
+    } else if sum.formulas > 0 {
+        out.push_str(&format!(
+            " {} of {} formula(s) have their result stored; the others (other sheets, text, functions this tool does not calculate) are calculated by Excel when it opens the file, so read_file shows them empty until then.",
+            sum.results, sum.formulas
+        ));
     }
     Ok(out)
 }
@@ -857,7 +873,7 @@ impl Tool for XlsxEdit {
     fn description(&self) -> &'static str {
         "Create or edit an Excel .xlsx: set_cells ({\"A1\": value}), set_rows (a grid from `start`), \
          add_sheet, add_chart. A value is text, a number, true/false, null (clears the cell) or \"=...\" for a \
-         formula (calculated when Excel opens the file). add_chart draws a native column, bar, line or pie \
+         formula (its result is stored when this tool can calculate it; Excel calculates it on opening the file). add_chart draws a native column, bar, line or pie \
          chart from `data` (like \"A1:C5\": series names in the first row, labels in the first column, one \
          series per other column), with optional `title`, `chart_type`, `stacked` and `anchor` (the chart's \
          top-left cell); write the data first, in the same call or an earlier one. Only the named cells \
@@ -934,10 +950,10 @@ mod tests {
     #[test]
     fn values_become_cells() {
         assert_eq!(to_cell(&json!("hi")).unwrap(), text("hi"));
-        assert_eq!(to_cell(&json!("=SUM(A1:A2)")).unwrap(), Cell::Formula("SUM(A1:A2)".into()));
+        assert_eq!(to_cell(&json!("=SUM(A1:A2)")).unwrap(), Cell::Formula("SUM(A1:A2)".into(), None));
         assert_eq!(to_cell(&json!("=")).unwrap(), text("="));
         assert_eq!(to_cell(&json!({"text": "=literal"})).unwrap(), text("=literal"));
-        assert_eq!(to_cell(&json!({"formula": "=A1"})).unwrap(), Cell::Formula("A1".into()));
+        assert_eq!(to_cell(&json!({"formula": "=A1"})).unwrap(), Cell::Formula("A1".into(), None));
         assert_eq!(to_cell(&json!(12.5)).unwrap(), Cell::Number("12.5".into()));
         assert_eq!(to_cell(&json!(true)).unwrap(), Cell::Bool(true));
         assert_eq!(to_cell(&json!(null)).unwrap(), Cell::Clear);
@@ -960,7 +976,7 @@ mod tests {
             (2, 2, Cell::Number("5".into())),
             (3, 2, Cell::Clear),
             (1, 3, Cell::Bool(true)),
-            (4, 4, Cell::Formula("SUM(A1:A3)".into())),
+            (4, 4, Cell::Formula("SUM(A1:A3)".into(), None)),
         ]);
         let out = edit_sheet(&xml, &edits).unwrap();
         let want = format!(
@@ -1129,6 +1145,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stores_the_result_of_formulas_it_can_calculate() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = call(
+            dir.path(),
+            json!({"path": "f.xlsx", "operations": [
+                {"op": "set_rows", "rows": [["n", 4], ["m", 6], ["t", "text"]]},
+                {"op": "set_cells", "cells": {
+                    "D1": "=SUM(B1:B2)*2-1", "D2": "=D1/4+ROUND(2.345,2)", "D3": "=IF(B1>3,AVERAGE(B1:B2),0)",
+                    "D4": "=-2^2+10%*B2", "D5": "=MAX(B1:B3)+MIN(B1,B2)+COUNT(A1:B3)", "D6": "=SQRT(B1)+ABS(-3)+INT(2.9)",
+                    "E1": "=Other!A1", "E2": "=A1+1", "E3": "=E4", "E4": "=E3", "E5": "=B1/0", "E6": "=UPPER(A1)"
+                }}
+            ]}),
+        )
+        .await
+        .unwrap();
+        // E1 (other sheet), E2 (text), E3/E4 (circular), E5 (division by zero), E6 (function): left for Excel.
+        assert!(out.contains("(12 formula(s))") && out.contains("6 of 12 formula(s) have their result stored"), "{out}");
+        let pkg = Package::read(&dir.path().join("f.xlsx")).unwrap();
+        well_formed(&pkg);
+        let sheet = pkg.get_str("xl/worksheets/sheet1.xml").unwrap();
+        for (cell, f, v) in [
+            ("D1", "SUM(B1:B2)*2-1", "19"),
+            ("D2", "D1/4+ROUND(2.345,2)", "7.1"),
+            ("D3", "IF(B1&gt;3,AVERAGE(B1:B2),0)", "5"),
+            ("D4", "-2^2+10%*B2", "4.6"),
+            ("D5", "MAX(B1:B3)+MIN(B1,B2)+COUNT(A1:B3)", "12"),
+            ("D6", "SQRT(B1)+ABS(-3)+INT(2.9)", "7"),
+        ] {
+            assert!(sheet.contains(&format!("<c r=\"{cell}\"><f>{f}</f><v>{v}</v></c>")), "{cell}: {sheet}");
+        }
+        for cell in ["E1", "E2", "E3", "E4", "E5", "E6"] {
+            assert!(sheet.contains(&format!("<c r=\"{cell}\"><f>")) && !sheet.contains(&format!("<c r=\"{cell}\"><f>Other!A1</f><v>")), "{cell}");
+        }
+        assert!(!sheet.contains("<f>A1+1</f><v>") && !sheet.contains("<f>E4</f><v>") && !sheet.contains("<f>B1/0</f><v>"), "{sheet}");
+        assert!(pkg.get_str("xl/workbook.xml").unwrap().contains("fullCalcOnLoad=\"1\""));
+        let shown = super::super::office::to_text(&dir.path().join("f.xlsx"), super::super::office::Kind::Sheet).unwrap();
+        assert!(shown.contains("19") && shown.contains("7.1"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn formulas_use_what_the_sheet_already_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        call(dir.path(), json!({"path": "g.xlsx", "operations": [{"op": "set_rows", "rows": [[10], [20]]}, {"op": "set_cells", "cells": {"A3": "=SUM(A1:A2)"}}]}))
+            .await
+            .unwrap();
+        // The second call changes A1, reads the stored A3 and an old formula that has a result.
+        let out = call(dir.path(), json!({"path": "g.xlsx", "operations": [{"op": "set_cells", "cells": {"A1": 1, "B1": "=A1+A2", "B2": "=A3*2"}}]}))
+            .await
+            .unwrap();
+        assert!(out.contains("stored in the file"), "{out}");
+        let sheet = Package::read(&dir.path().join("g.xlsx")).unwrap().get_str("xl/worksheets/sheet1.xml").unwrap();
+        assert!(sheet.contains("<f>A1+A2</f><v>21</v>") && sheet.contains("<f>A3*2</f><v>60</v>"), "{sheet}");
+    }
+
+    #[tokio::test]
     async fn creates_a_workbook_that_read_file_shows() {
         let dir = tempfile::tempdir().unwrap();
         let out = call(
@@ -1147,12 +1218,12 @@ mod tests {
 
         let path = dir.path().join("book.xlsx");
         let shown = super::super::office::to_text(&path, super::super::office::Kind::Sheet).unwrap();
-        for want in ["Sales", "Pen", "2.5", "Total", "Notes", "Ünï — ภาษาไทย"] {
+        for want in ["Sales", "Pen", "2.5", "5.5", "Total", "Notes", "Ünï — ภาษาไทย"] {
             assert!(shown.contains(want), "missing {want}: {shown}");
         }
         let pkg = Package::read(&path).unwrap();
         well_formed(&pkg);
-        assert!(pkg.get_str("xl/worksheets/sheet1.xml").unwrap().contains("<c r=\"B4\"><f>SUM(B2:B3)</f></c>"));
+        assert!(pkg.get_str("xl/worksheets/sheet1.xml").unwrap().contains("<c r=\"B4\"><f>SUM(B2:B3)</f><v>5.5</v></c>"));
         assert!(pkg.get_str("xl/workbook.xml").unwrap().contains("fullCalcOnLoad=\"1\""));
         assert!(!dir.path().join(".book.xlsx.ant-tmp").exists());
     }
