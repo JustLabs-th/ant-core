@@ -6,6 +6,8 @@
 //! back as it was. Formulas are stored without a result, so Excel calculates
 //! them when the file is opened.
 
+mod chart;
+
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
@@ -40,7 +42,7 @@ struct Input {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Op {
-    /// set_cells | set_rows | add_sheet
+    /// set_cells | set_rows | add_sheet | add_chart
     op: OpKind,
     /// Defaults to the first sheet.
     #[serde(default)]
@@ -57,6 +59,22 @@ struct Op {
     /// add_sheet: the new sheet's name.
     #[serde(default)]
     name: Option<String>,
+    /// add_chart: the cells to plot, like "A1:C5". The first row holds the series names and the
+    /// first column the category labels; every other column is one series (a pie plots the first).
+    #[serde(default)]
+    data: Option<String>,
+    /// add_chart: column (default) | bar | line | pie.
+    #[serde(default)]
+    chart_type: Option<chart::Kind>,
+    /// add_chart: the title shown above the chart.
+    #[serde(default)]
+    title: Option<String>,
+    /// add_chart: the chart's top-left cell; default two columns right of the data.
+    #[serde(default)]
+    anchor: Option<String>,
+    /// add_chart: stack the series (column, bar, line).
+    #[serde(default)]
+    stacked: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -65,6 +83,7 @@ enum OpKind {
     SetCells,
     SetRows,
     AddSheet,
+    AddChart,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -651,6 +670,7 @@ struct Summary {
     cleared: usize,
     added: Vec<String>,
     touched: Vec<String>,
+    charts: usize,
 }
 
 /// The sheet a new workbook starts with: the one the first operation uses.
@@ -667,6 +687,7 @@ fn apply(pkg: &mut Package, ops: &[Op], created: bool) -> Result<Summary, String
     let mut work: BTreeMap<String, Grid> = BTreeMap::new();
     let mut sum = Summary::default();
     let mut total = 0usize;
+    let mut charts: Vec<chart::Chart> = Vec::new();
 
     for (i, op) in ops.iter().enumerate() {
         let at = |m: String| format!("operation {}: {m}", i + 1);
@@ -679,6 +700,47 @@ fn apply(pkg: &mut Package, ops: &[Op], created: bool) -> Result<Summary, String
                 }
                 book.add_sheet(pkg, name).map_err(at)?;
                 sum.added.push(name.to_owned());
+            }
+            OpKind::AddChart => {
+                let sheet = book.find(op.sheet.as_deref()).map_err(at)?.clone();
+                let part = sheet.part.clone().ok_or_else(|| at(format!("`{}` is not a worksheet (a chart sheet, for example)", sheet.name)))?;
+                let data = op.data.as_deref().ok_or_else(|| at("add_chart needs `data`, the cells to plot like \"A1:C5\"".into()))?;
+                let (first, last) = chart::parse_range(data).ok_or_else(|| at(format!("`{data}` is not a range like A1:C5")))?;
+                if last.0 == first.0 || last.1 == first.1 {
+                    return Err(at(format!("`{data}` needs at least two columns and two rows: the series names in the first row, the labels in the first column")));
+                }
+                if last.0 - first.0 > chart::MAX_SERIES {
+                    return Err(at(format!("`{data}` has more than {} series", chart::MAX_SERIES)));
+                }
+                let title = match op.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    Some(t) => {
+                        if let Some(c) = xml_unsafe(t) {
+                            return Err(at(format!("the title contains the control character U+{:04X}", c as u32)));
+                        }
+                        if t.chars().count() > 255 {
+                            return Err(at("the title is longer than 255 characters".into()));
+                        }
+                        Some(t.to_owned())
+                    }
+                    None => None,
+                };
+                let anchor = match op.anchor.as_deref() {
+                    Some(a) => parse_ref(a).ok_or_else(|| at(format!("`{a}` is not a cell address like F2")))?,
+                    None => (last.0 + 2, first.1),
+                };
+                if anchor.0 + 8 > MAX_COLS || anchor.1 + 15 > MAX_ROWS {
+                    return Err(at("the chart would run past the last column or row of a sheet".into()));
+                }
+                charts.push(chart::Chart {
+                    sheet: sheet.name,
+                    part,
+                    kind: op.chart_type.unwrap_or(chart::Kind::Column),
+                    title,
+                    stacked: op.stacked.unwrap_or(false),
+                    first,
+                    last,
+                    anchor,
+                });
             }
             OpKind::SetCells | OpKind::SetRows => {
                 let sheet = book.find(op.sheet.as_deref()).map_err(at)?.clone();
@@ -733,6 +795,10 @@ fn apply(pkg: &mut Package, ops: &[Op], created: bool) -> Result<Summary, String
         let new = edit_sheet(&xml, grid).map_err(|m| format!("{part}: {m}"))?;
         pkg.set(part, new.into_bytes());
     }
+    for c in &charts {
+        chart::add(pkg, c).map_err(|m| format!("add_chart: {m}"))?;
+        sum.charts += 1;
+    }
     drop_calc_chain(pkg);
     if sum.formulas > 0 {
         calculate_on_open(pkg)?;
@@ -772,6 +838,9 @@ fn run(path: &std::path::Path, ops: &[Op]) -> Result<String, String> {
     if !sum.added.is_empty() {
         out.push_str(&format!("; added sheet(s) {}", list(&sum.added)));
     }
+    if sum.charts > 0 {
+        out.push_str(&format!("; added {} chart(s)", sum.charts));
+    }
     out.push('.');
     if sum.formulas > 0 {
         out.push_str(" Formulas have no stored result: Excel calculates them when it opens the file, so read_file shows them empty until then.");
@@ -786,7 +855,13 @@ impl Tool for XlsxEdit {
     }
 
     fn description(&self) -> &'static str {
-        "Create or edit an Excel .xlsx: set_cells ({\"A1\": value}), set_rows (a grid from `start`),          add_sheet. A value is text, a number, true/false, null (clears the cell) or \"=...\" for a          formula (calculated when Excel opens the file). Only the named cells change; formatting and          everything else is kept. Read the file first to see its sheets."
+        "Create or edit an Excel .xlsx: set_cells ({\"A1\": value}), set_rows (a grid from `start`), \
+         add_sheet, add_chart. A value is text, a number, true/false, null (clears the cell) or \"=...\" for a \
+         formula (calculated when Excel opens the file). add_chart draws a native column, bar, line or pie \
+         chart from `data` (like \"A1:C5\": series names in the first row, labels in the first column, one \
+         series per other column), with optional `title`, `chart_type`, `stacked` and `anchor` (the chart's \
+         top-left cell); write the data first, in the same call or an earlier one. Only the named cells \
+         change; formatting and everything else is kept. Read the file first to see its sheets."
     }
 
     fn input_schema(&self) -> Value {
@@ -953,6 +1028,104 @@ mod tests {
 
     async fn call(dir: &std::path::Path, v: Value) -> Result<String, ToolError> {
         XlsxEdit.call(v, &ToolContext::new(dir)).await
+    }
+
+    #[tokio::test]
+    async fn adds_charts_that_point_at_the_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = call(
+            dir.path(),
+            json!({"path": "c.xlsx", "operations": [
+                {"op": "set_rows", "sheet": "Q's Sales", "rows": [["Month", "Jan", "Feb"], ["North", 3, 4], ["South", 5, 6]]},
+                {"op": "add_chart", "sheet": "Q's Sales", "data": "A1:C3", "title": "Sales <2026>", "chart_type": "bar", "stacked": true},
+                {"op": "add_chart", "sheet": "Q's Sales", "data": "A1:C3", "chart_type": "pie", "anchor": "A10"}
+            ]}),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("added 2 chart(s)"), "{out}");
+
+        let path = dir.path().join("c.xlsx");
+        let pkg = Package::read(&path).unwrap();
+        well_formed(&pkg);
+        let one = pkg.get_str("xl/charts/chart1.xml").unwrap();
+        assert!(one.contains("<c:barDir val=\"bar\"/>") && one.contains("<c:grouping val=\"stacked\"/>"), "{one}");
+        // The sheet name is quoted for Excel (`'` doubled) and then escaped for XML.
+        assert!(one.contains("<c:f>&apos;Q&apos;&apos;s Sales&apos;!$B$2:$B$3</c:f>") && one.contains("<c:f>&apos;Q&apos;&apos;s Sales&apos;!$C$1</c:f>"), "{one}");
+        assert!(one.contains("<c:f>&apos;Q&apos;&apos;s Sales&apos;!$A$2:$A$3</c:f>") && one.contains("Sales &lt;2026&gt;"), "{one}");
+        assert_eq!(one.matches("<c:ser>").count(), 2);
+        let two = pkg.get_str("xl/charts/chart2.xml").unwrap();
+        assert!(two.contains("<c:pieChart>") && two.matches("<c:ser>").count() == 1 && !two.contains("<c:catAx>"), "{two}");
+
+        // Both charts share the sheet's one drawing.
+        assert!(pkg.contains("xl/drawings/drawing1.xml") && !pkg.contains("xl/drawings/drawing2.xml"));
+        let drawing = pkg.get_str("xl/drawings/drawing1.xml").unwrap();
+        assert_eq!(drawing.matches("<xdr:twoCellAnchor>").count(), 2, "{drawing}");
+        assert!(drawing.contains("<xdr:col>4</xdr:col>"), "default place: two columns right of the data: {drawing}");
+        assert!(drawing.contains("r:id=\"rId1\"") && drawing.contains("r:id=\"rId2\""), "{drawing}");
+        let drels = pkg.get_str("xl/drawings/_rels/drawing1.xml.rels").unwrap();
+        assert!(drels.contains("Target=\"../charts/chart1.xml\"") && drels.contains("Target=\"../charts/chart2.xml\""), "{drels}");
+        let srels = pkg.get_str("xl/worksheets/_rels/sheet1.xml.rels").unwrap();
+        assert!(srels.contains("Target=\"../drawings/drawing1.xml\""), "{srels}");
+        let sheet = pkg.get_str("xl/worksheets/sheet1.xml").unwrap();
+        assert_eq!(sheet.matches("<drawing ").count(), 1, "{sheet}");
+        assert!(sheet.find("</sheetData>").unwrap() < sheet.find("<drawing ").unwrap());
+        let ct = pkg.get_str("[Content_Types].xml").unwrap();
+        for part in ["/xl/charts/chart1.xml", "/xl/charts/chart2.xml", "/xl/drawings/drawing1.xml"] {
+            assert!(ct.contains(&format!("PartName=\"{part}\"")), "{part} in {ct}");
+        }
+        // The cells are still readable.
+        let shown = super::super::office::to_text(&path, super::super::office::Kind::Sheet).unwrap();
+        assert!(shown.contains("North") && shown.contains("Feb"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_chart_joins_the_drawing_a_sheet_already_has() {
+        let dir = tempfile::tempdir().unwrap();
+        call(dir.path(), json!({"path": "d.xlsx", "operations": [{"op": "set_rows", "rows": [["k", "v"], ["a", 1], ["b", 2]]}]})).await.unwrap();
+        let path = dir.path().join("d.xlsx");
+        let mut pkg = Package::read(&path).unwrap();
+        // A workbook made elsewhere: a drawing with a picture, in a folder of its own.
+        let sheet = pkg.get_str("xl/worksheets/sheet1.xml").unwrap().replace("</worksheet>", "<drawing xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId7\"/></worksheet>");
+        pkg.set("xl/worksheets/sheet1.xml", sheet.into_bytes());
+        pkg.set(
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId7\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/pics.xml\"/></Relationships>".to_vec(),
+        );
+        pkg.set(
+            "xl/drawings/pics.xml",
+            b"<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\"><xdr:twoCellAnchor><xdr:from/><xdr:to/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"2\" name=\"Logo\"/></xdr:nvPicPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>".to_vec(),
+        );
+        pkg.write(&path).unwrap();
+
+        call(dir.path(), json!({"path": "d.xlsx", "operations": [{"op": "add_chart", "data": "A1:B3", "chart_type": "line"}]})).await.unwrap();
+        let pkg = Package::read(&path).unwrap();
+        well_formed(&pkg);
+        let drawing = pkg.get_str("xl/drawings/pics.xml").unwrap();
+        assert!(drawing.contains("name=\"Logo\"") && drawing.contains("<c:chart "), "{drawing}");
+        assert!(drawing.contains("cNvPr id=\"3\" name=\"Chart 1\""), "a new shape id: {drawing}");
+        assert!(!pkg.contains("xl/drawings/drawing1.xml"));
+        assert!(pkg.get_str("xl/drawings/_rels/pics.xml.rels").unwrap().contains("Target=\"../charts/chart1.xml\""));
+        assert!(pkg.get_str("xl/charts/chart1.xml").unwrap().contains("<c:lineChart>"));
+        assert_eq!(pkg.get_str("xl/worksheets/sheet1.xml").unwrap().matches("<drawing ").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_chart_it_cannot_draw() {
+        let dir = tempfile::tempdir().unwrap();
+        call(dir.path(), json!({"path": "e.xlsx", "operations": [{"op": "set_cells", "cells": {"A1": 1}}]})).await.unwrap();
+        let before = std::fs::read(dir.path().join("e.xlsx")).unwrap();
+        let fail = |op: Value| {
+            let dir = dir.path().to_owned();
+            async move { call(&dir, json!({"path": "e.xlsx", "operations": [op]})).await.unwrap_err().to_string() }
+        };
+        assert!(fail(json!({"op": "add_chart"})).await.contains("needs `data`"));
+        assert!(fail(json!({"op": "add_chart", "data": "A1"})).await.contains("not a range"));
+        assert!(fail(json!({"op": "add_chart", "data": "A1:A5"})).await.contains("at least two columns"));
+        assert!(fail(json!({"op": "add_chart", "data": "A1:B5", "anchor": "zz"})).await.contains("not a cell address"));
+        assert!(fail(json!({"op": "add_chart", "data": "A1:B5", "chart_type": "radar"})).await.contains("radar"));
+        assert!(fail(json!({"op": "add_chart", "data": "A1:B5", "sheet": "Nope"})).await.contains("no sheet named"));
+        assert_eq!(std::fs::read(dir.path().join("e.xlsx")).unwrap(), before);
     }
 
     #[tokio::test]
