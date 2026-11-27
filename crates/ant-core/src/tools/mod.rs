@@ -21,6 +21,9 @@ mod todo;
 mod web_fetch;
 mod web_search;
 mod write_file;
+mod docx_edit;
+mod ooxml;
+mod xlsx_edit;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -52,6 +55,8 @@ pub use todo::TodoWrite;
 pub use web_fetch::WebFetch;
 pub use web_search::WebSearch;
 pub use write_file::WriteFile;
+pub use docx_edit::DocxEdit;
+pub use xlsx_edit::XlsxEdit;
 
 use crate::error::ToolError;
 use crate::policy::Operation;
@@ -286,6 +291,8 @@ impl ToolRegistry {
         r.register(TodoWrite);
         r.register(WebFetch);
         r.register(NotebookEdit);
+        r.register(XlsxEdit);
+        r.register(DocxEdit);
         r
     }
 
@@ -373,7 +380,7 @@ mod tests {
     fn registry_lists_tools_in_name_order() {
         let r = ToolRegistry::with_defaults();
         let names: Vec<_> = r.names().collect();
-        assert_eq!(names, ["edit_file", "glob", "grep", "multi_edit", "notebook_edit", "read_file", "shell", "shell_kill", "shell_output", "todo_write", "web_fetch", "write_file"]);
+        assert_eq!(names, ["docx_edit", "edit_file", "glob", "grep", "multi_edit", "notebook_edit", "read_file", "shell", "shell_kill", "shell_output", "todo_write", "web_fetch", "write_file", "xlsx_edit"]);
         for spec in r.specs() {
             assert_eq!(spec.input_schema["type"], "object", "{}", spec.name);
             assert!(spec.input_schema.get("$schema").is_none());

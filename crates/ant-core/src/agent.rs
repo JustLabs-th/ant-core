@@ -1261,7 +1261,7 @@ const COMPACT_REQUEST: &str = "[ant] The conversation above is about to be remov
 const MAX_CONTINUATIONS: usize = 3;
 /// Tools that change something or hand over to the user; any of them resets
 /// the investigation guard.
-const ACTING_TOOLS: &[&str] = &["write_file", "edit_file", "multi_edit", "notebook_edit", "create_skill", "ask_user"];
+const ACTING_TOOLS: &[&str] = &["write_file", "edit_file", "multi_edit", "notebook_edit", "xlsx_edit", "docx_edit", "create_skill", "ask_user"];
 /// Steps of only looking around before the model is nudged (and again every
 /// this many after).
 const LOOKING_NUDGE_EVERY: usize = 30;
@@ -1463,7 +1463,8 @@ mod tests {
         ]));
         let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
         agent.config.context = ContextLimits {
-            window: 12_000,
+            // Room for the tool definitions too, which count toward the context.
+            window: 13_000,
             keep_recent_results: 1,
             ..ContextLimits::default()
         };

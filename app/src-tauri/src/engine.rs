@@ -147,7 +147,7 @@ struct UiPermissions {
     next: Arc<AtomicU64>,
 }
 
-const FILE_TOOLS: &[&str] = &["write_file", "edit_file", "multi_edit", "notebook_edit", "create_skill"];
+const FILE_TOOLS: &[&str] = &["write_file", "edit_file", "multi_edit", "notebook_edit", "xlsx_edit", "docx_edit", "create_skill"];
 
 #[async_trait]
 impl PermissionHandler for UiPermissions {

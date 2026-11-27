@@ -118,6 +118,8 @@ impl Task {
             r.register(EditFile);
             r.register(MultiEdit);
             r.register(super::NotebookEdit);
+            r.register(super::XlsxEdit);
+            r.register(super::DocxEdit);
             r.register(TodoWrite);
             let jobs = Arc::new(Jobs::default());
             r.register(Shell::new(jobs.clone()));

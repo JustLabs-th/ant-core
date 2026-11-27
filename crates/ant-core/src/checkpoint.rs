@@ -2,7 +2,7 @@
 //! kept, so a turn's edits can be undone ("rewind").
 //!
 //! Only files changed through tools that declare a write (write_file,
-//! edit_file, multi_edit, notebook_edit, create_skill) are covered. Changes
+//! edit_file, multi_edit, notebook_edit, xlsx_edit, docx_edit, create_skill) are covered. Changes
 //! made by shell commands are not; use git for those.
 //!
 //! Snapshots live in memory, or on disk once a folder is set with

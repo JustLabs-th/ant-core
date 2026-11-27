@@ -72,7 +72,7 @@ struct LiveOutput {
 /// Lines of live output shown per tool call.
 const LIVE_LINES: usize = 12;
 /// Tools whose streamed input names a file being written.
-const WRITING_TOOLS: &[&str] = &["write_file", "edit_file", "multi_edit", "notebook_edit"];
+const WRITING_TOOLS: &[&str] = &["write_file", "edit_file", "multi_edit", "notebook_edit", "xlsx_edit", "docx_edit"];
 
 /// The `path` value once it is complete in partial JSON.
 fn partial_path(json: &str) -> Option<String> {
