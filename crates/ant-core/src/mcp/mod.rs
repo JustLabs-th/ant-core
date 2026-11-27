@@ -466,6 +466,28 @@ impl McpManager {
         self.servers.push(McpServerStatus { name: server.to_owned(), tools: names });
     }
 
+    /// A copy of this manager in which `server` is what `fresh` has for it (its tools, or why it
+    /// failed) and every other server is as it was. For a server whose tool list changes without the
+    /// app restarting, such as the company gateway when the person is granted a connector, without
+    /// reconnecting the servers that run as processes.
+    pub fn with_server_from(&self, server: &str, fresh: &McpManager) -> McpManager {
+        let prefix = format!("mcp__{server}__");
+        let mut out = McpManager {
+            tools: self.tools.iter().filter(|t| !t.name.starts_with(&prefix)).cloned().collect(),
+            servers: self.servers.iter().filter(|s| s.name != server).cloned().collect(),
+            failures: self.failures.iter().filter(|(n, _)| n != server).cloned().collect(),
+        };
+        out.tools.extend(fresh.tools.iter().filter(|t| t.name.starts_with(&prefix)).cloned());
+        out.servers.extend(fresh.servers.iter().filter(|s| s.name == server).cloned());
+        out.failures.extend(fresh.failures.iter().filter(|(n, _)| n == server).cloned());
+        out
+    }
+
+    /// Whether `server` connected (a failed one does not count).
+    pub fn is_connected(&self, server: &str) -> bool {
+        self.servers.iter().any(|s| s.name == server)
+    }
+
     /// The tools to register with the agent.
     pub fn tools(&self) -> Vec<McpTool> {
         self.tools.clone()
@@ -728,6 +750,34 @@ mod tests {
         manager.add_with_token("ant-queen", &url, none).await;
         assert!(manager.tools().is_empty() && manager.has("ant-queen"));
         assert!(manager.failures[0].1.contains("Sign in again."), "{:?}", manager.failures);
+    }
+
+    #[tokio::test]
+    async fn one_server_can_be_refreshed_without_touching_the_others() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = token_checking_server(seen).await;
+        let ok = |t: &'static str| -> TokenSource { Arc::new(move || Box::pin(async move { Ok(t.to_owned()) })) };
+        let mut manager = McpManager::default();
+        manager.add_with_token("ant-queen", &url, ok("t1")).await;
+        manager.add_with_token("other", &url, ok("t1")).await;
+        assert_eq!(manager.tools().len(), 2);
+
+        // Refreshed: the same company tools, the other server kept as it was.
+        let mut fresh = McpManager::default();
+        fresh.add_with_token("ant-queen", &url, ok("t2")).await;
+        let merged = manager.with_server_from("ant-queen", &fresh);
+        let names: Vec<_> = merged.tools().iter().map(|t| t.name.to_owned()).collect();
+        assert_eq!(names, ["mcp__other__gitea__get_me", "mcp__ant-queen__gitea__get_me"]);
+        assert!(merged.is_connected("ant-queen") && merged.is_connected("other") && merged.failures.is_empty());
+
+        // A server that stops answering (signed out) is recorded as failed; the others stay.
+        let none: TokenSource = Arc::new(|| Box::pin(async { Err("Sign in again.".to_owned()) }));
+        let mut failed = McpManager::default();
+        failed.add_with_token("ant-queen", &url, none).await;
+        let merged = manager.with_server_from("ant-queen", &failed);
+        assert_eq!(merged.tools().len(), 1);
+        assert!(!merged.is_connected("ant-queen") && merged.is_connected("other") && merged.has("ant-queen"));
+        assert_eq!(merged.failures.len(), 1);
     }
 
     #[test]

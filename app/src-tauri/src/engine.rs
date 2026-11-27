@@ -254,6 +254,24 @@ impl Connection {
         self.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
+    /// Asks ant-queen for the tools this person has now and swaps them in, so a connector granted
+    /// after the app started shows up in the next conversation without restarting it. Only the
+    /// company server is touched; the others keep running. When ant-queen cannot be reached the
+    /// tools from before stay, rather than vanishing in the middle of someone's work.
+    async fn refresh_company_mcp(&self) {
+        use crate::company::{MCP_SERVER, add_mcp, current, enabled};
+        if !enabled() || current(&self.home).is_none() {
+            return;
+        }
+        let mut fresh = McpManager::default();
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(8), add_mcp(&mut fresh, &self.home)).await;
+        if asked.is_err() || (!fresh.is_connected(MCP_SERVER) && self.mcp().is_connected(MCP_SERVER)) {
+            return;
+        }
+        let merged = self.mcp().with_server_from(MCP_SERVER, &fresh);
+        *self.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(merged);
+    }
+
     /// Connects the MCP servers again: after settings.json changed, after signing in, or after the
     /// person connected an account to a company connector (which changes the tools it offers).
     async fn reload_mcp(&self) -> Result<(), String> {
@@ -630,14 +648,9 @@ async fn build_agent(
     agent.set_scratch_root(c.home.join("scratch"));
     agent.set_agent_definitions(load_custom(Some(&c.home), Some(&cwd.join(".ant"))).agents);
     agent.enable_subagents();
-    // Signed in after the app connected: bring in the company's connectors now.
-    if crate::company::enabled()
-        && crate::company::current(&c.home).is_some()
-        && !c.mcp().has(crate::company::MCP_SERVER)
-        && let Err(e) = c.reload_mcp().await
-    {
-        eprintln!("could not reload MCP servers: {e}");
-    }
+    // The company's connectors change while the app is open (a policy grants one, the Owner sets one
+    // up, the person signs in): ask ant-queen what it offers now, for every conversation.
+    c.refresh_company_mcp().await;
     for tool in c.mcp().tools() {
         agent.register_tool(tool);
     }
