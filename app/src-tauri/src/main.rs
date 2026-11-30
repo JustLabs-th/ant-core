@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Ant Code desktop app: the page in `app/src`, ant-core behind it.
 
+mod backend;
 mod changes;
 mod company;
 mod schedule;
@@ -25,7 +26,7 @@ fn main() {
     job::kill_children_on_exit();
     git_tool::add_bundled_to_path();
     tauri::Builder::default()
-        .manage(ant_engine::Engine::new(home))
+        .manage(ant_engine::Engine::new(home, std::sync::Arc::new(backend::CompanyBackend)))
         .manage(schedule::Scheduler::default())
         .setup(|app| {
             schedule::start(app.handle());

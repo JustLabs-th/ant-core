@@ -7,8 +7,11 @@
 //! A thread is an ant session: its id is the session id, its history is
 //! the session file, and resuming one loads it like `ant -c` does.
 
+pub mod backend;
 pub mod changes;
 pub mod git_tool;
+
+pub use backend::{Assignment, Backend};
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -18,7 +21,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use ant_core::trust;
 use ant_core::{
     Agent, AgentConfig, AgentEvent, PermissionMode, ContentBlock, ContextLimits, Hooks, McpManager, MediaSettings,
-    MediaSource, MediaSupport, Message, ModelClient, PROJECT_FILE, PermissionDecision, PermissionHandler,
+    MediaSource, MediaSupport, Message, PROJECT_FILE, PermissionDecision, PermissionHandler,
     PermissionRequest, Question, Role, SessionStore, SkillLibrary, TodoStatus, ToolContext, ToolRegistry, Usage,
     error_chain, load_context_files, load_custom, load_settings_files, skill_prompt,
 };
@@ -96,6 +99,7 @@ struct Thread {
 struct Connection {
     id: u64,
     sink: Sink,
+    backend: Arc<dyn Backend>,
     home: PathBuf,
     store: SessionStore,
     /// The user's own MCP servers and the company's connectors. Replaced
@@ -129,8 +133,7 @@ pub struct Engine {
     /// Where settings, sessions and the like live (usually [`ant_home`]).
     home: PathBuf,
     /// A model that stands in for ant-queen, so tests can run a whole turn.
-    #[cfg(test)]
-    test_client: StdMutex<Option<(Arc<dyn ModelClient>, String)>>,
+    backend: Arc<dyn Backend>,
     connection: Mutex<Option<Arc<Connection>>>,
     generation: AtomicU64,
     pending: Pending,
@@ -216,9 +219,9 @@ impl PermissionHandler for UiPermissions {
 
 // ---- connect ----
 
-async fn connect_mcp(servers: &std::collections::BTreeMap<String, ant_core::McpServerConfig>, home: &Path) -> McpManager {
+async fn connect_mcp(backend: &Arc<dyn Backend>, servers: &std::collections::BTreeMap<String, ant_core::McpServerConfig>, home: &Path) -> McpManager {
     let mut m = if servers.is_empty() { McpManager::default() } else { McpManager::connect(servers, home).await };
-    ant_core::company::add_mcp(&mut m, home).await;
+    backend.add_connectors(&mut m, home).await;
     m
 }
 
@@ -232,16 +235,13 @@ impl Connection {
     /// company server is touched; the others keep running. When ant-queen cannot be reached the
     /// tools from before stay, rather than vanishing in the middle of someone's work.
     async fn refresh_company_mcp(&self) {
-        use ant_core::company::{MCP_SERVER, add_mcp, current};
-        if current(&self.home).is_none() {
-            return;
-        }
+        let Some(server) = self.backend.connector_server() else { return };
         let mut fresh = McpManager::default();
-        let asked = tokio::time::timeout(std::time::Duration::from_secs(8), add_mcp(&mut fresh, &self.home)).await;
-        if asked.is_err() || (!fresh.is_connected(MCP_SERVER) && self.mcp().is_connected(MCP_SERVER)) {
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(8), self.backend.add_connectors(&mut fresh, &self.home)).await;
+        if asked.is_err() || (!fresh.is_connected(server) && self.mcp().is_connected(server)) {
             return;
         }
-        let merged = self.mcp().with_server_from(MCP_SERVER, &fresh);
+        let merged = self.mcp().with_server_from(server, &fresh);
         *self.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(merged);
     }
 
@@ -250,7 +250,7 @@ impl Connection {
     async fn reload_mcp(&self) -> Result<(), String> {
         let settings = load_settings_files(Some(&self.home.join("settings.json")), &[])
             .map_err(|e| format!("~/.ant/settings.json: {}", error_chain(&e)))?;
-        let m = connect_mcp(&settings.mcp_servers, &self.home).await;
+        let m = connect_mcp(&self.backend, &settings.mcp_servers, &self.home).await;
         *self.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(m);
         Ok(())
     }
@@ -262,13 +262,12 @@ fn info(c: &Connection) -> Value {
 }
 
 impl Engine {
-    /// An engine that keeps its settings, sessions and the like in `home` (the app and the CLI use
-    /// [`ant_home`], which is `~/.ant`).
-    pub fn new(home: impl Into<PathBuf>) -> Self {
+    /// An engine that keeps its settings, sessions and the like in `home` (the app uses [`ant_home`],
+    /// which is `~/.ant`) and works for whoever `backend` says.
+    pub fn new(home: impl Into<PathBuf>, backend: Arc<dyn Backend>) -> Self {
         Self {
             home: home.into(),
-            #[cfg(test)]
-            test_client: StdMutex::new(None),
+            backend,
             connection: Mutex::new(None),
             generation: AtomicU64::new(0),
             pending: Pending::default(),
@@ -290,11 +289,12 @@ impl Engine {
             .map_err(|e| format!("~/.ant/settings.json: {}", error_chain(&e)))?;
         // The user's own MCP servers and the company's connectors; a project's start per folder once
         // approved (see build_agent).
-        let mcp = connect_mcp(&settings.mcp_servers, &home).await;
+        let mcp = connect_mcp(&self.backend, &settings.mcp_servers, &home).await;
         let id = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let c = Arc::new(Connection {
             id,
             sink,
+            backend: self.backend.clone(),
             store: SessionStore::new(home.join("sessions")),
             home,
             mcp: StdMutex::new(Arc::new(mcp)),
@@ -360,8 +360,8 @@ impl Engine {
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         let c = self.connection.lock().await.clone().ok_or("ant is not connected")?;
     match method {
-        "account/read" => account(&c),
-        "model/list" => models(&c),
+        "account/read" => Ok(json!({"account": self.backend.account()})),
+        "model/list" => Ok(models(&*self.backend)),
         "thread/list" => list_threads(&c, &params),
         "thread/start" => start_thread(self, &c, &params).await,
         "thread/resume" | "thread/read" => resume_thread(self, &c, &params).await,
@@ -420,13 +420,9 @@ fn settings_for(c: &Connection, cwd: &Path) -> Result<ant_core::Settings, String
     .map_err(|e| error_chain(&e))
 }
 
-fn account(_c: &Connection) -> Result<Value, String> {
-    Ok(json!({"account": {"type": "ant-queen"}}))
-}
-
-/// The models ant-queen allows this person.
-fn models(_c: &Connection) -> Result<Value, String> {
-    let (list, default) = ant_core::company::models();
+/// The models the backend offers this person.
+fn models(backend: &dyn Backend) -> Value {
+    let (list, default) = backend.models();
     let data: Vec<Value> = list
         .iter()
         .map(|m| json!({
@@ -434,7 +430,7 @@ fn models(_c: &Connection) -> Result<Value, String> {
             "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [],
         }))
         .collect();
-    Ok(json!({"data": data, "nextCursor": null}))
+    json!({"data": data, "nextCursor": null})
 }
 
 /// Points the agent at a model alias.
@@ -495,61 +491,40 @@ async fn build_agent(
     extra_instructions: Option<&str>,
 ) -> Result<Agent, String> {
     let mut s = settings_for(c, cwd)?;
-    // The app talks only to ant-queen, with the signed-in person's key. What it says about the chosen
-    // model, and the company's instructions, shape the agent below.
-    let (person, company_model, company_instructions);
-    #[cfg(test)]
-    let scripted = bridge.test_client.lock().ok().and_then(|g| g.clone());
-    #[cfg(not(test))]
-    let scripted: Option<(Arc<dyn ModelClient>, String)> = None;
-    let (client, model): (Arc<dyn ModelClient>, String) = if let Some(pair) = scripted {
-        person = None;
-        company_model = ant_core::company::ModelInfo::default();
-        company_instructions = String::new();
-        pair
-    } else {
-        let company = ant_core::company::Config::load()?;
-        let saved = ant_core::company::current(&c.home).ok_or("Sign in with your company account to use Ant Code.")?;
-        person = Some(saved.profile);
-        let model = ant_core::company::models().1.ok_or("ant-queen gives your account no models; ask the gateway admin for an access policy.")?;
-        // The person's own setting wins, then an ANT_COMPANY_CONTEXT override, then what ant-queen says.
-        company_model = ant_core::company::model_info(&model);
-        if s.context_window.is_none() {
-            s.context_window = company.context_window.or(company_model.context_window);
+    // Who the agent works for, which model, and the company's rules for them come from the backend.
+    let Assignment { client, model, model_info: company_model, context_window, rules, who } = c.backend.assignment(&c.home).await?;
+    // The person's own setting wins, then the build's or operator's, then what the backend says.
+    if s.context_window.is_none() {
+        s.context_window = context_window.or(company_model.context_window);
+    }
+    if s.max_tokens.is_none() {
+        s.max_tokens = company_model.default_max_tokens;
+    }
+    // A model the backend marks as not thinking gets no budget; otherwise the person's, then the alias's.
+    if company_model.thinking == Some(false) {
+        s.thinking_budget = None;
+    } else if s.thinking_budget.is_none() {
+        s.thinking_budget = company_model.thinking_budget;
+    }
+    if s.max_steps.is_none() && rules.max_steps > 0 {
+        s.max_steps = Some(rules.max_steps);
+    }
+    let mode = s.mode.or_else(|| PermissionMode::parse(&rules.default_mode)).unwrap_or_default();
+    s.mode = Some(c.backend.allowed_mode(mode));
+    // Company deny rules add to the person's own; one the backend sent but this build cannot parse is skipped.
+    for raw in &rules.deny_rules {
+        match ant_core::policy::Rule::parse(raw) {
+            Ok(rule) => s.permissions.deny.push(rule),
+            Err(e) => eprintln!("company deny rule skipped: {e}"),
         }
-        if s.max_tokens.is_none() {
-            s.max_tokens = company_model.default_max_tokens;
-        }
-        // A model ant-queen marks as not thinking gets no budget; otherwise the person's, then the alias's.
-        if company_model.thinking == Some(false) {
-            s.thinking_budget = None;
-        } else if s.thinking_budget.is_none() {
-            s.thinking_budget = company_model.thinking_budget;
-        }
-        let rules = ant_core::company::client_config().unwrap_or_default();
-        if s.max_steps.is_none() && rules.max_steps > 0 {
-            s.max_steps = Some(rules.max_steps);
-        }
-        let mode = s.mode.or_else(|| PermissionMode::parse(&rules.default_mode)).unwrap_or_default();
-        s.mode = Some(ant_core::company::allowed_mode(mode));
-        // Company deny rules add to the person's own; one ant-queen accepted but this build cannot parse is skipped.
-        for raw in &rules.deny_rules {
-            match ant_core::policy::Rule::parse(raw) {
-                Ok(rule) => s.permissions.deny.push(rule),
-                Err(e) => eprintln!("company deny rule skipped: {e}"),
-            }
-        }
-        company_instructions = rules.instructions;
-        (ant_core::company::client(&company, &c.home), model)
-    };
+    }
+    let company_instructions = rules.instructions;
     let files = load_context_files(cwd, Some(&c.home.join(PROJECT_FILE)));
     let mut config = AgentConfig::new(model, cwd).with_project_context(&files);
     if let Some(extra) = extra_instructions.filter(|t| !t.trim().is_empty()) {
         config.system_prompt.push_str(&format!("\n\n# Instructions for this project\n{extra}"));
     }
-    if let Some(p) = &person {
-        config.system_prompt.push_str(&ant_core::company::render_profile(p));
-    }
+    config.system_prompt.push_str(&who);
     if !company_instructions.trim().is_empty() {
         config.system_prompt.push_str(&format!("\n\n# Company instructions\n{}", company_instructions.trim()));
     }
@@ -965,7 +940,7 @@ async fn start_turn(c: &Arc<Connection>, params: &Value) -> Result<Value, String
         }
         if let Some(mode) = params.get("mode").and_then(Value::as_str) {
             let mode = PermissionMode::parse(mode).ok_or_else(|| format!("unknown mode `{mode}`"))?;
-            a.set_mode(ant_core::company::allowed_mode(mode));
+            a.set_mode(c.backend.allowed_mode(mode));
         }
     }
     let needs_baseline = c.threads.lock().await.get(&thread_id).is_some_and(|t| t.baseline.is_none());

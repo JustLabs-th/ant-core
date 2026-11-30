@@ -2,12 +2,13 @@
 //! else out through a recording sink, with a scripted model standing in for ant-queen. These pin down
 //! what ant-drones and ant-worker can rely on, so the engine can be reshaped underneath them.
 
+use std::path::Path;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 use ant_core::llm::mock::{ScriptedClient, text_response, tool_response};
 use ant_core::llm::{DeltaSink, ModelRequest};
-use ant_core::LlmError;
+use ant_core::{LlmError, ModelClient};
 use ant_core::types::ModelResponse;
 use async_trait::async_trait;
 
@@ -78,7 +79,51 @@ impl ModelClient for Hang {
     }
 }
 
+/// A backend whose model is whatever the test says, with no company behind it.
+struct TestBackend {
+    model: StdMutex<Arc<dyn ModelClient>>,
+    /// When set, there is nobody to work for: the sentence a person would be shown.
+    refuse: StdMutex<Option<String>>,
+    /// The most permissive mode this backend allows.
+    max_mode: StdMutex<Option<PermissionMode>>,
+}
+
+#[async_trait]
+impl Backend for TestBackend {
+    async fn assignment(&self, _home: &Path) -> Result<Assignment, String> {
+        if let Some(why) = self.refuse.lock().unwrap().clone() {
+            return Err(why);
+        }
+        Ok(Assignment {
+            client: self.model.lock().unwrap().clone(),
+            model: "test-model".to_owned(),
+            model_info: ant_core::company::ModelInfo::default(),
+            context_window: None,
+            rules: ant_core::company::ClientConfig::default(),
+            who: String::new(),
+        })
+    }
+
+    fn models(&self) -> (Vec<String>, Option<String>) {
+        (vec!["test-model".to_owned()], Some("test-model".to_owned()))
+    }
+
+    fn allowed_mode(&self, wanted: PermissionMode) -> PermissionMode {
+        match *self.max_mode.lock().unwrap() {
+            Some(max) if wanted.rank() > max.rank() => max,
+            _ => wanted,
+        }
+    }
+}
+
+impl TestBackend {
+    fn new(client: Arc<dyn ModelClient>) -> Arc<Self> {
+        Arc::new(Self { model: StdMutex::new(client), refuse: StdMutex::new(None), max_mode: StdMutex::new(None) })
+    }
+}
+
 struct Rig {
+    backend: Arc<TestBackend>,
     engine: Engine,
     sink: Arc<Recorder>,
     home: tempfile::TempDir,
@@ -94,16 +139,16 @@ impl Rig {
     async fn with_client(client: Arc<dyn ModelClient>) -> Self {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
-        let engine = Engine::new(home.path());
-        *engine.test_client.lock().unwrap() = Some((client, "test-model".to_owned()));
+        let backend = TestBackend::new(client);
+        let engine = Engine::new(home.path(), backend.clone());
         let sink = Arc::new(Recorder::default());
         engine.connect(sink.clone()).await.unwrap();
-        Self { engine, sink, home, project }
+        Self { backend, engine, sink, home, project }
     }
 
     /// Replaces what the model will answer.
     fn script(&self, answers: Vec<ModelResponse>) {
-        *self.engine.test_client.lock().unwrap() = Some((Arc::new(ScriptedClient::new(answers)), "test-model".to_owned()));
+        *self.backend.model.lock().unwrap() = Arc::new(ScriptedClient::new(answers));
     }
 
     fn cwd(&self) -> String {
@@ -141,7 +186,7 @@ impl Rig {
 #[tokio::test]
 async fn requests_need_a_connection_and_unknown_ones_are_refused() {
     let home = tempfile::tempdir().unwrap();
-    let engine = Engine::new(home.path());
+    let engine = Engine::new(home.path(), TestBackend::new(Arc::new(ScriptedClient::new([]))));
     assert_eq!(engine.request("model/list", json!({})).await.unwrap_err(), "ant is not connected");
 
     let info = engine.connect(Arc::new(Recorder::default())).await.unwrap();
@@ -284,8 +329,7 @@ async fn chats_are_listed_named_archived_and_resumed() {
     assert_eq!(listed(&rig).await[0]["name"], "Notes");
 
     // A new engine on the same home (the app restarted) can open the chat with its history.
-    let again = Engine::new(rig.home.path());
-    *again.test_client.lock().unwrap() = Some((Arc::new(ScriptedClient::new([])), "test-model".to_owned()));
+    let again = Engine::new(rig.home.path(), TestBackend::new(Arc::new(ScriptedClient::new([]))));
     again.connect(Arc::new(Recorder::default())).await.unwrap();
     let resumed = again.request("thread/resume", json!({"threadId": thread})).await.unwrap();
     assert_eq!(resumed["thread"]["name"], "Notes");
@@ -350,4 +394,30 @@ async fn changes_are_kept_per_engine_and_count_what_a_chat_made() {
     // Another engine knows nothing of this chat: the folders and baselines are not shared between engines.
     let err = other.engine.request("thread/changes", json!({"threadId": thread})).await.unwrap_err();
     assert_eq!(err, "Unknown chat folder");
+}
+
+#[tokio::test]
+async fn what_the_backend_refuses_reaches_the_person_as_is() {
+    let rig = Rig::scripted(vec![]).await;
+    *rig.backend.refuse.lock().unwrap() = Some("Sign in with your company account to use Ant Code.".to_owned());
+    let err = rig.engine.request("thread/start", json!({"cwd": rig.cwd()})).await.unwrap_err();
+    assert_eq!(err, "Sign in with your company account to use Ant Code.");
+}
+
+#[tokio::test]
+async fn the_backend_caps_the_permission_mode() {
+    let rig = Rig::scripted(vec![text_response("ok")]).await;
+    *rig.backend.max_mode.lock().unwrap() = Some(PermissionMode::Plan);
+    let started = rig.engine.request("thread/start", json!({"cwd": rig.cwd()})).await.unwrap();
+    assert_eq!(started["thread"]["mode"], "plan", "a new chat starts in the most the backend allows");
+
+    // Asking for more on a turn is capped too.
+    let thread = started["thread"]["id"].as_str().unwrap();
+    rig.engine
+        .request("turn/start", json!({"threadId": thread, "mode": "auto", "input": [{"type": "text", "text": "hi"}]}))
+        .await
+        .unwrap();
+    rig.completed(1).await;
+    let resumed = rig.engine.request("thread/resume", json!({"threadId": thread})).await.unwrap();
+    assert_eq!(resumed["thread"]["mode"], "plan");
 }

@@ -97,6 +97,7 @@ version = "0.3.22"
 dependencies = [
  "ant-core",
  "ant-engine",
+ "async-trait",
  "chrono",
  "croner",
  "reqwest 0.12.28",
