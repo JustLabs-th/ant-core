@@ -1,5 +1,6 @@
 //! `ant` — terminal front-end for Ant Code.
 
+mod auth;
 mod headless;
 mod logging;
 mod paths;
@@ -14,7 +15,7 @@ use clap::Parser;
 #[derive(Debug, Parser)]
 #[command(name = "ant", version, about = "Ant Code: a coding agent in your terminal")]
 pub struct Args {
-    /// Model to use [default: settings.json `model`, else claude-sonnet-5-5].
+    /// Model alias to use [default: settings.json `model`, else the first ant-queen allows you].
     #[arg(long, env = "ANT_MODEL")]
     pub model: Option<String>,
 
@@ -65,11 +66,20 @@ pub struct Args {
     /// Run a single prompt and exit instead of starting the REPL.
     #[arg(short, long)]
     pub prompt: Option<String>,
+
+    /// Sign in to ant-queen with your company account, then exit.
+    #[arg(long, conflicts_with_all = ["logout", "prompt"])]
+    pub login: bool,
+
+    /// Sign out of ant-queen, then exit.
+    #[arg(long, conflicts_with = "prompt")]
+    pub logout: bool,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
+    auth::use_system_store();
 
     let log = match logging::init() {
         Ok(log) => Some(log),

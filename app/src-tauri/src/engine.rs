@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use ant_core::trust;
 use ant_core::{
-    Agent, AgentConfig, AgentEvent, ApiProvider, PermissionMode, ContentBlock, ContextLimits, Hooks, McpManager, MediaSettings,
+    Agent, AgentConfig, AgentEvent, PermissionMode, ContentBlock, ContextLimits, Hooks, McpManager, MediaSettings,
     MediaSource, MediaSupport, Message, ModelClient, PROJECT_FILE, PermissionDecision, PermissionHandler,
     PermissionRequest, Question, Role, SessionStore, SkillLibrary, TodoStatus, ToolContext, ToolRegistry, Usage,
     error_chain, load_context_files, load_custom, load_settings_files, skill_prompt,
@@ -218,14 +218,6 @@ pub async fn codex_connect(bridge: State<'_, Bridge>) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || ant_core::scratch::clean_old(&scratch_root));
     let settings = load_settings_files(Some(&home.join("settings.json")), &[])
         .map_err(|e| format!("~/.ant/settings.json: {}", error_chain(&e)))?;
-    // Fail early with a readable message if the API is not set up. The Enterprise build has no API
-    // setup; its gateway key comes from the company sign-in, checked when a session starts.
-    if !crate::company::enabled() { ant_core::default_client(&settings).map(|_| ()).map_err(|e| match e {
-        ant_core::LlmError::MissingApiKey | ant_core::LlmError::MissingBaseUrl => {
-            format!("{} — open Settings › Model & API to set it up", error_chain(&e))
-        }
-        other => error_chain(&other),
-    })?; }
     // The user's own MCP servers and the company's connectors; a project's start per folder once
     // approved (see build_agent).
     let mcp = connect_mcp(&settings.mcp_servers, &home).await;
@@ -259,8 +251,8 @@ impl Connection {
     /// company server is touched; the others keep running. When ant-queen cannot be reached the
     /// tools from before stay, rather than vanishing in the middle of someone's work.
     async fn refresh_company_mcp(&self) {
-        use crate::company::{MCP_SERVER, add_mcp, current, enabled};
-        if !enabled() || current(&self.home).is_none() {
+        use crate::company::{MCP_SERVER, add_mcp, current};
+        if current(&self.home).is_none() {
             return;
         }
         let mut fresh = McpManager::default();
@@ -412,79 +404,26 @@ fn settings_for(c: &Connection, cwd: &Path) -> Result<ant_core::Settings, String
     .map_err(|e| error_chain(&e))
 }
 
-fn account(c: &Connection) -> Result<Value, String> {
-    if crate::company::enabled() {
-        return Ok(json!({"account": {"type": "ant-queen"}}));
-    }
-    let s = load_settings_files(Some(&c.home.join("settings.json")), &[]).map_err(|e| error_chain(&e))?;
-    let provider = match s.api.provider {
-        ApiProvider::Anthropic => "Anthropic API",
-        ApiProvider::Openai => "OpenAI-compatible API",
-    };
-    let host = s.api.base_url.as_deref().and_then(|u| u.split("://").nth(1)).and_then(|r| r.split('/').next()).unwrap_or("");
-    let label = if host.is_empty() { provider.to_owned() } else { format!("{provider} · {host}") };
-    Ok(json!({"account": {"type": label}}))
+fn account(_c: &Connection) -> Result<Value, String> {
+    Ok(json!({"account": {"type": "ant-queen"}}))
 }
 
-/// Joins a provider id and a model id into the id the page uses.
-const PROVIDER_SEP: &str = "::";
-
-/// Every model of every registered provider (or the one model of the `api`
-/// section). Ids are `provider::model` so a turn can be sent to the right one.
-fn models(c: &Connection) -> Result<Value, String> {
-    if crate::company::enabled() {
-        let (list, default) = crate::company::models();
-        let data: Vec<Value> = list
-            .iter()
-            .map(|m| json!({
-                "id": m, "model": m, "displayName": m, "provider": "ant-queen", "isDefault": default.as_deref() == Some(m.as_str()),
-                "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [],
-            }))
-            .collect();
-        return Ok(json!({"data": data, "nextCursor": null}));
-    }
-    let s = load_settings_files(Some(&c.home.join("settings.json")), &[]).map_err(|e| error_chain(&e))?;
-    let entry = |id: String, model: &str, provider: &str, default: bool| {
-        json!({
-            "id": id, "model": model, "displayName": model, "provider": provider, "isDefault": default,
-            "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [],
-        })
-    };
-    let Some(active) = s.active_provider() else {
-        let model = s.model.unwrap_or_else(|| DEFAULT_MODEL.to_owned());
-        return Ok(json!({"data": [entry(model.clone(), &model, "", true)], "nextCursor": null}));
-    };
-    let default_model = ant_core::default_client(&s).ok().and_then(|d| d.model).or_else(|| active.models.first().cloned());
-    let data: Vec<Value> = s
-        .providers
+/// The models ant-queen allows this person.
+fn models(_c: &Connection) -> Result<Value, String> {
+    let (list, default) = crate::company::models();
+    let data: Vec<Value> = list
         .iter()
-        .flat_map(|p| {
-            let default_model = default_model.clone();
-            p.models.iter().map(move |m| {
-                let default = p.id == active.id && default_model.as_deref() == Some(m.as_str());
-                entry(format!("{}{PROVIDER_SEP}{m}", p.id), m, p.label(), default)
-            })
-        })
+        .map(|m| json!({
+            "id": m, "model": m, "displayName": m, "provider": "ant-queen", "isDefault": default.as_deref() == Some(m.as_str()),
+            "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [],
+        }))
         .collect();
     Ok(json!({"data": data, "nextCursor": null}))
 }
 
-/// Points the agent at the provider and model of a `provider::model` id.
-/// A plain id only changes the model.
-fn choose_model(c: &Connection, agent: &mut Agent, id: &str) -> Result<(), String> {
-    let Some((provider_id, model)) = id.split_once(PROVIDER_SEP) else {
-        agent.set_model(id);
-        return Ok(());
-    };
-    let s = load_settings_files(Some(&c.home.join("settings.json")), &[]).map_err(|e| error_chain(&e))?;
-    let p = s
-        .providers
-        .iter()
-        .find(|p| p.id == provider_id)
-        .ok_or_else(|| format!("the provider `{provider_id}` is no longer in Settings › Model & API"))?;
-    let (client, _) = ant_core::provider_client(p).map_err(|e| format!("{}: {}", p.label(), error_chain(&e)))?;
-    agent.set_client(client);
-    agent.set_model(model);
+/// Points the agent at a model alias.
+fn choose_model(_c: &Connection, agent: &mut Agent, id: &str) -> Result<(), String> {
+    agent.set_model(id);
     Ok(())
 }
 
@@ -541,12 +480,10 @@ async fn build_agent(
     extra_instructions: Option<&str>,
 ) -> Result<Agent, String> {
     let mut s = settings_for(c, cwd)?;
-    // The Enterprise build talks only to the company gateway, with the signed-in person's key.
-    let mut person = None;
-    // What ant-queen says about the chosen model, and the company's instructions (Enterprise only).
-    let mut company_model = crate::company::ModelInfo::default();
-    let mut company_instructions = String::new();
-    let (client, model): (Arc<dyn ModelClient>, String) = if crate::company::enabled() {
+    // The app talks only to ant-queen, with the signed-in person's key. What it says about the chosen
+    // model, and the company's instructions, shape the agent below.
+    let (person, company_model, company_instructions);
+    let (client, model): (Arc<dyn ModelClient>, String) = {
         let company = crate::company::Config::load()?;
         let saved = crate::company::current(&c.home).ok_or("Sign in with your company account to use Ant Code.")?;
         person = Some(saved.profile);
@@ -580,9 +517,6 @@ async fn build_agent(
         }
         company_instructions = rules.instructions;
         (crate::company::client(&company, &c.home), model)
-    } else {
-        let chosen = ant_core::default_client(&s).map_err(|e| error_chain(&e))?;
-        (chosen.client, chosen.model.unwrap_or_else(|| DEFAULT_MODEL.to_owned()))
     };
     let files = load_context_files(cwd, Some(&c.home.join(PROJECT_FILE)));
     let mut config = AgentConfig::new(model, cwd).with_project_context(&files);
@@ -1008,11 +942,8 @@ async fn start_turn(app: &AppHandle, c: &Arc<Connection>, params: &Value) -> Res
             return Err(e);
         }
         if let Some(mode) = params.get("mode").and_then(Value::as_str) {
-            let mut mode = PermissionMode::parse(mode).ok_or_else(|| format!("unknown mode `{mode}`"))?;
-            if crate::company::enabled() {
-                mode = crate::company::allowed_mode(mode);
-            }
-            a.set_mode(mode);
+            let mode = PermissionMode::parse(mode).ok_or_else(|| format!("unknown mode `{mode}`"))?;
+            a.set_mode(crate::company::allowed_mode(mode));
         }
     }
     crate::changes::note_baseline(&thread_id, &cwd);

@@ -1,9 +1,9 @@
-//! `settings.json`: permissions, model and API credentials.
+//! `settings.json`: permissions, model and the other preferences.
 //!
 //! Two files are merged: the user's (`~/.ant/settings.json`) and the
 //! project's (`<cwd>/.ant/settings.json`, which wins where both set a value).
-//! The `api` section is only read from the user file: a repository you
-//! clone must not be able to point your API key at another server.
+//! Sections that decide where requests go are only read from the user file:
+//! a repository you clone must not be able to redirect them.
 //!
 //! A project file may only make ant *more* careful. Its `deny` rules apply,
 //! and its `mode` and `remember_approvals` apply when they are stricter than
@@ -19,6 +19,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use thiserror::Error;
 
 use crate::hooks::HookSettings;
@@ -53,90 +54,6 @@ pub enum SettingsError {
     Mcp { path: PathBuf, message: String },
     #[error("settings file `{}` has a bad hook: {message}", path.display())]
     Hook { path: PathBuf, message: String },
-    #[error("settings file `{}` has a bad provider: {message}", path.display())]
-    Provider { path: PathBuf, message: String },
-}
-
-/// API credentials. The key is never shown by `Debug`.
-#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ApiSettings {
-    /// Which API the server speaks. Defaults to `anthropic`.
-    #[serde(default)]
-    pub provider: ApiProvider,
-    pub api_key: Option<String>,
-    pub base_url: Option<String>,
-}
-
-/// The wire protocol of the model API.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ApiProvider {
-    /// Anthropic Messages API (`/v1/messages`); also DeepSeek and other
-    /// Anthropic-compatible endpoints.
-    #[default]
-    Anthropic,
-    /// OpenAI Chat Completions (`/chat/completions`): Ollama, LM Studio,
-    /// llama.cpp, vLLM, OpenRouter, LiteLLM and so on. `base_url` is the
-    /// root up to the version, e.g. `http://localhost:11434/v1`.
-    Openai,
-}
-
-impl fmt::Debug for ApiSettings {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ApiSettings")
-            .field("provider", &self.provider)
-            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .field("base_url", &self.base_url)
-            .finish()
-    }
-}
-
-/// A model provider in the user's settings (`providers`). Several can be
-/// registered; each model is listed under the provider that serves it.
-/// The key is never shown by `Debug`; it normally lives in the system
-/// credential store under the provider's id (see [`crate::keychain`]).
-#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderEntry {
-    /// Short, unique; names the provider in `default_provider`.
-    pub id: String,
-    /// What the user calls it, e.g. "DeepSeek".
-    #[serde(default)]
-    pub name: String,
-    /// The wire protocol.
-    #[serde(default)]
-    pub provider: ApiProvider,
-    pub base_url: Option<String>,
-    pub api_key: Option<String>,
-    /// The model ids the user registered for it.
-    #[serde(default)]
-    pub models: Vec<String>,
-}
-
-impl ProviderEntry {
-    /// Its settings in the shape the clients take.
-    pub fn api(&self) -> ApiSettings {
-        ApiSettings { provider: self.provider, api_key: self.api_key.clone(), base_url: self.base_url.clone() }
-    }
-
-    /// The name to show, falling back to the id.
-    pub fn label(&self) -> &str {
-        if self.name.trim().is_empty() { &self.id } else { &self.name }
-    }
-}
-
-impl fmt::Debug for ProviderEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ProviderEntry")
-            .field("id", &self.id)
-            .field("name", &self.name)
-            .field("provider", &self.provider)
-            .field("base_url", &self.base_url)
-            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .field("models", &self.models)
-            .finish()
-    }
 }
 
 /// Web search provider. Only `brave` exists today. The key is never shown
@@ -218,11 +135,6 @@ impl Pricing {
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub permissions: PermissionRules,
-    pub api: ApiSettings,
-    /// Registered providers. When there are any, they replace `api`.
-    pub providers: Vec<ProviderEntry>,
-    /// The id of the provider `model` belongs to; the first one when unset.
-    pub default_provider: Option<String>,
     pub model: Option<String>,
     pub context_window: Option<u64>,
     pub prompt_cache: Option<bool>,
@@ -263,9 +175,11 @@ pub struct Settings {
 struct SettingsFile {
     #[serde(default)]
     permissions: PermissionsSection,
-    api: Option<ApiSettings>,
-    providers: Option<Vec<ProviderEntry>>,
-    default_provider: Option<String>,
+    // Sections of an older version, which let people use a model provider directly.
+    // ant-queen is the only backend now; they are read so an old file still loads, and ignored.
+    api: Option<IgnoredAny>,
+    providers: Option<IgnoredAny>,
+    default_provider: Option<IgnoredAny>,
     model: Option<String>,
     context_window: Option<u64>,
     prompt_cache: Option<bool>,
@@ -343,24 +257,14 @@ fn merge(settings: &mut Settings, path: &Path, is_user: bool) -> Result<(), Sett
         ignore_project(settings, path, format!("permissions.allow ({})", rules.join(", ")));
     }
     settings.permissions.extend(PermissionRules { allow: if is_user { allow } else { Vec::new() }, deny });
-    if let Some(api) = file.api {
-        if !is_user {
-            return Err(SettingsError::ApiInProject { path: path.to_owned(), section: "api" });
+    for (section, present) in [("api", file.api.is_some()), ("providers", file.providers.is_some()), ("default_provider", file.default_provider.is_some())] {
+        if !present {
+            continue;
         }
-        settings.api = api;
-    }
-    if let Some(providers) = file.providers {
         if !is_user {
-            return Err(SettingsError::ApiInProject { path: path.to_owned(), section: "providers" });
+            return Err(SettingsError::ApiInProject { path: path.to_owned(), section });
         }
-        validate_providers(&providers).map_err(|message| SettingsError::Provider { path: path.to_owned(), message })?;
-        settings.providers = providers;
-    }
-    if let Some(id) = file.default_provider {
-        if !is_user {
-            return Err(SettingsError::ApiInProject { path: path.to_owned(), section: "default_provider" });
-        }
-        settings.default_provider = Some(id);
+        tracing::warn!(path = %path.display(), section, "ignored a settings section that is no longer used: ant-queen is the only model backend");
     }
     if let Some(search) = file.web_search {
         if !is_user {
@@ -422,66 +326,16 @@ fn ignore_project(settings: &mut Settings, path: &Path, what: String) {
     settings.ignored_project_settings.push(note);
 }
 
-/// Ids must be present, unique and free of `::` (which joins a provider id
-/// and a model id in the app).
-fn validate_providers(providers: &[ProviderEntry]) -> Result<(), String> {
-    let mut seen = std::collections::HashSet::new();
-    for p in providers {
-        let id = p.id.trim();
-        if id.is_empty() {
-            return Err("every provider needs an `id`".into());
-        }
-        if id.contains("::") {
-            return Err(format!("provider id `{id}` may not contain `::`"));
-        }
-        if !seen.insert(id.to_owned()) {
-            return Err(format!("two providers share the id `{id}`"));
-        }
-    }
-    Ok(())
-}
-
 impl Settings {
     /// Whether "always allow" answers are kept between sessions (on unless turned off).
     pub fn remembers_approvals(&self) -> bool {
         self.remember_approvals.unwrap_or(true)
-    }
-
-    /// The provider new sessions use: `default_provider`, else the first
-    /// registered one. `None` when no providers are registered (then `api`
-    /// is used).
-    pub fn active_provider(&self) -> Option<&ProviderEntry> {
-        let wanted = self.default_provider.as_deref();
-        wanted
-            .and_then(|id| self.providers.iter().find(|p| p.id == id))
-            .or_else(|| self.providers.first())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn providers_load_and_pick_the_default() {
-        let dir = tempfile::tempdir().unwrap();
-        let user = write(
-            dir.path(),
-            "user.json",
-            r#"{"providers":[{"id":"ds","name":"DeepSeek","base_url":"https://api.deepseek.com/anthropic","models":["deepseek-chat"]},
-                {"id":"local","provider":"openai","base_url":"http://localhost:11434/v1","models":["llama3.1:8b"]}],
-                "default_provider":"local","model":"llama3.1:8b"}"#,
-        );
-        let s = load_settings(Some(&user), None).unwrap();
-        assert_eq!(s.providers.len(), 2);
-        assert_eq!(s.active_provider().unwrap().id, "local");
-        assert_eq!(s.providers[0].label(), "DeepSeek");
-
-        let dup = write(dir.path(), "dup.json", r#"{"providers":[{"id":"a"},{"id":"a"}]}"#);
-        assert!(matches!(load_settings(Some(&dup), None), Err(SettingsError::Provider { .. })));
-        let project = write(dir.path(), "project.json", r#"{"providers":[{"id":"x"}]}"#);
-        assert!(matches!(load_settings(None, Some(&project)), Err(SettingsError::ApiInProject { .. })));
-    }
 
     fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
         let p = dir.join(name);
@@ -495,16 +349,14 @@ mod tests {
         let user = write(
             dir.path(),
             "user.json",
-            r#"{"api":{"api_key":"k-secret","base_url":"https://x"},"model":"a","context_window":1000,
+            r#"{"model":"a","context_window":1000,
                 "permissions":{"allow":["shell(cargo *)"]}}"#,
         );
         let project = write(dir.path(), "proj.json", r#"{"model":"b","permissions":{"deny":["write(*.lock)"]}}"#);
         let s = load_settings(Some(&user), Some(&project)).unwrap();
-        assert_eq!(s.api.api_key.as_deref(), Some("k-secret"));
         assert_eq!(s.model.as_deref(), Some("b"));
         assert_eq!(s.context_window, Some(1000));
         assert_eq!((s.permissions.allow.len(), s.permissions.deny.len()), (1, 1));
-        assert!(!format!("{s:?}").contains("k-secret"), "key must not appear in Debug");
     }
 
     #[test]
@@ -638,10 +490,23 @@ mod tests {
     }
 
     #[test]
+    fn sections_of_an_older_version_still_load_and_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write(
+            dir.path(),
+            "old.json",
+            r#"{"api":{"api_key":"k","base_url":"https://x"},"providers":[{"id":"a"}],"default_provider":"a","model":"m"}"#,
+        );
+        let s = load_settings(Some(&user), None).unwrap();
+        assert_eq!(s.model.as_deref(), Some("m"));
+        assert!(!format!("{s:?}").contains("\"k\""), "an old key must not be carried around");
+    }
+
+    #[test]
     fn missing_files_are_fine() {
         let dir = tempfile::tempdir().unwrap();
         let s = load_settings(Some(&dir.path().join("no.json")), None).unwrap();
-        assert!(s.api.api_key.is_none() && s.model.is_none());
+        assert!(s.model.is_none());
     }
 
     #[test]
@@ -659,7 +524,5 @@ mod tests {
         let err = load_permission_rules(&[typo]).unwrap_err();
         assert!(matches!(err, SettingsError::Parse { .. }));
         assert!(crate::error::error_chain(&err).contains("unknown field `permission`"));
-        let key_typo = write(dir.path(), "k.json", r#"{"api":{"apikey":"x"}}"#);
-        assert!(load_settings(Some(&key_typo), None).is_err());
     }
 }

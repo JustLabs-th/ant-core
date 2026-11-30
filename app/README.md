@@ -52,8 +52,8 @@ Tauri dependency and is available to both desktop and CLI frontends. Refresh tok
 system credential store and access tokens stay in memory.
 
 `src-tauri/src/company.rs` only adapts the shared functions to Tauri commands and opens the
-browser. The existing frontend command names and response shapes are preserved. The CLI does
-not yet expose company sign-in commands. Company permission settings are applied by the desktop
+browser. The existing frontend command names and response shapes are preserved. The CLI signs in with
+`ant --login` (or uses `ANT_GATEWAY_KEY` for scripts). Company permission settings are applied by the desktop
 engine; other frontends must also apply them when constructing an agent.
 
 Enterprise build settings (`ANT_EDITION`, `ANT_COMPANY_*`) are compiled into `ant-core`, with
@@ -71,19 +71,17 @@ See [SHADCN-LICENSE.md](SHADCN-LICENSE.md) for the upstream component license.
 
 ## Releases and updates
 
-Personal and Enterprise check the same public GitHub releases repository. Personal reads
-`latest.json`; Enterprise reads `latest-enterprise.json`. Each manifest points to that edition's
-signed installer. Enterprise retains its separate application identity and compiled company
-settings; it never installs the Personal artifact.
+ant-queen is the only model backend, so there is one edition: Ant Code Enterprise. It reads
+`latest-enterprise.json` from the public GitHub releases repository, which points at the signed
+installer. The old Personal edition (your own API key) is gone; its installs read `latest.json`,
+which is no longer published, so they stay on their last version.
 
-Run `scripts/release.ps1 -NoPublish` to build and stage both editions, or omit `-NoPublish` to
-publish both installers and manifests in one release. The script requires the signing key and
-`scripts/enterprise.env` (or `-EnterpriseEnvFile`). It builds Personal with company overrides
-cleared, then Enterprise with its company settings, and restores the caller's environment.
-Both manifests must be included in every latest release. Continue using the same company
-gateway settings for Enterprise releases intended for those installations.
+Run `scripts/release.ps1 -NoPublish` to build and stage the installer, or omit `-NoPublish` to
+publish it and its manifest in one release. The script requires the signing key and
+`scripts/enterprise.env` (or `-EnterpriseEnvFile`), and restores the caller's environment.
+Continue using the same company gateway settings for releases intended for existing installations.
 
-Existing Enterprise versions that skip update checks need a one-time manual installation of
+Existing versions that skip update checks need a one-time manual installation of
 a build containing this updater change; subsequent releases can be installed from the app.
 Public Enterprise installers contain their compiled gateway/SSO configuration. User tokens
 are obtained at sign-in and are not part of release artifacts.

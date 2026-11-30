@@ -11,7 +11,7 @@ name = "ant"
 path = "src/main.rs"
 
 [dependencies]
-ant-core.workspace = true
+ant-core = { workspace = true, features = ["os-keychain"] }
 anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true

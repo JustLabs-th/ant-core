@@ -1,10 +1,12 @@
-# Builds signed Personal and Enterprise installers and publishes one public release.
+# Builds the signed Ant Code Enterprise installer (ant-queen is the only model backend; there is no
+# Personal edition any more) and publishes it as one public release.
 #
 #   .\scripts\release.ps1 -Notes "What changed"
 #   .\scripts\release.ps1 -NoPublish  # stage both installers/manifests without uploading
 #
 # Needs ~/.tauri/ant-code.key, scripts/enterprise.env and gh access to the releases repo.
-# Bump the version first. Both manifests must be present on every latest release.
+# Bump the version first. Installs of the old Personal edition read `latest.json`, which is no
+# longer published: they stay on their last version.
 param(
     [string]$Notes = "",
     [switch]$NoPublish,
@@ -43,11 +45,8 @@ function Stage-Edition([string]$Product, [string]$Asset, [string]$Manifest) {
     [IO.File]::WriteAllText("$out\$Manifest", ($latest | ConvertTo-Json -Depth 5))
 }
 
-# The same shell may have been used for Enterprise development. Do not bake those
-# settings into the Personal installer, and restore the caller's environment afterward.
-$companyNames = @("ANT_EDITION", "ANT_COMPANY_GATEWAY", "ANT_COMPANY_ISSUER", "ANT_COMPANY_CLIENT_ID", "ANT_COMPANY_MODEL", "ANT_COMPANY_CONTEXT")
-$envNames = @($companyNames) + @("TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD")
-# build-enterprise loads its env file; also restore any extra variables it sets.
+# Restore the caller's environment afterward: build-enterprise loads its env file into this shell.
+$envNames = @("ANT_EDITION", "ANT_COMPANY_GATEWAY", "ANT_COMPANY_ISSUER", "ANT_COMPANY_CLIENT_ID", "ANT_COMPANY_MODEL", "ANT_COMPANY_CONTEXT", "TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD")
 foreach ($line in Get-Content -LiteralPath $EnterpriseEnvFile) {
     if ($line -match '^\s*([A-Z_][A-Z0-9_]*)\s*=') { $envNames += $Matches[1] }
 }
@@ -55,16 +54,10 @@ $envNames = @($envNames | Select-Object -Unique)
 $savedEnv = @{}
 foreach ($name in $envNames) { $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, "Process") }
 try {
-    foreach ($name in $companyNames) { [Environment]::SetEnvironmentVariable($name, $null, "Process") }
-    & "$PSScriptRoot\fetch-mingit.ps1"
+    & "$PSScriptRootetch-mingit.ps1"
     $env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -LiteralPath $key -Raw
     $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
-    $vcvars = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-    cmd /c "`"$vcvars`" >nul 2>nul && cd /d `"$root\app`" && pnpm tauri build"
-    if ($LASTEXITCODE -ne 0) { throw "Personal build failed" }
-    Stage-Edition "Ant Code" "Ant-Code_${version}_x64-setup.exe" "latest.json"
-
-    & "$PSScriptRoot\build-enterprise.ps1" -EnvFile $EnterpriseEnvFile
+    & "$PSScriptRootuild-enterprise.ps1" -EnvFile $EnterpriseEnvFile
     Stage-Edition "Ant Code Enterprise" "Ant-Code-Enterprise_${version}_x64-setup.exe" "latest-enterprise.json"
 }
 finally {
@@ -74,7 +67,7 @@ Write-Host "built $out"
 if ($NoPublish) { return }
 $title = "Ant Code $version"
 $body = if ($Notes) { $Notes } else { $title }
-# Publish only after both editions have built and staged successfully.
-gh release create "v$version" "$out\Ant-Code_${version}_x64-setup.exe" "$out\latest.json" "$out\Ant-Code-Enterprise_${version}_x64-setup.exe" "$out\latest-enterprise.json" --repo $Repo --title $title --notes $body
+# Publish only after the build and staging succeeded.
+gh release create "v$version" "$out\Ant-Code-Enterprise_${version}_x64-setup.exe" "$out\latest-enterprise.json" --repo $Repo --title $title --notes $body
 if ($LASTEXITCODE -ne 0) { throw "publishing failed" }
 Write-Host "published v$version to $Repo"

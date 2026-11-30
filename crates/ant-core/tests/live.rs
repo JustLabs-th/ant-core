@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Credentials come from the repository's `.env`, which overrides the shell
-//! (`ANTHROPIC_API_KEY`, optional `ANTHROPIC_BASE_URL`, `ANT_MODEL`).
+//! (`ANT_GATEWAY_URL`, `ANT_GATEWAY_KEY`, `ANT_MODEL`): an ant-queen key and the model alias to use.
 //! Assertions are about outcomes (files, prompts), not exact wording.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: panics are failures
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ant_core::{
-    Agent, AgentConfig, AgentEvent, AnthropicClient, CancellationToken, PermissionDecision,
+    Agent, AgentConfig, AgentEvent, OpenAiClient, CancellationToken, PermissionDecision,
     PermissionHandler, PermissionRequest, ToolContext, ToolRegistry, error_chain,
 };
 use async_trait::async_trait;
@@ -42,14 +42,15 @@ impl PermissionHandler for User {
     }
 }
 
-fn setup() -> (Arc<AnthropicClient>, String) {
-    // The repo's .env wins over the shell here, so a stray variable (e.g. an
-    // ANTHROPIC_BASE_URL set by another tool) can't send the key elsewhere.
+fn setup() -> (Arc<OpenAiClient>, String) {
+    // The repo's .env wins over the shell here, so a stray variable can't
+    // send the key to another server.
     let env = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.env");
     let _ = dotenvy::from_path_override(env);
-    let client = AnthropicClient::from_env()
-        .unwrap_or_else(|e| panic!("live tests need credentials: {}", error_chain(&e)));
-    let model = std::env::var("ANT_MODEL").unwrap_or_else(|_| "claude-sonnet-5-5".to_owned());
+    let key = std::env::var("ANT_GATEWAY_KEY").expect("live tests need ANT_GATEWAY_KEY (an ant-queen key)");
+    let url = std::env::var("ANT_GATEWAY_URL").expect("live tests need ANT_GATEWAY_URL (ant-queen, up to /v1)");
+    let client = OpenAiClient::new(key, &url).unwrap_or_else(|e| panic!("could not build the client: {}", error_chain(&e)));
+    let model = std::env::var("ANT_MODEL").expect("live tests need ANT_MODEL (a model alias ant-queen allows)");
     (Arc::new(client), model)
 }
 

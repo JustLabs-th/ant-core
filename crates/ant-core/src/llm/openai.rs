@@ -20,7 +20,7 @@ use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 use tracing::{debug, info, instrument, warn};
 
-use super::anthropic::{api_error, backoff, header_str};
+use super::http::{api_error, backoff, header_str};
 use super::sse::SseParser;
 use super::{DeltaSink, ModelClient, ModelRequest, StreamDelta};
 use crate::error::LlmError;

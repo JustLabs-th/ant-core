@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use ant_core::{
-    Agent, AgentConfig, AgentError, AnthropicClient, ApiProvider, client_from_settings, CancellationToken, ContextLimits,
+    Agent, AgentConfig, AgentError, CancellationToken, ContextLimits,
     CustomDefinitions, HookSettings, Hooks, McpManager, load_custom, McpServerConfig, PermissionMode, expand_mentions, MediaSettings, MediaSupport, SkillLibrary, SkillSet, WebSearch, load_settings_files, skill_prompt,
     PROJECT_FILE, PermissionDecision, PermissionHandler, PermissionRequest, Question, SessionStore,
     ToolContext, ToolRegistry, TurnOutcome, error_chain, load_context_files,
@@ -18,8 +18,6 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::Args;
 use crate::ui::{self, Renderer};
-
-const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 
 type StdinLines = Lines<BufReader<Stdin>>;
 
@@ -52,6 +50,13 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         bail!("working directory {} does not exist or is not a folder", cwd.display());
     }
     let home = crate::paths::ant_home()?;
+    if args.login {
+        return crate::auth::login(&home).await;
+    }
+    if args.logout {
+        crate::auth::logout(&home);
+        return Ok(());
+    }
     let store = SessionStore::new(home.join("sessions"));
     // Undo data of sessions untouched for a month is not worth keeping.
     let pruned = ant_core::prune_checkpoint_dirs(&checkpoints_root(&store), std::time::Duration::from_secs(30 * 86_400));
@@ -59,7 +64,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         tracing::info!(pruned, "removed old checkpoint folders");
     }
 
-    // Settings first: they hold deny rules and may hold the API key.
+    // Settings first: they hold deny rules.
     let json = match args.output.as_str() {
         "text" => false,
         "json" => true,
@@ -73,31 +78,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
     for ignored in &settings.ignored_project_settings {
         eprintln!("note: ignoring a project setting that would loosen permissions (put it in your own settings.json if you want it): {ignored}");
     }
-    // Registered providers (set up in the app) win over the `api` section.
-    let mut provider_model = None;
-    let (client, creds) = if settings.active_provider().is_some() {
-        let chosen = ant_core::default_client(&settings)?;
-        provider_model = chosen.model;
-        (chosen.client, chosen.credentials)
-    } else if settings.prompt_cache == Some(false) && settings.api.provider == ApiProvider::Anthropic {
-        let (c, creds) = AnthropicClient::from_settings(&settings.api)?;
-        (Arc::new(c.with_prompt_cache(false)) as Arc<dyn ant_core::ModelClient>, creds)
-    } else {
-        client_from_settings(&settings.api)?
-    };
-    tracing::info!(source = ?creds.source, base_url = creds.base_url.as_deref(), "API credentials resolved");
-    if creds.ignored_env_base_url {
-        eprintln!(
-            "note: ignoring ANTHROPIC_BASE_URL from your shell; the API key comes from settings.json, \
-             so its `api.base_url` (or the default) is used"
-        );
-    }
-    let model = args
-        .model
-        .clone()
-        .or(provider_model)
-        .or_else(|| settings.model.clone())
-        .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+    let (client, model) = crate::auth::client(&home, args.model.clone().or_else(|| settings.model.clone())).await?;
     let context_window = args
         .context_window
         .or(settings.context_window)

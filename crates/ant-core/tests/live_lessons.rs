@@ -16,7 +16,10 @@
 //! ```text
 //! # PowerShell: the pitfall needs Python's default output encoding
 //! Remove-Item Env:PYTHONIOENCODING -ErrorAction SilentlyContinue
-//! $env:ANT_HOME = "C:\path\to\a\test\home"   # settings.json with the model to measure
+//! $env:ANT_HOME = "D:/test-home"                         # a folder to use as ant's home
+//! $env:ANT_GATEWAY_URL = "https://queen.example/v1"    # ant-queen, up to /v1
+//! $env:ANT_GATEWAY_KEY = "..."                         # an ant-queen key
+//! $env:ANT_MODEL = "alias"                             # a model alias it allows
 //! $env:ANT_LESSON_RUNS = "3"                 # runs per phase (default 3)
 //! cargo test -p ant-core --test live_lessons -- --ignored --nocapture
 //! ```
@@ -30,7 +33,7 @@ use std::time::{Duration, Instant};
 use ant_core::lessons::{self, Lessons};
 use ant_core::{
     Agent, AgentConfig, AgentEvent, CancellationToken, ContentBlock, PermissionDecision, PermissionHandler,
-    PermissionMode, PermissionRequest, ToolContext, ToolRegistry, default_client, error_chain, load_settings_files,
+    PermissionMode, PermissionRequest, ToolContext, ToolRegistry, error_chain, OpenAiClient, load_settings_files,
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -94,16 +97,23 @@ fn project(root: &Path, n: usize) -> PathBuf {
     dir
 }
 
+/// The ant-queen the test talks to: `ANT_GATEWAY_URL`, `ANT_GATEWAY_KEY` and the model alias `ANT_MODEL`.
+fn gateway() -> (Arc<OpenAiClient>, String) {
+    let key = std::env::var("ANT_GATEWAY_KEY").expect("needs ANT_GATEWAY_KEY (an ant-queen key)");
+    let url = std::env::var("ANT_GATEWAY_URL").expect("needs ANT_GATEWAY_URL (ant-queen, up to /v1)");
+    let model = std::env::var("ANT_MODEL").expect("needs ANT_MODEL (a model alias ant-queen allows)");
+    (Arc::new(OpenAiClient::new(key, &url).unwrap_or_else(|e| panic!("could not build the client: {}", error_chain(&e)))), model)
+}
+
 async fn run_once(phase: &str, home: &Path, cwd: &Path, use_lessons: bool) -> Run {
     let settings = load_settings_files(Some(&home.join("settings.json")), &[]).unwrap();
-    let chosen = default_client(&settings).unwrap_or_else(|e| panic!("no model set up in ANT_HOME: {}", error_chain(&e)));
-    let model = chosen.model.clone().or_else(|| settings.model.clone()).expect("a model in settings.json");
+    let (client, model) = gateway();
     let mut config = AgentConfig::new(model, cwd);
     if let Some(t) = settings.max_tokens {
         config.max_tokens = t;
     }
     config.max_steps = 60;
-    let mut agent = Agent::new(chosen.client.clone(), ToolRegistry::with_defaults(), Arc::new(Approver), ToolContext::new(cwd), config);
+    let mut agent = Agent::new(client, ToolRegistry::with_defaults(), Arc::new(Approver), ToolContext::new(cwd), config);
     agent.set_mode(PermissionMode::Auto);
     let lessons_home = cwd.join("..").join(format!("{phase}-home"));
     if use_lessons {

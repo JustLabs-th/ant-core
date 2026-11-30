@@ -1,11 +1,11 @@
-//! Company sign-in for the Enterprise build. The person signs in with the company's Keycloak (OAuth device
+//! Company sign-in: the way into ant-queen, the only model backend. The person signs in with the company's Keycloak (OAuth device
 //! code: the app shows a short code, the browser does the sign-in), and every model call goes to the
 //! company's ant-queen gateway with their Keycloak access token. ant-queen checks the token, maps the
-//! person's groups to an access policy (models, rate, budget) and accounts usage per person. There is no
-//! provider setup in this build.
+//! person's groups to an access policy (models, rate, budget) and accounts usage per person.
 //!
 //! What is kept:
-//! - the refresh token, in the system credential store; access tokens live only in memory and are
+//! - the refresh token, in the [`TokenStore`](crate::TokenStore) the front-end gave (the system credential
+//!   store in the app and the CLI); access tokens live only in memory and are
 //!   refreshed shortly before they expire. Neither goes into a file, a session or the agent's context;
 //! - `~/.ant/company.json`: who signed in (name, email, employee id, department, groups, roles...).
 //!   The agent is told who it works for from this profile.
@@ -30,16 +30,9 @@ use crate::PermissionMode;
 use crate::llm::{DeltaSink, ModelClient, ModelRequest, OpenAiClient};
 use crate::types::ModelResponse;
 
-/// The credential-store entry holding the refresh token.
-const REFRESH_ENTRY: &str = "company-refresh";
 const FILE: &str = "company.json";
 /// Refresh an access token this long before it expires.
 const EARLY: Duration = Duration::from_secs(60);
-
-/// Whether this is the Enterprise build.
-pub fn enabled() -> bool {
-    setting("ANT_EDITION", option_env!("ANT_EDITION")).is_some_and(|e| e.eq_ignore_ascii_case("enterprise"))
-}
 
 fn setting(name: &str, built: Option<&'static str>) -> Option<String> {
     std::env::var(name).ok().or_else(|| built.map(str::to_owned)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
@@ -160,7 +153,7 @@ pub fn current(home: &Path) -> Option<Saved> {
     if saved.expired() || saved.issuer != config.issuer || saved.client_id != config.client_id {
         return None;
     }
-    crate::keychain::stored_provider_key(REFRESH_ENTRY)?;
+    crate::token_store::current().load()?;
     Some(saved)
 }
 
@@ -321,11 +314,8 @@ pub fn models() -> (Vec<String>, Option<String>) {
     (list, default)
 }
 
-/// For the page: whether this is the Enterprise build and who is signed in.
+/// For the page: who is signed in, and what ant-queen allows them.
 pub fn status(home: &Path) -> Value {
-    if !enabled() {
-        return json!({"enterprise": false});
-    }
     let config = Config::load();
     let signed = current(home);
     let (list, model) = models();
@@ -345,7 +335,7 @@ pub fn status(home: &Path) -> Value {
 
 pub fn sign_out(home: &Path) {
     let _ = std::fs::remove_file(path(home));
-    let _ = crate::keychain::delete_provider_key(REFRESH_ENTRY);
+    let _ = crate::token_store::current().clear();
     *lock(&ACCESS) = None;
     lock(&MODELS).clear();
     lock(&MODEL_INFO).clear();
@@ -409,11 +399,11 @@ fn secs(v: &Value, key: &str) -> Option<u64> {
     v.get(key).and_then(Value::as_u64)
 }
 
-/// Keeps what a token response gave: the refresh token (credential store), the access token (memory).
+/// Keeps what a token response gave: the refresh token (the token store), the access token (memory).
 fn keep_tokens(tokens: &Value) -> Result<String, String> {
     let access = tokens.get("access_token").and_then(Value::as_str).filter(|t| !t.is_empty()).ok_or("the sign-in returned no access token")?;
     if let Some(refresh) = tokens.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-        crate::keychain::store_provider_key(REFRESH_ENTRY, refresh).map_err(|e| format!("could not keep the sign-in: {e}"))?;
+        crate::token_store::current().save(refresh).map_err(|e| format!("could not keep the sign-in: {e}"))?;
     }
     let life = Duration::from_secs(secs(tokens, "expires_in").unwrap_or(300));
     *lock(&ACCESS) = Some((access.to_owned(), Instant::now() + life));
@@ -438,7 +428,7 @@ pub async fn access_token(home: &Path) -> Result<String, String> {
     }
     discover().await?;
     let c = Config::load()?;
-    let refresh = crate::keychain::stored_provider_key(REFRESH_ENTRY).ok_or("Sign in with your company account to use Ant Code.")?;
+    let refresh = crate::token_store::current().load().ok_or("Sign in with your company account to use Ant Code.")?;
     let resp = http()?
         .post(c.endpoint("token"))
         .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", c.client_id.as_str())])
@@ -512,7 +502,7 @@ pub const MCP_SERVER: &str = "ant-queen";
 /// ant-queen (the person's access policy); one that needs the person's own account offers a
 /// `<connector>__connect_account` tool until they connect it.
 pub async fn add_mcp(manager: &mut crate::McpManager, home: &Path) {
-    if !enabled() || current(home).is_none() {
+    if current(home).is_none() {
         return;
     }
     let Ok(c) = Config::load() else { return };
@@ -813,8 +803,8 @@ pub fn cancel_sign_in() {
 
 /// Refreshes discovery and account models for any frontend.
 pub async fn refresh_status(home: &Path) -> Result<Value, String> {
-    let found = if enabled() { discover().await } else { Ok(()) };
-    if enabled() && current(home).is_some() {
+    let found = discover().await;
+    if current(home).is_some() {
         return with_models_error(home, refresh_models(home).await);
     }
     let mut out = status(home);

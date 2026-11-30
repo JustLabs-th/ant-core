@@ -16,6 +16,7 @@ mod updater;
 use tauri::Manager;
 
 fn main() {
+    ant_core::use_token_store(std::sync::Arc::new(ant_core::OsTokenStore));
     job::kill_children_on_exit();
     git_tool::add_bundled_to_path();
     tauri::Builder::default()
@@ -61,11 +62,6 @@ fn main() {
             skills::skill_read,
             skills::skill_write,
             learning::skill_suggestions,
-            settings_ui::settings_test,
-            settings_ui::provider_save,
-            settings_ui::provider_remove,
-            settings_ui::provider_key_remove,
-            settings_ui::models_list,
             schedule::schedules_list,
             schedule::schedule_save,
             schedule::schedule_remove,

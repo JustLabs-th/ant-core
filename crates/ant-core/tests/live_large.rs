@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ant_core::{
-    Agent, AgentConfig, AgentEvent, AnthropicClient, CancellationToken, ContextLimits,
+    Agent, AgentConfig, AgentEvent, OpenAiClient, CancellationToken, ContextLimits,
     PermissionDecision, PermissionHandler, PermissionRequest, ToolContext, ToolRegistry, TurnOutcome,
     error_chain,
 };
@@ -44,12 +44,15 @@ struct Stats {
     warnings: Vec<String>,
 }
 
-fn setup() -> (Arc<AnthropicClient>, String) {
+fn setup() -> (Arc<OpenAiClient>, String) {
+    // The repo's .env wins over the shell here, so a stray variable can't
+    // send the key to another server.
     let env = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.env");
     let _ = dotenvy::from_path_override(env);
-    let client = AnthropicClient::from_env()
-        .unwrap_or_else(|e| panic!("live tests need credentials: {}", error_chain(&e)));
-    let model = std::env::var("ANT_MODEL").unwrap_or_else(|_| "claude-sonnet-5-5".to_owned());
+    let key = std::env::var("ANT_GATEWAY_KEY").expect("live tests need ANT_GATEWAY_KEY (an ant-queen key)");
+    let url = std::env::var("ANT_GATEWAY_URL").expect("live tests need ANT_GATEWAY_URL (ant-queen, up to /v1)");
+    let client = OpenAiClient::new(key, &url).unwrap_or_else(|e| panic!("could not build the client: {}", error_chain(&e)));
+    let model = std::env::var("ANT_MODEL").expect("live tests need ANT_MODEL (a model alias ant-queen allows)");
     (Arc::new(client), model)
 }
 
