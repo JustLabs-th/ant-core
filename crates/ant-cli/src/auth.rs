@@ -11,8 +11,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use ant_core::company;
 use ant_core::{ModelClient, OpenAiClient};
 
-/// Puts the refresh token in the system credential store.
-pub fn use_system_store() {
+/// The gateway this build was made for, and the refresh token in the system credential store.
+pub fn setup() {
+    company::set_defaults(ant_core::company_defaults!());
     ant_core::use_token_store(Arc::new(ant_core::OsTokenStore));
 }
 

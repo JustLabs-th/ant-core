@@ -10,10 +10,10 @@
 //! - `~/.ant/company.json`: who signed in (name, email, employee id, department, groups, roles...).
 //!   The agent is told who it works for from this profile.
 //!
-//! The one URL fixed when the Enterprise installer is built is the gateway (`ANT_COMPANY_GATEWAY`, see
-//! `scripts/enterprise.env`). The sign-in settings (issuer, client) are read from ant-queen's
+//! The one URL fixed when a front-end is built is the gateway (`ANT_COMPANY_GATEWAY`, see
+//! `scripts/enterprise.env`), passed in with [`set_defaults`]. The sign-in settings (issuer, client) are read from ant-queen's
 //! `/.well-known/ant-queen`, and each model's context window from its `/v1/models`, so they are set in
-//! one place. `ANT_COMPANY_*` variables, at build or run time, still override what ant-queen says.
+//! one place. `ANT_COMPANY_*` variables at run time still override what ant-queen says.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -34,8 +34,49 @@ const FILE: &str = "company.json";
 /// Refresh an access token this long before it expires.
 const EARLY: Duration = Duration::from_secs(60);
 
-fn setting(name: &str, built: Option<&'static str>) -> Option<String> {
-    std::env::var(name).ok().or_else(|| built.map(str::to_owned)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+/// What a front-end fixes when it is built: the gateway above all. Environment variables
+/// (`ANT_COMPANY_*`) still win at run time. Fill it with [`company_defaults!`](crate::company_defaults)
+/// and hand it to [`set_defaults`] at start-up.
+#[derive(Debug, Clone, Default)]
+pub struct Defaults {
+    /// `ANT_COMPANY_GATEWAY`: ant-queen, up to and including `/v1`.
+    pub gateway: Option<&'static str>,
+    /// `ANT_COMPANY_ISSUER`: overrides the sign-in server ant-queen names.
+    pub issuer: Option<&'static str>,
+    /// `ANT_COMPANY_CLIENT_ID`: overrides the sign-in client ant-queen names.
+    pub client_id: Option<&'static str>,
+    /// `ANT_COMPANY_MODEL`: the model alias to start with.
+    pub model: Option<&'static str>,
+    /// `ANT_COMPANY_CONTEXT`: the context window, in tokens.
+    pub context_window: Option<&'static str>,
+}
+
+/// The [`Defaults`] from the `ANT_COMPANY_*` variables as they were when the calling crate was
+/// built. It has to be a macro: `option_env!` reads the environment of the crate it is written in.
+#[macro_export]
+macro_rules! company_defaults {
+    () => {
+        $crate::company::Defaults {
+            gateway: option_env!("ANT_COMPANY_GATEWAY"),
+            issuer: option_env!("ANT_COMPANY_ISSUER"),
+            client_id: option_env!("ANT_COMPANY_CLIENT_ID"),
+            model: option_env!("ANT_COMPANY_MODEL"),
+            context_window: option_env!("ANT_COMPANY_CONTEXT"),
+        }
+    };
+}
+
+static DEFAULTS: Mutex<Defaults> = Mutex::new(Defaults { gateway: None, issuer: None, client_id: None, model: None, context_window: None });
+
+/// Sets what this build knows; call it once at start-up, before anything else here.
+pub fn set_defaults(defaults: Defaults) {
+    *lock(&DEFAULTS) = defaults;
+}
+
+/// The variable `name`, else the built-in value `built` picks from the defaults.
+fn setting(name: &str, built: fn(&Defaults) -> Option<&'static str>) -> Option<String> {
+    let fallback = built(&lock(&DEFAULTS));
+    std::env::var(name).ok().or_else(|| fallback.map(str::to_owned)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
 #[derive(Debug, Clone)]
@@ -61,21 +102,21 @@ fn plain_url(name: &str, url: &str) -> Result<(), String> {
 
 impl Config {
     pub fn load() -> Result<Self, String> {
-        let need = |name: &str, built: Option<&'static str>| {
-            setting(name, built).ok_or_else(|| format!("this Enterprise build has no {name}; it is set when the installer is built"))
+        let need = |name: &str, built: fn(&Defaults) -> Option<&'static str>| {
+            setting(name, built).ok_or_else(|| format!("no {name}: the build that made this program did not set it"))
         };
         let found = lock(&FOUND).clone();
-        let issuer = setting("ANT_COMPANY_ISSUER", option_env!("ANT_COMPANY_ISSUER"))
+        let issuer = setting("ANT_COMPANY_ISSUER", |d| d.issuer)
             .or_else(|| found.as_ref().map(|f| f.issuer.clone()))
             .ok_or("the company sign-in settings have not been read from ant-queen yet")?;
         let c = Self {
             issuer: issuer.trim_end_matches('/').to_owned(),
-            client_id: setting("ANT_COMPANY_CLIENT_ID", option_env!("ANT_COMPANY_CLIENT_ID"))
+            client_id: setting("ANT_COMPANY_CLIENT_ID", |d| d.client_id)
                 .or_else(|| found.map(|f| f.client_id))
                 .unwrap_or_else(|| "ant-code".to_owned()),
-            gateway: need("ANT_COMPANY_GATEWAY", option_env!("ANT_COMPANY_GATEWAY"))?.trim_end_matches('/').to_owned(),
-            model: setting("ANT_COMPANY_MODEL", option_env!("ANT_COMPANY_MODEL")),
-            context_window: setting("ANT_COMPANY_CONTEXT", option_env!("ANT_COMPANY_CONTEXT")).and_then(|v| v.parse().ok()),
+            gateway: need("ANT_COMPANY_GATEWAY", |d| d.gateway)?.trim_end_matches('/').to_owned(),
+            model: setting("ANT_COMPANY_MODEL", |d| d.model),
+            context_window: setting("ANT_COMPANY_CONTEXT", |d| d.context_window).and_then(|v| v.parse().ok()),
         };
         plain_url("sign-in", &c.issuer)?;
         plain_url("gateway", &c.gateway)?;
@@ -250,11 +291,11 @@ pub async fn discover() -> Result<(), String> {
     if lock(&FOUND).is_some() {
         return Ok(());
     }
-    if setting("ANT_COMPANY_ISSUER", option_env!("ANT_COMPANY_ISSUER")).is_some() && setting("ANT_COMPANY_CLIENT_ID", option_env!("ANT_COMPANY_CLIENT_ID")).is_some() {
+    if setting("ANT_COMPANY_ISSUER", |d| d.issuer).is_some() && setting("ANT_COMPANY_CLIENT_ID", |d| d.client_id).is_some() {
         return Ok(());
     }
-    let gateway = setting("ANT_COMPANY_GATEWAY", option_env!("ANT_COMPANY_GATEWAY"))
-        .ok_or("this Enterprise build has no ANT_COMPANY_GATEWAY; it is set when the installer is built")?;
+    let gateway = setting("ANT_COMPANY_GATEWAY", |d| d.gateway)
+        .ok_or("no ANT_COMPANY_GATEWAY: the build that made this program did not set it")?;
     let gateway = gateway.trim_end_matches('/');
     plain_url("gateway", gateway)?;
     let base = gateway.strip_suffix("/v1").unwrap_or(gateway);

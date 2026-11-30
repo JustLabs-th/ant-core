@@ -79,7 +79,7 @@ pub struct Args {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
-    auth::use_system_store();
+    auth::setup();
 
     let log = match logging::init() {
         Ok(log) => Some(log),

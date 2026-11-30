@@ -16,6 +16,7 @@ mod updater;
 use tauri::Manager;
 
 fn main() {
+    ant_core::company::set_defaults(ant_core::company_defaults!());
     ant_core::use_token_store(std::sync::Arc::new(ant_core::OsTokenStore));
     job::kill_children_on_exit();
     git_tool::add_bundled_to_path();
