@@ -54,19 +54,6 @@ pub fn ant_home() -> Result<PathBuf, String> {
         .ok_or_else(|| "could not find the home folder".to_owned())
 }
 
-/// Folder of each open chat, for the "Changes" panel.
-static THREAD_DIRS: StdMutex<Option<HashMap<String, PathBuf>>> = StdMutex::new(None);
-
-pub fn thread_dir(thread_id: &str) -> Option<PathBuf> {
-    THREAD_DIRS.lock().ok()?.as_ref()?.get(thread_id).cloned()
-}
-
-fn remember_dir(thread_id: &str, dir: &Path) {
-    if let Ok(mut g) = THREAD_DIRS.lock() {
-        g.get_or_insert_with(HashMap::new).insert(thread_id.to_owned(), dir.to_owned());
-    }
-}
-
 // ---- names and archive (the session files themselves are never rewritten) ----
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -102,6 +89,8 @@ struct Thread {
     /// Token totals for the thread, for `thread/tokenUsage/updated`.
     usage: Arc<StdMutex<Usage>>,
     turns_done: u64,
+    /// How the folder looked when the first request started; what "Changes" compares with.
+    baseline: Option<String>,
 }
 
 struct Connection {
@@ -136,10 +125,9 @@ impl Reply {
 type Pending = Arc<StdMutex<HashMap<u64, (Value, Reply)>>>;
 
 /// One engine: at most one connection (one person's window or one controller) at a time.
-#[derive(Default)]
 pub struct Engine {
-    /// Where settings, sessions and the like live; the usual `~/.ant` (see [`ant_home`]) when unset.
-    home: Option<PathBuf>,
+    /// Where settings, sessions and the like live (usually [`ant_home`]).
+    home: PathBuf,
     /// A model that stands in for ant-queen, so tests can run a whole turn.
     #[cfg(test)]
     test_client: StdMutex<Option<(Arc<dyn ModelClient>, String)>>,
@@ -148,6 +136,7 @@ pub struct Engine {
     pending: Pending,
     next_request: Arc<AtomicU64>,
 }
+
 
 fn emit(sink: &Sink, connection: u64, method: &str, params: Value) {
     sink.event(connection, method, params);
@@ -273,9 +262,18 @@ fn info(c: &Connection) -> Value {
 }
 
 impl Engine {
-    /// An engine that keeps its files in `home` instead of the usual `~/.ant`.
-    pub fn with_home(home: impl Into<PathBuf>) -> Self {
-        Self { home: Some(home.into()), ..Self::default() }
+    /// An engine that keeps its settings, sessions and the like in `home` (the app and the CLI use
+    /// [`ant_home`], which is `~/.ant`).
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        Self {
+            home: home.into(),
+            #[cfg(test)]
+            test_client: StdMutex::new(None),
+            connection: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            pending: Pending::default(),
+            next_request: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Starts a connection: events and approvals go to `sink`. A connection that was open is replaced.
@@ -284,10 +282,7 @@ impl Engine {
         if let Some(c) = guard.as_ref() {
             return Ok(info(c));
         }
-        let home = match &self.home {
-            Some(h) => h.clone(),
-            None => ant_home()?,
-        };
+        let home = self.home.clone();
         // Housekeeping: scratch folders of sessions unused for a week.
         let scratch_root = home.join("scratch");
         tokio::task::spawn_blocking(move || ant_core::scratch::clean_old(&scratch_root));
@@ -374,6 +369,7 @@ impl Engine {
         "command/list" => list_commands(&c, &params),
         "project/trust/read" => trust_read(&c, &params),
         "project/trust/set" => trust_set(&c, &params),
+        "thread/changes" => thread_changes(&c, &params).await,
         "turn/interrupt" => {
             let id = str_param(&params, "threadId")?;
             if let Some(cancel) = c.threads.lock().await.get(id).and_then(|t| t.cancel.clone()) {
@@ -684,11 +680,10 @@ async fn start_thread(bridge: &Engine, c: &Connection, params: &Value) -> Result
     let mut agent = build_agent(bridge, c, &cwd, &id, turn.clone(), instructions).await?;
     agent.attach_session(writer);
     let _ = agent.set_checkpoint_dir(c.home.join("checkpoints").join(&id));
-    remember_dir(&id, &cwd);
     let mode = agent.mode();
     c.threads.lock().await.insert(
         id.clone(),
-        Thread { agent: Arc::new(Mutex::new(agent)), cwd: cwd.clone(), cancel: None, turn, usage: Arc::default(), turns_done: 0 },
+        Thread { agent: Arc::new(Mutex::new(agent)), cwd: cwd.clone(), cancel: None, turn, usage: Arc::default(), turns_done: 0, baseline: None },
     );
     Ok(json!({"thread": thread_json(&id, &cwd, None, "", json!([]), mode)}))
 }
@@ -716,10 +711,9 @@ async fn resume_thread(bridge: &Engine, c: &Connection, params: &Value) -> Resul
         agent.set_history(loaded.messages);
         agent.attach_session(c.store.append_to(&id).map_err(|e| error_chain(&e))?);
         let _ = agent.set_checkpoint_dir(c.home.join("checkpoints").join(&id));
-        remember_dir(&id, &cwd);
-        threads.insert(
+            threads.insert(
             id.clone(),
-            Thread { agent: Arc::new(Mutex::new(agent)), cwd: cwd.clone(), cancel: None, turn, usage: Arc::default(), turns_done: count },
+            Thread { agent: Arc::new(Mutex::new(agent)), cwd: cwd.clone(), cancel: None, turn, usage: Arc::default(), turns_done: count, baseline: None },
         );
     }
     let mode = match threads.get(&id) {
@@ -974,7 +968,14 @@ async fn start_turn(c: &Arc<Connection>, params: &Value) -> Result<Value, String
             a.set_mode(ant_core::company::allowed_mode(mode));
         }
     }
-    crate::changes::note_baseline(&thread_id, &cwd);
+    let needs_baseline = c.threads.lock().await.get(&thread_id).is_some_and(|t| t.baseline.is_none());
+    if needs_baseline {
+        let dir = cwd.clone();
+        let base = tokio::task::spawn_blocking(move || changes::baseline(&dir)).await.map_err(|e| e.to_string())?;
+        if let Some(t) = c.threads.lock().await.get_mut(&thread_id) {
+            t.baseline.get_or_insert(base);
+        }
+    }
 
     let c = c.clone();
     let started = now_secs();
@@ -1024,6 +1025,26 @@ async fn start_turn(c: &Arc<Connection>, params: &Value) -> Result<Value, String
         }}));
     });
     Ok(json!({"turn": {"id": uid, "status": "inProgress", "items": []}}))
+}
+
+/// What the chat has changed in its folder since its first request (the "Changes" box).
+async fn thread_changes(c: &Connection, params: &Value) -> Result<Value, String> {
+    let id = str_param(params, "threadId")?;
+    let (dir, base) = {
+        let threads = c.threads.lock().await;
+        let t = threads.get(id).ok_or("Unknown chat folder")?;
+        (t.cwd.clone(), t.baseline.clone())
+    };
+    // A chat that has not started a request yet compares with the folder as it is now: nothing changed.
+    let base = match base {
+        Some(b) => b,
+        None => {
+            let d = dir.clone();
+            tokio::task::spawn_blocking(move || changes::baseline(&d)).await.map_err(|e| e.to_string())?
+        }
+    };
+    let changes = changes::since(dir, base).await?;
+    serde_json::to_value(changes).map_err(|e| e.to_string())
 }
 
 async fn compact(c: &Arc<Connection>, params: &Value) -> Result<Value, String> {

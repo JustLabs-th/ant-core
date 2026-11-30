@@ -4,18 +4,14 @@
 //! is compared with how it looked when the chat's first request started.
 use serde::Serialize;
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
 };
 
 /// Git's built-in empty tree: the starting point for a folder that was not a repository yet.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".next", "dist", "build", "target", ".venv", "__pycache__"];
-
-static BASELINES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -58,18 +54,13 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Remembers how the folder looked when a chat's first request started (once per chat).
-pub fn note_baseline(thread_id: &str, dir: &Path) {
-    let Ok(mut guard) = BASELINES.lock() else { return };
-    let map = guard.get_or_insert_with(HashMap::new);
-    if map.contains_key(thread_id) {
-        return;
-    }
-    let base = git(dir, &["rev-parse", "--verify", "HEAD"])
+/// How the folder looks now, as the starting point for a chat's changes: the commit it is on, or the empty
+/// tree when it is not a repository yet. Taken once, when the chat's first request starts.
+pub fn baseline(dir: &Path) -> String {
+    git(dir, &["rev-parse", "--verify", "HEAD"])
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| EMPTY_TREE.to_string());
-    map.insert(thread_id.to_string(), base);
+        .unwrap_or_else(|| EMPTY_TREE.to_string())
 }
 
 fn count_lines(path: &Path) -> u32 {
@@ -145,20 +136,9 @@ fn compute(dir: &Path, base: &str) -> Changes {
     changes
 }
 
-/// What changed in the folder of chat `thread_id` since the chat began.
-pub async fn for_thread(thread_id: String) -> Result<Changes, String> {
-    let dir: PathBuf = crate::thread_dir(&thread_id).ok_or("Unknown chat folder")?;
-    tokio::task::spawn_blocking(move || {
-        note_baseline(&thread_id, &dir);
-        let base = BASELINES
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().and_then(|map| map.get(&thread_id).cloned()))
-            .unwrap_or_else(|| EMPTY_TREE.to_string());
-        compute(&dir, &base)
-    })
-    .await
-    .map_err(|e| e.to_string())
+/// What changed in `dir` since `base` (see [`baseline`]).
+pub async fn since(dir: PathBuf, base: String) -> Result<Changes, String> {
+    tokio::task::spawn_blocking(move || compute(&dir, &base)).await.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

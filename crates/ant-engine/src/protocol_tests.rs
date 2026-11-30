@@ -94,7 +94,7 @@ impl Rig {
     async fn with_client(client: Arc<dyn ModelClient>) -> Self {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
-        let engine = Engine::with_home(home.path());
+        let engine = Engine::new(home.path());
         *engine.test_client.lock().unwrap() = Some((client, "test-model".to_owned()));
         let sink = Arc::new(Recorder::default());
         engine.connect(sink.clone()).await.unwrap();
@@ -141,7 +141,7 @@ impl Rig {
 #[tokio::test]
 async fn requests_need_a_connection_and_unknown_ones_are_refused() {
     let home = tempfile::tempdir().unwrap();
-    let engine = Engine::with_home(home.path());
+    let engine = Engine::new(home.path());
     assert_eq!(engine.request("model/list", json!({})).await.unwrap_err(), "ant is not connected");
 
     let info = engine.connect(Arc::new(Recorder::default())).await.unwrap();
@@ -284,7 +284,7 @@ async fn chats_are_listed_named_archived_and_resumed() {
     assert_eq!(listed(&rig).await[0]["name"], "Notes");
 
     // A new engine on the same home (the app restarted) can open the chat with its history.
-    let again = Engine::with_home(rig.home.path());
+    let again = Engine::new(rig.home.path());
     *again.test_client.lock().unwrap() = Some((Arc::new(ScriptedClient::new([])), "test-model".to_owned()));
     again.connect(Arc::new(Recorder::default())).await.unwrap();
     let resumed = again.request("thread/resume", json!({"threadId": thread})).await.unwrap();
@@ -325,4 +325,29 @@ async fn the_model_list_and_the_version_are_reported() {
     let models = rig.engine.request("model/list", json!({})).await.unwrap();
     assert!(models["data"].is_array());
     assert_eq!(rig.engine.request("account/read", json!({})).await.unwrap()["account"]["type"], "ant-queen");
+}
+
+#[tokio::test]
+async fn changes_are_kept_per_engine_and_count_what_a_chat_made() {
+    let rig = Rig::scripted(vec![]).await;
+    let other = Rig::scripted(vec![]).await;
+    let file = rig.project.path().join("report.txt");
+    rig.script(vec![
+        tool_response("call-1", "write_file", json!({"path": file, "content": "one\ntwo\n"})),
+        text_response("written"),
+    ]);
+    let thread = rig.start_thread().await;
+    rig.say(&thread, "write the report").await;
+    let ask = rig.sink.approval().await;
+    rig.engine.respond(ask["id"].clone(), "accept", None).await.unwrap();
+    rig.completed(1).await;
+
+    let changes = rig.engine.request("thread/changes", json!({"threadId": thread})).await.unwrap();
+    assert_eq!(changes["files"], 1, "{changes}");
+    assert_eq!(changes["added"], 2, "{changes}");
+    assert_eq!(changes["created"], json!(["report.txt"]), "{changes}");
+
+    // Another engine knows nothing of this chat: the folders and baselines are not shared between engines.
+    let err = other.engine.request("thread/changes", json!({"threadId": thread})).await.unwrap_err();
+    assert_eq!(err, "Unknown chat folder");
 }

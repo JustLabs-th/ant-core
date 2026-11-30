@@ -16,12 +16,16 @@ mod updater;
 use tauri::Manager;
 
 fn main() {
+    let home = engine::ant_home().unwrap_or_else(|e| {
+        eprintln!("Ant Code cannot start: {e}");
+        std::process::exit(1);
+    });
     ant_core::company::set_defaults(ant_core::company_defaults!());
     ant_core::use_token_store(std::sync::Arc::new(ant_core::OsTokenStore));
     job::kill_children_on_exit();
     git_tool::add_bundled_to_path();
     tauri::Builder::default()
-        .manage(ant_engine::Engine::default())
+        .manage(ant_engine::Engine::new(home))
         .manage(schedule::Scheduler::default())
         .setup(|app| {
             schedule::start(app.handle());
