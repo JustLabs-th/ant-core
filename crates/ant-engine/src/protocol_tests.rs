@@ -535,3 +535,104 @@ async fn scheduled_tasks_are_saved_listed_run_now_and_removed() {
     assert!(after.as_array().unwrap().is_empty());
     assert!(rig.engine.request("schedule/runNow", json!({"id": "morning-check"})).await.unwrap_err().contains("no longer exists"));
 }
+
+// ---- PROTOCOL.md says what the code does ----
+
+/// The backticked first cell of every table row that starts with one, like "| `thread/start` |".
+fn documented(section: &str) -> std::collections::BTreeSet<String> {
+    let doc = include_str!("../PROTOCOL.md");
+    let from = doc.find(&format!("\n## {section}")).unwrap_or_else(|| panic!("PROTOCOL.md has no `{section}` section"));
+    let body = &doc[from + 1..];
+    let end = body[3..].find("\n## ").map_or(body.len(), |i| i + 3);
+    let mut names = std::collections::BTreeSet::new();
+    for line in body[..end].lines() {
+        let Some(cell) = line.strip_prefix("| ").and_then(|l| l.split(" | ").next()) else { continue };
+        for part in cell.split(", ") {
+            if let Some(name) = part.trim().strip_prefix('`').and_then(|n| n.strip_suffix('`')) {
+                if name.contains('/') {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// The quoted names in the engine's source that match `shape`, found with `marker` before them.
+fn in_source(marker: &str, valid: impl Fn(&str) -> bool) -> std::collections::BTreeSet<String> {
+    let src = include_str!("lib.rs");
+    let src = &src[..src.find("#[cfg(test)]\nmod protocol_tests").unwrap_or(src.len())];
+    let mut found = std::collections::BTreeSet::new();
+    for line in src.lines() {
+        let mut rest = line;
+        while let Some(i) = rest.find(marker) {
+            rest = &rest[i + marker.len()..];
+            if let Some(name) = rest.strip_prefix('"').and_then(|r| r.split('"').next()) {
+                if valid(name) {
+                    found.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn every_request_in_the_code_is_documented_and_the_other_way_round() {
+    // The arms of the two dispatchers: `"method" =>` or `"method" |`.
+    let src = include_str!("lib.rs");
+    let src = &src[..src.find("#[cfg(test)]\nmod protocol_tests").unwrap()];
+    let mut code = std::collections::BTreeSet::new();
+    for line in src.lines() {
+        let line = line.trim_start();
+        let Some(rest) = line.strip_prefix('"') else { continue };
+        let Some((name, after)) = rest.split_once('"') else { continue };
+        let after = after.trim_start();
+        if name.contains('/') && (after.starts_with("=>") || after.starts_with('|')) {
+            code.insert(name.to_owned());
+        }
+        // `"thread/resume" | "thread/read" =>`: the alternatives
+        if after.starts_with('|') {
+            for alt in after.split('"').skip(1).step_by(2) {
+                if alt.contains('/') {
+                    code.insert(alt.to_owned());
+                }
+            }
+        }
+    }
+    let doc: std::collections::BTreeSet<String> = documented("Requests");
+    let undocumented: Vec<_> = code.difference(&doc).collect();
+    let unimplemented: Vec<_> = doc.difference(&code).collect();
+    assert!(undocumented.is_empty(), "requests the engine answers but PROTOCOL.md does not list: {undocumented:?}");
+    assert!(unimplemented.is_empty(), "requests PROTOCOL.md lists but the engine does not answer: {unimplemented:?}");
+}
+
+#[test]
+fn every_notification_and_question_in_the_code_is_documented_and_the_other_way_round() {
+    let mut code = in_source("emit(&c.sink, c.id, ", |n| n.contains('/'));
+    code.extend(in_source("self.send(", |n| n.contains('/')));
+    code.extend(in_source("let method = if FILE_TOOLS.contains(&request.tool.as_str()) {\n", |_| false));
+    // Questions are built where `"method":` is written for the approval message.
+    code.extend(in_source("\"method\": ", |n| n.starts_with("item/")));
+    // The approval methods are quoted names ending in `requestApproval`, picked by the kind of tool.
+    let src = include_str!("lib.rs");
+    code.extend(src.split('"').skip(1).step_by(2).filter(|q| q.starts_with("item/") && q.ends_with("/requestApproval")).map(str::to_owned));
+    let mut doc = documented("Notifications");
+    doc.extend(documented("Questions"));
+    let undocumented: Vec<_> = code.difference(&doc).collect();
+    let unimplemented: Vec<_> = doc.difference(&code).collect();
+    assert!(undocumented.is_empty(), "events the engine sends but PROTOCOL.md does not list: {undocumented:?}");
+    assert!(unimplemented.is_empty(), "events PROTOCOL.md lists but the engine does not send: {unimplemented:?}");
+}
+
+#[tokio::test]
+async fn the_documented_errors_are_what_the_engine_says() {
+    let doc = include_str!("../PROTOCOL.md");
+    for text in ["ant is not connected", "open the chat first", "this chat is already working", "Unknown chat folder", "This request has expired"] {
+        assert!(doc.contains(text), "PROTOCOL.md should list `{text}`");
+    }
+    let rig = Rig::scripted(vec![]).await;
+    let err = rig.engine.request("no/such", json!({})).await.unwrap_err();
+    assert!(err.starts_with("ant does not support `no/such`"), "{err}");
+    assert!(doc.contains("ant does not support"));
+}
