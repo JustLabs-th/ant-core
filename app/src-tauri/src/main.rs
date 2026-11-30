@@ -21,7 +21,7 @@ fn main() {
     job::kill_children_on_exit();
     git_tool::add_bundled_to_path();
     tauri::Builder::default()
-        .manage(engine::Bridge::default())
+        .manage(ant_engine::Engine::default())
         .manage(schedule::Scheduler::default())
         .setup(|app| {
             schedule::start(app.handle());
@@ -74,10 +74,10 @@ fn main() {
             if matches!(event, tauri::RunEvent::Exit) {
                 // Stop running turns, but never let that keep the app alive: a turn
                 // stuck holding a lock used to leave ant-app.exe running with no window.
-                let bridge = app.state::<engine::Bridge>();
+                let bridge = app.state::<ant_engine::Engine>();
                 // The timer has to be made inside the runtime, so in the async block.
                 let done = tauri::async_runtime::block_on(async {
-                    tokio::time::timeout(std::time::Duration::from_secs(3), engine::disconnect(&bridge)).await
+                    tokio::time::timeout(std::time::Duration::from_secs(3), bridge.disconnect()).await
                 });
                 if done.is_err() {
                     eprintln!("ant: shutting down took too long; exiting anyway");
