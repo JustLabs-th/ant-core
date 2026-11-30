@@ -7,21 +7,21 @@
 //! `~/.ant/schedules.json`: a 5-field cron expression in local time, or one
 //! moment (`fire_at`), or neither (run by hand only).
 //!
-//! Tasks run while the app is open. One that came due while it was closed
-//! runs once when the app starts. The backend only keeps time: a due task
-//! is sent to the page as `schedule-fire`, which starts the session like a
-//! typed message, so approvals and output show as usual.
+//! Tasks run while an engine is connected. One that came due while nothing was connected runs once
+//! when the next connection opens. The engine only keeps time: a due task is sent through the sink
+//! as `schedule/fired`, and whoever is connected starts the session like a typed message, so
+//! approvals and output show as usual.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Local, TimeZone};
 use croner::Cron;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use serde_json::Value;
 
-use crate::engine::ant_home;
+/// Serialises changes to the files between the clock and the requests.
+pub(crate) type Lock = Arc<Mutex<()>>;
 
 /// When and where a task runs (`schedules.json`). The prompt is in its SKILL.md.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,15 +114,16 @@ impl Meta {
     }
 }
 
-fn root() -> Result<PathBuf, String> {
-    Ok(ant_home()?.join("scheduled-tasks"))
-}
-fn meta_file() -> Result<PathBuf, String> {
-    Ok(ant_home()?.join("schedules.json"))
+fn root(home: &Path) -> PathBuf {
+    home.join("scheduled-tasks")
 }
 
-fn skill_file(id: &str) -> Result<PathBuf, String> {
-    Ok(root()?.join(id).join("SKILL.md"))
+fn meta_file(home: &Path) -> PathBuf {
+    home.join("schedules.json")
+}
+
+fn skill_file(home: &Path, id: &str) -> PathBuf {
+    root(home).join(id).join("SKILL.md")
 }
 
 /// `description` and the prompt from a SKILL.md.
@@ -139,8 +140,8 @@ fn read_skill(path: &Path) -> (String, String) {
     (description, body.trim().to_owned())
 }
 
-fn write_skill(id: &str, description: &str, prompt: &str) -> Result<PathBuf, String> {
-    let path = skill_file(id)?;
+fn write_skill(home: &Path, id: &str, description: &str, prompt: &str) -> Result<PathBuf, String> {
+    let path = skill_file(home, id);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     }
@@ -150,8 +151,8 @@ fn write_skill(id: &str, description: &str, prompt: &str) -> Result<PathBuf, Str
     Ok(path)
 }
 
-fn read_meta() -> Result<Vec<Meta>, String> {
-    let path = meta_file()?;
+fn read_meta(home: &Path) -> Result<Vec<Meta>, String> {
+    let path = meta_file(home);
     match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{} is not valid: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -159,8 +160,8 @@ fn read_meta() -> Result<Vec<Meta>, String> {
     }
 }
 
-fn write_meta(list: &[Meta]) -> Result<(), String> {
-    let path = meta_file()?;
+fn write_meta(home: &Path, list: &[Meta]) -> Result<(), String> {
+    let path = meta_file(home);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     }
@@ -170,8 +171,8 @@ fn write_meta(list: &[Meta]) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(|e| format!("could not save {}: {e}", path.display()))
 }
 
-fn to_task(m: &Meta) -> Task {
-    let path = skill_file(&m.id).ok();
+fn to_task(home: &Path, m: &Meta) -> Task {
+    let path = Some(skill_file(home, &m.id));
     let (description, prompt) = path.as_deref().map(read_skill).unwrap_or_default();
     Task {
         id: m.id.clone(),
@@ -210,12 +211,6 @@ fn new_id(title: &str, taken: &[String]) -> String {
     id
 }
 
-/// Serialises changes to the files between the timer and the commands.
-#[derive(Default)]
-pub struct Scheduler {
-    lock: Mutex<()>,
-}
-
 /// What the page needs to start the run.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,18 +222,19 @@ struct Fire {
     mode: String,
 }
 
-fn fire(app: &AppHandle, m: &Meta) {
-    let (_, prompt) = skill_file(&m.id).map(|p| read_skill(&p)).unwrap_or_default();
+/// The `schedule/fired` notification for a task, or `None` when its SKILL.md has no prompt.
+fn fire(home: &Path, m: &Meta) -> Option<Value> {
+    let (_, prompt) = read_skill(&skill_file(home, &m.id));
     if prompt.trim().is_empty() {
         eprintln!("scheduled task {} has no prompt in its SKILL.md; skipped", m.id);
-        return;
+        return None;
     }
-    let _ = app.emit("schedule-fire", Fire { id: m.id.clone(), name: m.title.clone(), cwd: m.cwd.clone(), prompt, mode: m.mode.clone() });
+    serde_json::to_value(Fire { id: m.id.clone(), name: m.title.clone(), cwd: m.cwd.clone(), prompt, mode: m.mode.clone() }).ok()
 }
 
 /// Marks every due task as run, turning one-time tasks off, and returns them.
-fn take_due(now: DateTime<Local>) -> Result<Vec<Meta>, String> {
-    let mut list = read_meta()?;
+fn take_due(home: &Path, now: DateTime<Local>) -> Result<Vec<Meta>, String> {
+    let mut list = read_meta(home)?;
     let mut due = Vec::new();
     for m in &mut list {
         if m.due_at().is_some_and(|t| t <= now) {
@@ -250,46 +246,35 @@ fn take_due(now: DateTime<Local>) -> Result<Vec<Meta>, String> {
         }
     }
     if !due.is_empty() {
-        write_meta(&list)?;
+        write_meta(home, &list)?;
     }
     Ok(due)
 }
 
-/// Checks for due tasks now (catching up on ones missed while the app was
-/// closed) and then every 20 seconds.
-pub fn start(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        // Let the page load and start listening first.
-        tokio::time::sleep(Duration::from_secs(8)).await;
-        loop {
-            let due = {
-                let scheduler = tauri::Manager::state::<Scheduler>(&app);
-                let _guard = scheduler.lock.lock();
-                take_due(Local::now())
-            };
-            match due {
-                Ok(due) => due.iter().for_each(|m| fire(&app, m)),
-                Err(e) => eprintln!("scheduled tasks: {e}"),
-            }
-            tokio::time::sleep(Duration::from_secs(20)).await;
+/// The tasks that are due now, as `schedule/fired` payloads; they count as run. Called by the clock.
+pub(crate) fn due_now(home: &Path, lock: &Lock) -> Vec<Value> {
+    let _guard = lock.lock();
+    match take_due(home, Local::now()) {
+        Ok(due) => due.iter().filter_map(|m| fire(home, m)).collect(),
+        Err(e) => {
+            eprintln!("scheduled tasks: {e}");
+            Vec::new()
         }
-    });
+    }
 }
 
-fn list() -> Result<Vec<Task>, String> {
-    Ok(read_meta()?.iter().map(to_task).collect())
+fn all(home: &Path) -> Result<Vec<Task>, String> {
+    Ok(read_meta(home)?.iter().map(|m| to_task(home, m)).collect())
 }
 
-#[tauri::command]
-pub fn schedules_list(scheduler: State<'_, Scheduler>) -> Result<Vec<Task>, String> {
-    let _guard = scheduler.lock.lock();
-    list()
+/// Every task, with when it runs next.
+pub fn list(home: &Path, lock: &Lock) -> Result<Vec<Task>, String> {
+    let _guard = lock.lock();
+    all(home)
 }
 
 /// Adds (empty id) or replaces a task: its SKILL.md and its schedule.
-#[tauri::command]
-pub fn schedule_save(scheduler: State<'_, Scheduler>, task: Task) -> Result<Vec<Task>, String> {
+pub fn save(home: &Path, lock: &Lock, task: &Task) -> Result<Vec<Task>, String> {
     let title = task.title.trim();
     if title.is_empty() {
         return Err("give the task a name".into());
@@ -319,8 +304,8 @@ pub fn schedule_save(scheduler: State<'_, Scheduler>, task: Task) -> Result<Vec<
         return Err("the one-time run must be in the future".into());
     }
 
-    let _guard = scheduler.lock.lock();
-    let mut metas = read_meta()?;
+    let _guard = lock.lock();
+    let mut metas = read_meta(home)?;
     let taken: Vec<String> = metas.iter().map(|m| m.id.clone()).collect();
     let id = if task.id.trim().is_empty() { new_id(title, &taken) } else { task.id.trim().to_owned() };
     let existing = metas.iter().position(|m| m.id == id);
@@ -337,39 +322,36 @@ pub fn schedule_save(scheduler: State<'_, Scheduler>, task: Task) -> Result<Vec<
         created_at: if changed_when { now.timestamp() } else { existing.map_or(now.timestamp(), |i| metas[i].created_at) },
         last_run: if changed_when { None } else { existing.and_then(|i| metas[i].last_run) },
     };
-    write_skill(&id, &task.description, &task.prompt)?;
+    write_skill(home, &id, &task.description, &task.prompt)?;
     match existing {
         Some(i) => metas[i] = meta,
         None => metas.push(meta),
     }
-    write_meta(&metas)?;
-    list()
+    write_meta(home, &metas)?;
+    all(home)
 }
 
 /// Removes a task and its skill folder.
-#[tauri::command]
-pub fn schedule_remove(scheduler: State<'_, Scheduler>, id: String) -> Result<Vec<Task>, String> {
-    let _guard = scheduler.lock.lock();
-    let mut metas = read_meta()?;
+pub fn remove(home: &Path, lock: &Lock, id: &str) -> Result<Vec<Task>, String> {
+    let _guard = lock.lock();
+    let mut metas = read_meta(home)?;
     metas.retain(|m| m.id != id);
-    write_meta(&metas)?;
+    write_meta(home, &metas)?;
     if !id.is_empty() && !id.contains(['/', '\\', '.']) {
-        let dir = root()?.join(&id);
+        let dir = root(home).join(id);
         if dir.is_dir() {
             std::fs::remove_dir_all(&dir).map_err(|e| format!("could not remove {}: {e}", dir.display()))?;
         }
     }
-    list()
+    all(home)
 }
 
-/// Runs a task now; its schedule is unchanged.
-#[tauri::command]
-pub fn schedule_run_now(app: AppHandle, scheduler: State<'_, Scheduler>, id: String) -> Result<Vec<Task>, String> {
-    let _guard = scheduler.lock.lock();
-    let metas = read_meta()?;
+/// The `schedule/fired` payload to run a task now; its schedule is unchanged.
+pub fn run_now(home: &Path, lock: &Lock, id: &str) -> Result<Value, String> {
+    let _guard = lock.lock();
+    let metas = read_meta(home)?;
     let m = metas.iter().find(|m| m.id == id).ok_or("this task no longer exists")?;
-    fire(&app, m);
-    list()
+    fire(home, m).ok_or_else(|| "this task has no prompt to run".to_owned())
 }
 
 #[cfg(test)]
@@ -427,5 +409,53 @@ mod tests {
         assert_eq!(read_skill(&path), ("Check the build".to_owned(), "Run the tests.".to_owned()));
         assert_eq!(new_id("Morning check!", &[]), "morning-check");
         assert_eq!(new_id("Morning check", &["morning-check".into()]), "morning-check-2");
+    }
+
+    #[test]
+    fn a_task_that_came_due_while_nothing_was_connected_fires_once() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let lock = Lock::default();
+        // Every minute, created long ago and never run: due at the first look.
+        let m = Meta {
+            id: "build-check".into(),
+            title: "Build check".into(),
+            cwd: project.path().to_owned(),
+            cron: Some("* * * * *".into()),
+            fire_at: None,
+            mode: "plan".into(),
+            enabled: true,
+            created_at: 1_700_000_000,
+            last_run: None,
+        };
+        write_meta(home.path(), &[m]).unwrap();
+        write_skill(home.path(), "build-check", "Check the build", "Run the tests.").unwrap();
+
+        let due = due_now(home.path(), &lock);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0]["id"], "build-check");
+        assert_eq!(due[0]["prompt"], "Run the tests.");
+        assert_eq!(due[0]["mode"], "plan");
+        // It counts as run, so the next look finds nothing until the next minute.
+        assert!(due_now(home.path(), &lock).is_empty());
+    }
+
+    #[test]
+    fn a_task_without_a_prompt_is_skipped_rather_than_started() {
+        let home = tempfile::tempdir().unwrap();
+        let lock = Lock::default();
+        let m = Meta {
+            id: "empty".into(),
+            title: "Empty".into(),
+            cwd: ".".into(),
+            cron: Some("* * * * *".into()),
+            fire_at: None,
+            mode: "plan".into(),
+            enabled: true,
+            created_at: 1_700_000_000,
+            last_run: None,
+        };
+        write_meta(home.path(), &[m]).unwrap();
+        assert!(due_now(home.path(), &lock).is_empty());
     }
 }

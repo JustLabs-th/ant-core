@@ -11,6 +11,7 @@ pub mod backend;
 pub mod changes;
 pub mod git_tool;
 mod learning;
+mod schedule;
 mod settings_edit;
 mod skills;
 
@@ -101,6 +102,8 @@ struct Thread {
 
 struct Connection {
     id: u64,
+    /// Set when the connection ends, which stops its clock.
+    closed: std::sync::atomic::AtomicBool,
     sink: Sink,
     backend: Arc<dyn Backend>,
     home: PathBuf,
@@ -137,6 +140,8 @@ pub struct Engine {
     home: PathBuf,
     /// A model that stands in for ant-queen, so tests can run a whole turn.
     backend: Arc<dyn Backend>,
+    /// Serialises the scheduled tasks' files between the clock and the requests.
+    schedule_lock: schedule::Lock,
     connection: Mutex<Option<Arc<Connection>>>,
     generation: AtomicU64,
     pending: Pending,
@@ -271,6 +276,7 @@ impl Engine {
         Self {
             home: home.into(),
             backend,
+            schedule_lock: Arc::default(),
             connection: Mutex::new(None),
             generation: AtomicU64::new(0),
             pending: Pending::default(),
@@ -296,6 +302,7 @@ impl Engine {
         let id = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let c = Arc::new(Connection {
             id,
+            closed: std::sync::atomic::AtomicBool::new(false),
             sink,
             backend: self.backend.clone(),
             store: SessionStore::new(home.join("sessions")),
@@ -305,14 +312,35 @@ impl Engine {
             threads: Mutex::new(HashMap::new()),
         });
         let out = info(&c);
+        self.start_clock(&c);
         *guard = Some(c);
         Ok(out)
+    }
+
+    /// Checks for scheduled tasks that are due (catching up on ones missed while nothing was connected)
+    /// and then every 20 seconds, for as long as this connection lasts. A due task goes out as
+    /// `schedule/fired`.
+    fn start_clock(&self, c: &Arc<Connection>) {
+        let (c, home, lock) = (c.clone(), self.home.clone(), self.schedule_lock.clone());
+        tokio::spawn(async move {
+            // Let the page load and start listening first.
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            while !c.closed.load(Ordering::Relaxed) {
+                let (h, l) = (home.clone(), lock.clone());
+                let due = tokio::task::spawn_blocking(move || schedule::due_now(&h, &l)).await.unwrap_or_default();
+                for payload in due {
+                    emit(&c.sink, c.id, "schedule/fired", payload);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            }
+        });
     }
 
     /// Ends the connection: running turns stop and open questions count as "no".
     pub async fn disconnect(&self) {
         let old = self.connection.lock().await.take();
         if let Some(c) = old {
+            c.closed.store(true, Ordering::Relaxed);
             for t in c.threads.lock().await.values() {
                 if let Some(cancel) = &t.cancel {
                     cancel.cancel();
@@ -395,6 +423,13 @@ impl Engine {
                 settings_edit::grants_revoke(home, w, &grant)
             }).map(|()| json!({})),
             "grants/clear" => settings_edit::grants_clear(home).map(|()| json!({})),
+            "schedule/list" => schedule::list(home, &self.schedule_lock).and_then(|v| to_value(serde_json::to_value(v))),
+            "schedule/save" => input::<schedule::Task>(params.get("task").unwrap_or(&Value::Null))
+                .and_then(|t| schedule::save(home, &self.schedule_lock, &t))
+                .and_then(|v| to_value(serde_json::to_value(v))),
+            "schedule/remove" => arg("id")
+                .and_then(|id| schedule::remove(home, &self.schedule_lock, id))
+                .and_then(|v| to_value(serde_json::to_value(v))),
             _ => return None,
         })
     }
@@ -418,6 +453,11 @@ impl Engine {
         "command/list" => list_commands(&c, &params),
         "project/trust/read" => trust_read(&c, &params),
         "project/trust/set" => trust_set(&c, &params),
+        "schedule/runNow" => {
+            let payload = schedule::run_now(&self.home, &self.schedule_lock, str_param(&params, "id")?)?;
+            emit(&c.sink, c.id, "schedule/fired", payload);
+            schedule::list(&self.home, &self.schedule_lock).and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        }
         "thread/changes" => thread_changes(&c, &params).await,
         "turn/interrupt" => {
             let id = str_param(&params, "threadId")?;

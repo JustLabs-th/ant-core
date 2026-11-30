@@ -4,7 +4,6 @@
 mod backend;
 mod changes;
 mod company;
-mod schedule;
 mod engine;
 mod files;
 mod git_tool;
@@ -24,11 +23,6 @@ fn main() {
     git_tool::add_bundled_to_path();
     tauri::Builder::default()
         .manage(ant_engine::Engine::new(home, std::sync::Arc::new(backend::CompanyBackend)))
-        .manage(schedule::Scheduler::default())
-        .setup(|app| {
-            schedule::start(app.handle());
-            Ok(())
-        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -63,10 +57,10 @@ fn main() {
             engine::skill_read,
             engine::skill_write,
             engine::skill_suggestions,
-            schedule::schedules_list,
-            schedule::schedule_save,
-            schedule::schedule_remove,
-            schedule::schedule_run_now,
+            engine::schedules_list,
+            engine::schedule_save,
+            engine::schedule_remove,
+            engine::schedule_run_now,
         ])
         .build(tauri::generate_context!())
         .expect("could not start Ant Code")

@@ -504,3 +504,34 @@ async fn lessons_and_remembered_approvals_start_empty_and_refuse_other_files() {
     assert_eq!(engine.request("grants/list", json!({})).await.unwrap(), json!([]));
     engine.request("grants/clear", json!({})).await.unwrap();
 }
+
+#[tokio::test]
+async fn scheduled_tasks_are_saved_listed_run_now_and_removed() {
+    let rig = Rig::scripted(vec![]).await;
+    let task = json!({
+        "title": "Morning check", "description": "Look at the build", "prompt": "Run the tests and say what failed.",
+        "cwd": rig.cwd(), "cron": "0 9 * * 1-5", "mode": "plan", "enabled": true,
+    });
+
+    let saved = rig.engine.request("schedule/save", json!({"task": task})).await.unwrap();
+    let list = saved.as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], "morning-check");
+    assert!(list[0]["nextRun"].is_i64(), "{saved}");
+    assert!(std::path::Path::new(list[0]["skillPath"].as_str().unwrap()).is_file());
+
+    // Bad input is refused with the reason.
+    let bad = json!({"title": "x", "description": "", "prompt": "p", "cwd": rig.cwd(), "cron": "0 9 * *", "mode": "plan"});
+    assert!(rig.engine.request("schedule/save", json!({"task": bad})).await.unwrap_err().contains("5 fields"));
+
+    // Run now hands the task to whoever is connected, like a typed message.
+    rig.engine.request("schedule/runNow", json!({"id": "morning-check"})).await.unwrap();
+    let fired = rig.sink.event("schedule/fired").await;
+    assert_eq!(fired["prompt"], "Run the tests and say what failed.");
+    assert_eq!(fired["name"], "Morning check");
+    assert_eq!(fired["mode"], "plan");
+
+    let after = rig.engine.request("schedule/remove", json!({"id": "morning-check"})).await.unwrap();
+    assert!(after.as_array().unwrap().is_empty());
+    assert!(rig.engine.request("schedule/runNow", json!({"id": "morning-check"})).await.unwrap_err().contains("no longer exists"));
+}

@@ -16,6 +16,11 @@ struct WindowSink {
 
 impl EventSink for WindowSink {
     fn event(&self, connection: u64, method: &str, params: Value) {
+        // The page has always heard about due tasks as its own event.
+        if method == "schedule/fired" {
+            let _ = self.app.emit("schedule-fire", params);
+            return;
+        }
         let _ = self.app.emit("codex-event", json!({"connectionId": connection, "message": {"method": method, "params": params}}));
     }
 
@@ -115,4 +120,26 @@ pub async fn grants_revoke(engine: State<'_, Engine>, workspace: String, grant: 
 #[tauri::command]
 pub async fn grants_clear(engine: State<'_, Engine>) -> Result<Value, String> {
     engine.request("grants/clear", json!({})).await
+}
+
+// ---- scheduled tasks ----
+
+#[tauri::command]
+pub async fn schedules_list(engine: State<'_, Engine>) -> Result<Value, String> {
+    engine.request("schedule/list", json!({})).await
+}
+
+#[tauri::command]
+pub async fn schedule_save(engine: State<'_, Engine>, task: Value) -> Result<Value, String> {
+    engine.request("schedule/save", json!({"task": task})).await
+}
+
+#[tauri::command]
+pub async fn schedule_remove(engine: State<'_, Engine>, id: String) -> Result<Value, String> {
+    engine.request("schedule/remove", json!({"id": id})).await
+}
+
+#[tauri::command]
+pub async fn schedule_run_now(engine: State<'_, Engine>, id: String) -> Result<Value, String> {
+    engine.request("schedule/runNow", json!({"id": id})).await
 }

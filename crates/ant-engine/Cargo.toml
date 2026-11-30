@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 ant-core.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
+croner.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

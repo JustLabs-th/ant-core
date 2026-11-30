@@ -21,8 +21,6 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
-chrono.workspace = true
-croner.workspace = true
 tokio.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
