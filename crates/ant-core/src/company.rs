@@ -83,11 +83,34 @@ fn setting(name: &str, built: fn(&Defaults) -> Option<&'static str>) -> Option<S
 pub struct Config {
     pub issuer: String,
     pub client_id: String,
+    /// Where to sign in when ant-queen does it for us (its own device-code endpoints); `None` for a
+    /// queen that publishes none, which is signed in to through the identity provider directly.
+    pub broker: Option<Broker>,
     /// ant-queen, up to and including `/v1`.
     pub gateway: String,
     /// The model alias to start with; else the first one ant-queen allows.
     pub model: Option<String>,
     pub context_window: Option<u64>,
+}
+
+/// ant-queen's own sign-in endpoints, from its discovery document (docs/login-broker.md in ant-queen).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Broker {
+    pub device: String,
+    pub token: String,
+    pub revoke: Option<String>,
+}
+
+/// Reads the broker endpoints from ant-queen's discovery document. They must be plain HTTPS on the
+/// gateway's own host, so a discovery document cannot send the sign-in elsewhere.
+fn read_broker(body: &Value, gateway: &str) -> Option<Broker> {
+    let host = url::Url::parse(gateway).ok()?.host_str()?.to_owned();
+    let get = |key: &str| {
+        let u = body.get(key).and_then(Value::as_str)?;
+        let parsed = url::Url::parse(u).ok()?;
+        (plain_url("sign-in", u).is_ok() && parsed.host_str() == Some(host.as_str())).then(|| u.to_owned())
+    };
+    Some(Broker { device: get("device_authorization_endpoint")?, token: get("token_endpoint")?, revoke: get("revocation_endpoint") })
 }
 
 /// HTTPS without credentials or a query; plain HTTP only to this machine (development).
@@ -112,8 +135,9 @@ impl Config {
         let c = Self {
             issuer: issuer.trim_end_matches('/').to_owned(),
             client_id: setting("ANT_COMPANY_CLIENT_ID", |d| d.client_id)
-                .or_else(|| found.map(|f| f.client_id))
+                .or_else(|| found.as_ref().map(|f| f.client_id.clone()))
                 .unwrap_or_else(|| "ant-code".to_owned()),
+            broker: found.and_then(|f| f.broker),
             gateway: need("ANT_COMPANY_GATEWAY", |d| d.gateway)?.trim_end_matches('/').to_owned(),
             model: setting("ANT_COMPANY_MODEL", |d| d.model),
             context_window: setting("ANT_COMPANY_CONTEXT", |d| d.context_window).and_then(|v| v.parse().ok()),
@@ -164,6 +188,10 @@ pub struct Saved {
     #[serde(default)]
     pub expires_at: Option<String>,
     pub signed_in_at: String,
+    /// Signed in through ant-queen's own endpoints, so the refresh token is ant-queen's. Older
+    /// sign-ins (through the identity provider directly) keep refreshing there until they end.
+    #[serde(default)]
+    pub broker: bool,
 }
 
 impl Saved {
@@ -203,7 +231,12 @@ pub fn current(home: &Path) -> Option<Saved> {
 struct Found {
     issuer: String,
     client_id: String,
+    broker: Option<Broker>,
+    /// When discovery was last asked; a Found without a broker is asked again after [`RECHECK`].
+    checked: Instant,
 }
+/// How long to wait before asking an ant-queen that published no sign-in endpoints again.
+const RECHECK: Duration = Duration::from_secs(60);
 static FOUND: Mutex<Option<Found>> = Mutex::new(None);
 /// What ant-queen says about a model alias, from the last `/v1/models`. `None` means it did not
 /// say, so the app's own default applies.
@@ -288,15 +321,18 @@ pub fn notice() -> Option<String> {
 /// Reads the sign-in settings from ant-queen when the build does not carry them. Cheap once done, so
 /// every entry point calls it first.
 pub async fn discover() -> Result<(), String> {
-    if lock(&FOUND).is_some() {
+    if lock(&FOUND).as_ref().is_some_and(|f| f.broker.is_some() || f.checked.elapsed() < RECHECK) {
         return Ok(());
     }
-    if setting("ANT_COMPANY_ISSUER", |d| d.issuer).is_some() && setting("ANT_COMPANY_CLIENT_ID", |d| d.client_id).is_some() {
-        return Ok(());
-    }
-    let gateway = setting("ANT_COMPANY_GATEWAY", |d| d.gateway)
-        .ok_or("no ANT_COMPANY_GATEWAY: the build that made this program did not set it")?;
-    let gateway = gateway.trim_end_matches('/');
+    // A build that carries the issuer and client still asks ant-queen for its sign-in endpoints, but
+    // an answer it cannot get is not an error: it signs in through the identity provider as before.
+    let baked = setting("ANT_COMPANY_ISSUER", |d| d.issuer).zip(setting("ANT_COMPANY_CLIENT_ID", |d| d.client_id));
+    let gateway = match (setting("ANT_COMPANY_GATEWAY", |d| d.gateway), &baked) {
+        (Some(g), _) => g.trim_end_matches('/').to_owned(),
+        (None, Some(_)) => return Ok(()),
+        (None, None) => return Err("no ANT_COMPANY_GATEWAY: the build that made this program did not set it".to_owned()),
+    };
+    let gateway = gateway.as_str();
     plain_url("gateway", gateway)?;
     let base = gateway.strip_suffix("/v1").unwrap_or(gateway);
     // `<gateway>/discovery` first: proxies in front of ant-queen often forward only /v1/*. Then the
@@ -314,12 +350,21 @@ pub async fn discover() -> Result<(), String> {
             Err(e) => last = unreachable("ant-queen", &e),
         }
     }
-    let resp = found.ok_or(last)?;
+    let Some(resp) = found else {
+        return match baked {
+            Some((issuer, client_id)) => {
+                *lock(&FOUND) = Some(Found { issuer, client_id, broker: None, checked: Instant::now() });
+                Ok(())
+            }
+            None => Err(last),
+        };
+    };
     let body: Value = resp.json().await.map_err(|_| "ant-queen's sign-in settings are not valid JSON".to_owned())?;
     let issuer = body.get("issuer").and_then(Value::as_str).ok_or("ant-queen's sign-in settings have no issuer")?.trim_end_matches('/').to_owned();
     plain_url("sign-in", &issuer)?;
     let client_id = body.get("client_id").and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or("ant-code").to_owned();
-    *lock(&FOUND) = Some(Found { issuer, client_id });
+    let broker = read_broker(&body, gateway);
+    *lock(&FOUND) = Some(Found { issuer, client_id, broker, checked: Instant::now() });
     Ok(())
 }
 
@@ -334,6 +379,9 @@ struct Pending {
     device_code: String,
     interval: Duration,
     until: Instant,
+    /// Where to ask for the tokens, and whether that is ant-queen's own endpoint.
+    token_url: String,
+    broker: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -380,6 +428,17 @@ pub fn sign_out(home: &Path) {
     lock(&MODELS).clear();
     lock(&MODEL_INFO).clear();
     *lock(&CLIENT) = None;
+}
+
+/// Signs out here and, when the sign-in was made through ant-queen, ends it there too, so the token
+/// stops working at once. A failure to reach ant-queen does not stop signing out here.
+pub async fn sign_out_remote(home: &Path) {
+    let revoke = load(home).filter(|s| s.broker).and_then(|_| lock(&FOUND).as_ref().and_then(|f| f.broker.as_ref()).and_then(|b| b.revoke.clone()));
+    let refresh = crate::token_store::current().load();
+    if let (Some(url), Some(token), Ok(c)) = (revoke, refresh, http()) {
+        let _ = c.post(url).form(&[("token", token.as_str())]).send().await;
+    }
+    sign_out(home);
 }
 
 fn http() -> Result<reqwest::Client, String> {
@@ -469,8 +528,17 @@ pub async fn access_token(home: &Path) -> Result<String, String> {
     discover().await?;
     let c = Config::load()?;
     let refresh = crate::token_store::current().load().ok_or("Sign in with your company account to use Ant Code.")?;
+    // A sign-in made through ant-queen is renewed there; an older one at the identity provider.
+    let token_url = if load(home).is_some_and(|s| s.broker) {
+        match &c.broker {
+            Some(b) => b.token.clone(),
+            None => return Err("ant-queen no longer offers this kind of sign-in. Sign in again.".to_owned()),
+        }
+    } else {
+        c.endpoint("token")
+    };
     let resp = http()?
-        .post(c.endpoint("token"))
+        .post(token_url)
         .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", c.client_id.as_str())])
         .send()
         .await
@@ -595,8 +663,14 @@ pub async fn disconnect_connector(home: &Path, name: &str) -> Result<(), String>
 pub async fn start_sign_in() -> Result<Value, String> {
     discover().await?;
     let c = Config::load()?;
+    // Through ant-queen when it offers it: it decides who may sign in, and the person never needs to
+    // know the identity provider's address. Otherwise at the identity provider, as before.
+    let (device_url, token_url, broker) = match &c.broker {
+        Some(b) => (b.device.clone(), b.token.clone(), true),
+        None => (c.endpoint("auth/device"), c.endpoint("token"), false),
+    };
     let resp = http()?
-        .post(c.endpoint("auth/device"))
+        .post(&device_url)
         .form(&[("client_id", c.client_id.as_str()), ("scope", "openid profile email")])
         .send()
         .await
@@ -607,10 +681,12 @@ pub async fn start_sign_in() -> Result<Value, String> {
     let uri = d.get("verification_uri").and_then(Value::as_str).unwrap_or("");
     let complete = d.get("verification_uri_complete").and_then(Value::as_str).unwrap_or(uri);
     // The page link carries the code in its query (`?user_code=...`); only its scheme and host matter.
+    // It must be on the site that started the sign-in (ant-queen, or the identity provider).
+    let expected = url::Url::parse(&device_url).ok().and_then(|p| p.host_str().map(str::to_owned));
     for u in [uri, complete] {
         let parsed = url::Url::parse(u).map_err(|_| "the company sign-in returned no valid page link".to_owned())?;
-        let host = |x: &str| url::Url::parse(x).ok().and_then(|p| p.host_str().map(str::to_owned));
-        if parsed.scheme() != "https" || parsed.host_str().map(str::to_owned) != host(&c.issuer) {
+        let local = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && local && broker)) || parsed.host_str().map(str::to_owned) != expected {
             return Err(format!("the company sign-in returned a page on another site ({u})"));
         }
     }
@@ -618,6 +694,8 @@ pub async fn start_sign_in() -> Result<Value, String> {
         device_code: device_code.to_owned(),
         interval: Duration::from_secs(secs(&d, "interval").unwrap_or(5).clamp(1, 60)),
         until: Instant::now() + Duration::from_secs(secs(&d, "expires_in").unwrap_or(600).min(1800)),
+        token_url,
+        broker,
     });
     Ok(json!({"userCode": user_code, "verificationUri": uri, "verificationUriComplete": complete}))
 }
@@ -627,10 +705,10 @@ pub async fn finish_sign_in(home: &Path) -> Result<Value, String> {
     discover().await?;
     let c = Config::load()?;
     let http = http()?;
-    let (device_code, mut interval, until) = {
+    let (device_code, mut interval, until, token_url, broker) = {
         let p = lock(&PENDING);
         let p = p.as_ref().ok_or("no sign-in was started")?;
-        (p.device_code.clone(), p.interval, p.until)
+        (p.device_code.clone(), p.interval, p.until, p.token_url.clone(), p.broker)
     };
     let tokens = loop {
         if Instant::now() > until {
@@ -641,7 +719,7 @@ pub async fn finish_sign_in(home: &Path) -> Result<Value, String> {
             return Err("the sign-in was cancelled".to_owned());
         }
         let resp = http
-            .post(c.endpoint("token"))
+            .post(&token_url)
             .form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                 ("device_code", device_code.as_str()),
@@ -654,7 +732,9 @@ pub async fn finish_sign_in(home: &Path) -> Result<Value, String> {
             Ok(t) => break t,
             Err((code, _)) if code == "authorization_pending" => {}
             Err((code, _)) if code == "slow_down" => interval += Duration::from_secs(5),
-            Err((code, _)) if code == "access_denied" => return Err("the sign-in was declined".to_owned()),
+            Err((code, said)) if code == "access_denied" => {
+                return Err(if broker && !said.is_empty() { format!("the sign-in was refused: {said}") } else { "the sign-in was declined".to_owned() });
+            }
             Err((code, _)) if code == "expired_token" => return Err("the sign-in code expired; try again".to_owned()),
             Err((code, said)) => return Err(format!("the company sign-in refused ({code}): {said}")),
         }
@@ -667,6 +747,12 @@ pub async fn finish_sign_in(home: &Path) -> Result<Value, String> {
     for (k, v) in tokens.get("id_token").and_then(Value::as_str).map(claims).unwrap_or_default() {
         all.insert(k, v);
     }
+    // ant-queen's tokens carry no claims; it sends what the identity provider said alongside them.
+    if let Some(sent) = tokens.get("claims").and_then(Value::as_object) {
+        for (k, v) in sent {
+            all.insert(k.clone(), v.clone());
+        }
+    }
     let saved = Saved {
         issuer: c.issuer.clone(),
         client_id: c.client_id.clone(),
@@ -674,6 +760,7 @@ pub async fn finish_sign_in(home: &Path) -> Result<Value, String> {
         profile: profile(&all),
         expires_at: refresh_expiry(&tokens),
         signed_in_at: chrono::Utc::now().to_rfc3339(),
+        broker,
     };
     save(home, &saved)?;
     with_models_error(home, refresh_models(home).await)
@@ -928,6 +1015,28 @@ mod tests {
         let req = ModelRequest { messages: &convo, ..req };
         let r2 = client.send(&req, &sink).await.expect("turn with a tool result");
         println!("2: {:?} {:?} usage={:?}", r2.stop_reason, r2.content, r2.usage);
+    }
+
+    #[test]
+    fn reads_queens_own_sign_in_endpoints_only_on_its_host() {
+        let ok = json!({
+            "device_authorization_endpoint": "https://queen.example/auth/device",
+            "token_endpoint": "https://queen.example/auth/token",
+            "revocation_endpoint": "https://queen.example/auth/revoke",
+        });
+        let b = read_broker(&ok, "https://queen.example/v1").expect("endpoints on the gateway's host");
+        assert_eq!(b.token, "https://queen.example/auth/token");
+        assert_eq!(b.revoke.as_deref(), Some("https://queen.example/auth/revoke"));
+        // Both the device and token endpoints are needed.
+        assert!(read_broker(&json!({"token_endpoint": "https://queen.example/auth/token"}), "https://queen.example/v1").is_none());
+        // Another host, or plain HTTP to a remote host, is ignored, so discovery cannot redirect the sign-in.
+        let other = json!({"device_authorization_endpoint": "https://evil.example/d", "token_endpoint": "https://evil.example/t"});
+        assert!(read_broker(&other, "https://queen.example/v1").is_none());
+        let plain = json!({"device_authorization_endpoint": "http://queen.example/d", "token_endpoint": "http://queen.example/t"});
+        assert!(read_broker(&plain, "https://queen.example/v1").is_none());
+        // An unpublished revocation endpoint is fine.
+        let no_revoke = json!({"device_authorization_endpoint": "https://queen.example/d", "token_endpoint": "https://queen.example/t"});
+        assert!(read_broker(&no_revoke, "https://queen.example/v1").is_some_and(|b| b.revoke.is_none()));
     }
 
     #[test]

@@ -32,8 +32,8 @@ pub async fn login(home: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn logout(home: &Path) {
-    company::sign_out(home);
+pub async fn logout(home: &Path) {
+    company::sign_out_remote(home).await;
     eprintln!("Signed out.");
 }
 

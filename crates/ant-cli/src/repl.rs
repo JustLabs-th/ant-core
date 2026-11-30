@@ -54,7 +54,7 @@ pub async fn run(args: Args, log_dir: Option<&Path>) -> Result<()> {
         return crate::auth::login(&home).await;
     }
     if args.logout {
-        crate::auth::logout(&home);
+        crate::auth::logout(&home).await;
         return Ok(());
     }
     let store = SessionStore::new(home.join("sessions"));

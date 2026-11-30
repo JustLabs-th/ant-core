@@ -30,9 +30,9 @@ pub fn company_sign_in_cancel() {
 }
 
 #[tauri::command]
-pub fn company_sign_out() -> Result<Value, String> {
+pub async fn company_sign_out() -> Result<Value, String> {
     let home = crate::engine::ant_home()?;
-    sign_out(&home);
+    sign_out_remote(&home).await;
     Ok(status(&home))
 }
 
