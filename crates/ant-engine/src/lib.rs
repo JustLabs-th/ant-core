@@ -690,6 +690,8 @@ async fn build_agent(
             agent.register_tool(tool);
         }
     }
+    // What the person's company tool set permits comes last, so it covers the connectors and subagents too.
+    agent.set_tool_filter(ant_core::ToolFilter::new(rules.tools.allow, rules.tools.deny));
     Ok(agent)
 }
 

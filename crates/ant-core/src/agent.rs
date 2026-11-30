@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use crate::project::{ContextFile, render_context};
 use crate::session::{SessionWriter, Timing};
 use crate::skills::{SkillLibrary, render_skills};
-use crate::tools::{CreateSkill, LoadSkill, SHELL_NAME, Tool, ToolContext, ToolRegistry, truncate_chars, truncate_output};
+use crate::tools::{CreateSkill, LoadSkill, SHELL_NAME, Tool, ToolContext, ToolFilter, ToolRegistry, truncate_chars, truncate_output};
 use crate::types::{ContentBlock, Message, Role, StopReason, ToolSpec, Usage, push_merged};
 
 /// Tool output sent back to the model is capped to protect the context window.
@@ -132,6 +132,8 @@ pub struct TurnOutcome {
 pub struct Agent {
     client: Arc<dyn ModelClient>,
     tools: ToolRegistry,
+    /// The tools the person's company role permits; open unless a company set it.
+    tool_filter: ToolFilter,
     permissions: Arc<dyn PermissionHandler>,
     ctx: ToolContext,
     config: AgentConfig,
@@ -196,6 +198,7 @@ impl Agent {
         Self {
             client,
             tools,
+            tool_filter: ToolFilter::default(),
             permissions,
             ctx,
             config,
@@ -557,8 +560,17 @@ impl Agent {
             agents: self.agents.clone(),
             thinking_budget: self.config.thinking_budget,
             scratch: self.policy.scratch().map(std::path::Path::to_path_buf),
+            tool_filter: self.tool_filter.clone(),
         };
         self.tools.register(crate::tools::Task::new(spec));
+    }
+
+    /// Limits the agent, and every subagent it starts, to the tools the filter permits. Call it after every tool
+    /// is registered; a tool registered later is dropped if the filter does not permit it.
+    pub fn set_tool_filter(&mut self, filter: ToolFilter) {
+        self.tool_filter = filter;
+        self.refresh_subagents();
+        self.tools.retain_permitted(&self.tool_filter);
     }
 
     /// Text of the last assistant message, if any.
@@ -568,7 +580,9 @@ impl Agent {
 
     /// Adds a tool after construction (e.g. one that needs settings).
     pub fn register_tool(&mut self, tool: impl Tool + 'static) {
-        self.tools.register(tool);
+        if self.tool_filter.permits(tool.name()) {
+            self.tools.register(tool);
+        }
     }
 
     /// Enables skills: lists them in the system prompt (re-read every
@@ -1347,6 +1361,20 @@ mod tests {
 
     fn drain(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn a_tool_filter_removes_tools_and_covers_later_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), Arc::new(ScriptedClient::new([])), Arc::new(AllowAll));
+        a.enable_subagents();
+        assert!(a.tools.get("shell").is_some() && a.tools.get("task").is_some());
+        a.set_tool_filter(ToolFilter::new(vec!["read_file".into(), "glob".into()], vec![]));
+        let names: Vec<_> = a.tools.names().collect();
+        assert_eq!(names, ["glob", "read_file"], "shell, writes and the task tool are gone");
+        // A tool registered afterwards is dropped too.
+        a.register_tool(crate::tools::WebFetch);
+        assert!(a.tools.get("web_fetch").is_none());
     }
 
     #[tokio::test]

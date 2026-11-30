@@ -277,6 +277,34 @@ pub trait Tool: Send + Sync {
     }
 }
 
+/// Which tools a person's company role lets the agent use. A tool is permitted when no `deny` pattern
+/// matches it and, if `allow` is not empty, one of its patterns does. A pattern is a tool name, `*`, or a
+/// prefix ending in `*` (`github__*`). The same filter applies to subagents.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolFilter {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+impl ToolFilter {
+    pub fn new(allow: Vec<String>, deny: Vec<String>) -> Self {
+        Self { allow, deny }
+    }
+
+    /// True when it permits everything.
+    pub fn is_open(&self) -> bool {
+        self.allow.is_empty() && self.deny.is_empty()
+    }
+
+    pub fn permits(&self, tool: &str) -> bool {
+        let hit = |p: &String| match p.strip_suffix('*') {
+            Some(prefix) => tool.starts_with(prefix),
+            None => p == tool,
+        };
+        !self.deny.iter().any(hit) && (self.allow.is_empty() || self.allow.iter().any(hit))
+    }
+}
+
 /// Tools available to the agent, kept in name order so the tool list sent to
 /// the model is stable between requests (good for prompt caching).
 #[derive(Default, Clone)]
@@ -333,6 +361,13 @@ impl ToolRegistry {
 
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.tools.keys().copied()
+    }
+
+    /// Drops every tool the filter does not permit.
+    pub fn retain_permitted(&mut self, filter: &ToolFilter) {
+        if !filter.is_open() {
+            self.tools.retain(|name, _| filter.permits(name));
+        }
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
@@ -398,6 +433,36 @@ pub(crate) fn truncate_output(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn filter(allow: &[&str], deny: &[&str]) -> ToolFilter {
+        ToolFilter::new(allow.iter().map(|s| (*s).to_owned()).collect(), deny.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    #[test]
+    fn a_tool_filter_follows_the_tool_set() {
+        assert!(ToolFilter::default().is_open() && ToolFilter::default().permits("anything"));
+        let reader = filter(&["read_file", "grep"], &["shell"]);
+        assert!(reader.permits("read_file") && reader.permits("grep"));
+        assert!(!reader.permits("shell"), "not in the allow list");
+        assert!(!reader.permits("write_file"));
+        // A deny wins over an allow, and `*` and prefixes match.
+        let dev = filter(&["*"], &["create_skill", "github__delete*"]);
+        assert!(dev.permits("shell") && dev.permits("github__list"));
+        assert!(!dev.permits("create_skill") && !dev.permits("github__delete_repo"));
+        // Only denies: everything else stays.
+        assert!(filter(&[], &["shell"]).permits("read_file"));
+    }
+
+    #[test]
+    fn retaining_permitted_tools_drops_the_rest() {
+        let mut r = ToolRegistry::with_defaults();
+        r.retain_permitted(&filter(&["read_file", "glob", "grep"], &[]));
+        assert_eq!(r.names().collect::<Vec<_>>(), ["glob", "grep", "read_file"]);
+        let mut open = ToolRegistry::with_defaults();
+        let before = open.names().count();
+        open.retain_permitted(&ToolFilter::default());
+        assert_eq!(open.names().count(), before);
+    }
 
     #[test]
     fn registry_lists_tools_in_name_order() {

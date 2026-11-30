@@ -70,6 +70,8 @@ pub(crate) struct SubagentSpec {
     pub thinking_budget: Option<u32>,
     /// The parent's scratch folder, shared.
     pub scratch: Option<std::path::PathBuf>,
+    /// The tools the person's role permits; a subagent never has more than its parent.
+    pub tool_filter: super::ToolFilter,
 }
 
 /// Runs a self-contained task in a separate agent.
@@ -202,15 +204,17 @@ impl Tool for Task {
         config.max_steps = SUBAGENT_MAX_STEPS;
         config.max_tokens = spec.max_tokens;
         config.thinking_budget = spec.thinking_budget;
+        let mut tools = match def.and_then(|d| d.tools.as_ref()) {
+            Some(names) => Self::registry_named(names).map_err(|message| ToolError::Failed(format!(
+                "subagent `{}` can't start: {message}",
+                def.map_or("", |d| d.name.as_str())
+            )))?,
+            None => Self::registry(input.allow_edits),
+        };
+        tools.retain_permitted(&spec.tool_filter);
         let mut agent = Agent::new(
             spec.client.clone(),
-            match def.and_then(|d| d.tools.as_ref()) {
-                Some(names) => Self::registry_named(names).map_err(|message| ToolError::Failed(format!(
-                    "subagent `{}` can't start: {message}",
-                    def.map_or("", |d| d.name.as_str())
-                )))?,
-                None => Self::registry(input.allow_edits),
-            },
+            tools,
             spec.permissions.clone(),
             ctx.with_fresh_reads(),
             config,

@@ -287,6 +287,16 @@ pub struct ClientConfig {
     pub notice: String,
     pub retention_days: u32,
     pub capture_encryption: bool,
+    /// The tools the person's tool set allows and denies (see `ToolFilter`). Empty lists leave every tool.
+    pub tools: ToolLists,
+}
+
+/// Tool name patterns from the person's tool set.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ToolLists {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
 }
 static CLIENT: Mutex<Option<ClientConfig>> = Mutex::new(None);
 
@@ -947,6 +957,14 @@ mod tests {
 
     fn jwt(claims: Value) -> String {
         format!("x.{}.y", B64.encode(claims.to_string()))
+    }
+
+    #[test]
+    fn client_config_carries_the_tool_set_and_older_queens_omit_it() {
+        let c: ClientConfig = serde_json::from_str(r#"{"max_mode":"plan","tools":{"allow":["read_file","grep"],"deny":["shell"]}}"#).unwrap();
+        assert_eq!((c.tools.allow.as_slice(), c.tools.deny.as_slice()), (&["read_file".to_owned(), "grep".to_owned()][..], &["shell".to_owned()][..]));
+        let old: ClientConfig = serde_json::from_str(r#"{"max_mode":"plan"}"#).unwrap();
+        assert!(old.tools.allow.is_empty() && old.tools.deny.is_empty(), "no tool set means every tool, as before");
     }
 
     #[tokio::test]

@@ -55,7 +55,7 @@ pub use checkpoint::{CheckpointInfo, RewindReport, prune_checkpoint_dirs};
 pub use hooks::{HookSettings, HookSpec, Hooks};
 pub use project::{ContextFile, PROJECT_FILE, load_context_files};
 pub use session::{SessionError, SessionStore, SessionSummary};
-pub use tools::{CreateSkill, LoadSkill, MediaSupport, Task, Tool, ToolContext, ToolOutput, ToolRegistry, WebSearch};
+pub use tools::{CreateSkill, LoadSkill, MediaSupport, Task, Tool, ToolContext, ToolFilter, ToolOutput, ToolRegistry, WebSearch};
 #[cfg(feature = "os-keychain")]
 pub use os_keychain::OsTokenStore;
 pub use token_store::{MemoryTokenStore, TokenStore, use_token_store};
