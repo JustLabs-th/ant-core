@@ -138,6 +138,11 @@ type Pending = Arc<StdMutex<HashMap<u64, (Value, Reply)>>>;
 /// One engine: at most one connection (one person's window or one controller) at a time.
 #[derive(Default)]
 pub struct Engine {
+    /// Where settings, sessions and the like live; the usual `~/.ant` (see [`ant_home`]) when unset.
+    home: Option<PathBuf>,
+    /// A model that stands in for ant-queen, so tests can run a whole turn.
+    #[cfg(test)]
+    test_client: StdMutex<Option<(Arc<dyn ModelClient>, String)>>,
     connection: Mutex<Option<Arc<Connection>>>,
     generation: AtomicU64,
     pending: Pending,
@@ -268,13 +273,21 @@ fn info(c: &Connection) -> Value {
 }
 
 impl Engine {
+    /// An engine that keeps its files in `home` instead of the usual `~/.ant`.
+    pub fn with_home(home: impl Into<PathBuf>) -> Self {
+        Self { home: Some(home.into()), ..Self::default() }
+    }
+
     /// Starts a connection: events and approvals go to `sink`. A connection that was open is replaced.
     pub async fn connect(&self, sink: Sink) -> Result<Value, String> {
         let mut guard = self.connection.lock().await;
         if let Some(c) = guard.as_ref() {
             return Ok(info(c));
         }
-        let home = ant_home()?;
+        let home = match &self.home {
+            Some(h) => h.clone(),
+            None => ant_home()?,
+        };
         // Housekeeping: scratch folders of sessions unused for a week.
         let scratch_root = home.join("scratch");
         tokio::task::spawn_blocking(move || ant_core::scratch::clean_old(&scratch_root));
@@ -489,7 +502,16 @@ async fn build_agent(
     // The app talks only to ant-queen, with the signed-in person's key. What it says about the chosen
     // model, and the company's instructions, shape the agent below.
     let (person, company_model, company_instructions);
-    let (client, model): (Arc<dyn ModelClient>, String) = {
+    #[cfg(test)]
+    let scripted = bridge.test_client.lock().ok().and_then(|g| g.clone());
+    #[cfg(not(test))]
+    let scripted: Option<(Arc<dyn ModelClient>, String)> = None;
+    let (client, model): (Arc<dyn ModelClient>, String) = if let Some(pair) = scripted {
+        person = None;
+        company_model = ant_core::company::ModelInfo::default();
+        company_instructions = String::new();
+        pair
+    } else {
         let company = ant_core::company::Config::load()?;
         let saved = ant_core::company::current(&c.home).ok_or("Sign in with your company account to use Ant Code.")?;
         person = Some(saved.profile);
@@ -1265,6 +1287,9 @@ fn mcp_status(mcp: &McpManager) -> Value {
     }));
     json!({"data": data, "nextCursor": null})
 }
+
+#[cfg(test)]
+mod protocol_tests;
 
 #[cfg(test)]
 mod tests {
