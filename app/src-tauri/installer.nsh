@@ -1,4 +1,4 @@
-; Enterprise installer hooks (tauri.enterprise.json -> bundle.windows.nsis.installerHooks).
+; Installer hooks (tauri.conf.json -> bundle.windows.nsis.installerHooks).
 ;
 ; ant-queen's certificate is issued by the company's own CA, which a fresh computer does not trust, so
 ; sign-in fails with "could not reach ant-queen". This puts "SRT AI Platform Root CA" into the signed-in

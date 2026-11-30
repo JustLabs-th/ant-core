@@ -94,7 +94,7 @@ struct Connection {
     id: u64,
     home: PathBuf,
     store: SessionStore,
-    /// The user's own MCP servers and, in the Enterprise build, the company's connectors. Replaced
+    /// The user's own MCP servers and the company's connectors. Replaced
     /// on reload; threads keep the tools they started with.
     mcp: StdMutex<Arc<McpManager>>,
     /// MCP servers from a project's settings, started once it was approved.

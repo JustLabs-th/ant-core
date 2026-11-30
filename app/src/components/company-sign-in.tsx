@@ -4,15 +4,14 @@ import { Button } from '@/components/ui/button';
 import { cancelCompanySignIn, companySignIn, companySignOut, refreshCompany, useCompany, type CompanyProfile } from '@/lib/company';
 
 /**
- * In the Enterprise build, nothing but the sign-in shows until the person signs in with the company's
- * SSO, and again once their gateway key expires. The personal build shows `children` straight away.
+ * Nothing but the sign-in shows until the person signs in with the company's SSO, and again once their
+ * gateway key expires.
  */
 export function CompanyGate({ children }: { children: ReactNode }) {
   const { loading, signingIn, device, status, error } = useCompany();
 
   // The key is short-lived: check again when it expires and when the window comes back.
   useEffect(() => {
-    if (!status.enterprise) return;
     const onFocus = () => void refreshCompany();
     window.addEventListener('focus', onFocus);
     const left = status.expiresAt ? Date.parse(status.expiresAt) - Date.now() : NaN;
@@ -21,10 +20,10 @@ export function CompanyGate({ children }: { children: ReactNode }) {
       window.removeEventListener('focus', onFocus);
       if (timer) window.clearTimeout(timer);
     };
-  }, [status.enterprise, status.expiresAt]);
+  }, [status.expiresAt]);
 
   if (loading) return null;
-  if (!status.enterprise || status.signedIn) return <>{children}</>;
+  if (status.signedIn) return <>{children}</>;
   return (
     <div className="flex h-svh items-center justify-center bg-background p-6">
       <div className="flex w-full max-w-sm flex-col items-center gap-5 text-center">
@@ -73,7 +72,7 @@ function Row({ label, value }: { label: string; value?: string | null }) {
   );
 }
 
-/** Settings › Account in the Enterprise build. */
+/** Settings › Account. */
 export function CompanyAccountPanel() {
   const { status } = useCompany();
   const p: CompanyProfile = status.profile ?? {};

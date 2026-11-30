@@ -357,7 +357,7 @@ export function AppSidebar({
   );
 }
 
-/** Who is using the app: the signed-in person and their department in the Enterprise build, else "Ant Code". */
+/** Who is using the app: the signed-in person and their department, else "Ant Code". */
 function FooterIdentity({ detail }: { detail?: string | null }) {
   const profile = useCompany().status.profile;
   const name = profile?.name || profile?.username || profile?.email;

@@ -79,7 +79,7 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const company = useCompany();
-  const companyOn = company.status.enterprise && !!company.status.signedIn;
+  const companyOn = !!company.status.signedIn;
   const [companyList, setCompanyList] = useState<CompanyConnector[]>([]);
   const [companyError, setCompanyError] = useState('');
   /** Connectors whose sign-in page was opened; the tools appear after a reload. */

@@ -1,17 +1,15 @@
-# Builds the signed Ant Code Enterprise installer (ant-queen is the only model backend; there is no
-# Personal edition any more) and publishes it as one public release.
+# Builds the signed installer and publishes it as one public release.
 #
 #   .\scripts\release.ps1 -Notes "What changed"
-#   .\scripts\release.ps1 -NoPublish  # stage both installers/manifests without uploading
+#   .\scripts\release.ps1 -NoPublish  # stage the installer and manifest without uploading
 #
-# Needs ~/.tauri/ant-code.key, scripts/enterprise.env and gh access to the releases repo.
-# Bump the version first. Installs of the old Personal edition read `latest.json`, which is no
-# longer published: they stay on their last version.
+# Needs ~/.tauri/ant-code.key, scripts/company.env and gh access to the releases repo.
+# Bump the version first.
 param(
     [string]$Notes = "",
     [switch]$NoPublish,
     [string]$Repo = "JustLabs-th/ant-code-releases",
-    [string]$EnterpriseEnvFile = "$PSScriptRoot\enterprise.env"
+    [string]$EnvFile = "$PSScriptRoot\company.env"
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
@@ -19,7 +17,7 @@ $conf = Get-Content "$root\app\src-tauri\tauri.conf.json" -Raw | ConvertFrom-Jso
 $version = $conf.version
 $key = "$env:USERPROFILE\.tauri\ant-code.key"
 if (-not (Test-Path $key)) { throw "signing key not found at $key" }
-if (-not (Test-Path $EnterpriseEnvFile)) { throw "Enterprise settings not found at $EnterpriseEnvFile" }
+if (-not (Test-Path $EnvFile)) { throw "Company settings not found at $EnvFile" }
 
 $bundle = "$root\target\release\bundle\nsis"
 $out = "$bundle\release-$version"
@@ -45,19 +43,19 @@ function Stage-Edition([string]$Product, [string]$Asset, [string]$Manifest) {
     [IO.File]::WriteAllText("$out\$Manifest", ($latest | ConvertTo-Json -Depth 5))
 }
 
-# Restore the caller's environment afterward: build-enterprise loads its env file into this shell.
-$envNames = @("ANT_EDITION", "ANT_COMPANY_GATEWAY", "ANT_COMPANY_ISSUER", "ANT_COMPANY_CLIENT_ID", "ANT_COMPANY_MODEL", "ANT_COMPANY_CONTEXT", "TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD")
-foreach ($line in Get-Content -LiteralPath $EnterpriseEnvFile) {
+# Restore the caller's environment afterward: build.ps1 loads its env file into this shell.
+$envNames = @("ANT_COMPANY_GATEWAY", "ANT_COMPANY_ISSUER", "ANT_COMPANY_CLIENT_ID", "ANT_COMPANY_MODEL", "ANT_COMPANY_CONTEXT", "TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD")
+foreach ($line in Get-Content -LiteralPath $EnvFile) {
     if ($line -match '^\s*([A-Z_][A-Z0-9_]*)\s*=') { $envNames += $Matches[1] }
 }
 $envNames = @($envNames | Select-Object -Unique)
 $savedEnv = @{}
 foreach ($name in $envNames) { $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, "Process") }
 try {
-    & "$PSScriptRootetch-mingit.ps1"
+    & "$PSScriptRoot\fetch-mingit.ps1"
     $env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -LiteralPath $key -Raw
     $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
-    & "$PSScriptRootuild-enterprise.ps1" -EnvFile $EnterpriseEnvFile
+    & "$PSScriptRoot\build.ps1" -EnvFile $EnvFile
     Stage-Edition "Ant Code Enterprise" "Ant-Code-Enterprise_${version}_x64-setup.exe" "latest-enterprise.json"
 }
 finally {

@@ -11,7 +11,7 @@
 //!   The agent is told who it works for from this profile.
 //!
 //! The one URL fixed when a front-end is built is the gateway (`ANT_COMPANY_GATEWAY`, see
-//! `scripts/enterprise.env`), passed in with [`set_defaults`]. The sign-in settings (issuer, client) are read from ant-queen's
+//! `scripts/company.env`), passed in with [`set_defaults`]. The sign-in settings (issuer, client) are read from ant-queen's
 //! `/.well-known/ant-queen`, and each model's context window from its `/v1/models`, so they are set in
 //! one place. `ANT_COMPANY_*` variables at run time still override what ant-queen says.
 
@@ -361,7 +361,6 @@ pub fn status(home: &Path) -> Value {
     let signed = current(home);
     let (list, model) = models();
     json!({
-        "enterprise": true,
         "configError": config.as_ref().err(),
         "signedIn": signed.is_some(),
         "profile": signed.as_ref().map(|s| &s.profile),
@@ -537,7 +536,7 @@ pub async fn refresh_models(home: &Path) -> Result<Vec<String>, String> {
 /// `mcp__ant-queen__<connector>__<tool>`.
 pub const MCP_SERVER: &str = "ant-queen";
 
-/// Adds the company's connectors (ant-queen's `/v1/mcp`) to `manager` when this is the Enterprise
+/// Adds the company's connectors (ant-queen's `/v1/mcp`) to `manager` when someone is signed in.
 /// build and someone is signed in. Every request carries a fresh company access token, so the
 /// connection keeps working as tokens are refreshed. Which connectors and tools appear is up to
 /// ant-queen (the person's access policy); one that needs the person's own account offers a

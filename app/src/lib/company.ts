@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useSyncExternalStore } from 'react';
 
-/** Who signed in with the company's SSO (Enterprise build only). */
+/** Who signed in with the company's SSO. */
 export interface CompanyProfile {
   name?: string;
   email?: string;
@@ -15,7 +15,6 @@ export interface CompanyProfile {
 }
 
 export interface CompanyStatus {
-  enterprise: boolean;
   configError?: string | null;
   signedIn?: boolean;
   profile?: CompanyProfile | null;
@@ -35,7 +34,7 @@ export interface DeviceCode { userCode: string; verificationUri: string; verific
 
 type State = { loading: boolean; signingIn: boolean; device: DeviceCode | null; status: CompanyStatus; error: string | null };
 
-let state: State = { loading: true, signingIn: false, device: null, status: { enterprise: false }, error: null };
+let state: State = { loading: true, signingIn: false, device: null, status: {}, error: null };
 const listeners = new Set<() => void>();
 const set = (next: Partial<State>) => {
   state = { ...state, ...next };
@@ -44,7 +43,8 @@ const set = (next: Partial<State>) => {
 
 export async function refreshCompany(): Promise<void> {
   if (!isTauri()) {
-    set({ loading: false });
+    // A plain browser (page development) has no company sign-in to wait for.
+    set({ loading: false, status: { signedIn: true } });
     return;
   }
   try {
@@ -105,6 +105,3 @@ export function useCompany(): State {
     () => state,
   );
 }
-
-/** Whether this is the Enterprise build. Known once the first status arrived. */
-export const isEnterprise = () => state.status.enterprise;
