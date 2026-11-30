@@ -6,7 +6,22 @@ mod grep;
 mod html;
 mod multi_edit;
 mod notebook;
+#[cfg(feature = "office")]
 mod office;
+#[cfg(not(feature = "office"))]
+mod office {
+    //! Without the `office` feature no file counts as a Word, PowerPoint or Excel one.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Kind {}
+
+    pub(crate) fn kind(_: &std::path::Path) -> Option<Kind> {
+        None
+    }
+
+    pub(crate) fn to_text(_: &std::path::Path, kind: Kind) -> Result<String, String> {
+        match kind {}
+    }
+}
 mod read_file;
 mod search;
 mod ask_user;
@@ -21,8 +36,11 @@ mod todo;
 mod web_fetch;
 mod web_search;
 mod write_file;
+#[cfg(feature = "office")]
 mod docx_edit;
+#[cfg(feature = "office")]
 mod ooxml;
+#[cfg(feature = "office")]
 mod xlsx_edit;
 
 use std::collections::{BTreeMap, HashMap};
@@ -55,7 +73,9 @@ pub use todo::TodoWrite;
 pub use web_fetch::WebFetch;
 pub use web_search::WebSearch;
 pub use write_file::WriteFile;
+#[cfg(feature = "office")]
 pub use docx_edit::DocxEdit;
+#[cfg(feature = "office")]
 pub use xlsx_edit::XlsxEdit;
 
 use crate::error::ToolError;
@@ -291,8 +311,11 @@ impl ToolRegistry {
         r.register(TodoWrite);
         r.register(WebFetch);
         r.register(NotebookEdit);
-        r.register(XlsxEdit);
-        r.register(DocxEdit);
+        #[cfg(feature = "office")]
+        {
+            r.register(XlsxEdit);
+            r.register(DocxEdit);
+        }
         r
     }
 
@@ -380,7 +403,12 @@ mod tests {
     fn registry_lists_tools_in_name_order() {
         let r = ToolRegistry::with_defaults();
         let names: Vec<_> = r.names().collect();
-        assert_eq!(names, ["docx_edit", "edit_file", "glob", "grep", "multi_edit", "notebook_edit", "read_file", "shell", "shell_kill", "shell_output", "todo_write", "web_fetch", "write_file", "xlsx_edit"]);
+        let mut expected = vec!["edit_file", "glob", "grep", "multi_edit", "notebook_edit", "read_file", "shell", "shell_kill", "shell_output", "todo_write", "web_fetch", "write_file"];
+        if cfg!(feature = "office") {
+            expected.extend(["docx_edit", "xlsx_edit"]);
+            expected.sort_unstable();
+        }
+        assert_eq!(names, expected);
         for spec in r.specs() {
             assert_eq!(spec.input_schema["type"], "object", "{}", spec.name);
             assert!(spec.input_schema.get("$schema").is_none());
