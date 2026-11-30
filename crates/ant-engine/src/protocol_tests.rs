@@ -421,3 +421,86 @@ async fn the_backend_caps_the_permission_mode() {
     let resumed = rig.engine.request("thread/resume", json!({"threadId": thread})).await.unwrap();
     assert_eq!(resumed["thread"]["mode"], "plan");
 }
+
+const SKILL: &str = "---\nname: weekly-report\ndescription: Summarise the week\n---\n\n# Weekly report\n";
+
+#[tokio::test]
+async fn settings_requests_work_without_a_connection() {
+    // Nothing connected: a broken settings file must still be fixable from Settings.
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("settings.json"), "not json").unwrap();
+    let engine = Engine::new(home.path(), TestBackend::new(Arc::new(ScriptedClient::new([]))));
+
+    assert!(engine.request("rules/read", json!({})).await.unwrap_err().contains("not valid JSON"));
+    std::fs::write(home.path().join("settings.json"), "{}").unwrap();
+    let rules = engine.request("rules/read", json!({})).await.unwrap();
+    assert_eq!(rules["mode"], "default");
+    assert_eq!(rules["rememberApprovals"], true);
+
+    engine
+        .request("rules/write", json!({"allow": ["shell(cargo *)"], "deny": ["write(.env)"], "mode": "accept-edits", "rememberApprovals": false}))
+        .await
+        .unwrap();
+    let back = engine.request("rules/read", json!({})).await.unwrap();
+    assert_eq!(back["allow"], json!(["shell(cargo *)"]));
+    assert_eq!(back["deny"], json!(["write(.env)"]));
+    assert_eq!(back["mode"], "accept-edits");
+    assert_eq!(back["rememberApprovals"], false);
+
+    // A rule ant could not load is refused, and the file stays as it was.
+    let err = engine.request("rules/write", json!({"allow": ["nonsense"]})).await.unwrap_err();
+    assert!(err.contains("would not load"), "{err}");
+    assert_eq!(engine.request("rules/read", json!({})).await.unwrap()["allow"], json!(["shell(cargo *)"]));
+}
+
+#[tokio::test]
+async fn a_skill_is_saved_read_and_edited_by_request() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let engine = Engine::new(home.path(), TestBackend::new(Arc::new(ScriptedClient::new([]))));
+    let cwd = project.path().to_string_lossy().into_owned();
+
+    let saved = engine
+        .request("skill/save", json!({"scope": "project", "projectPath": cwd, "name": "weekly-report", "content": SKILL}))
+        .await
+        .unwrap();
+    assert!(std::path::Path::new(saved["path"].as_str().unwrap()).is_file(), "{saved}");
+    let again = engine
+        .request("skill/save", json!({"scope": "project", "projectPath": cwd, "name": "weekly-report", "content": SKILL}))
+        .await
+        .unwrap_err();
+    assert!(again.contains("already exists"), "{again}");
+
+    let read = engine.request("skill/read", json!({"project": cwd, "name": "weekly-report"})).await.unwrap();
+    assert_eq!(read["content"], SKILL);
+    assert_eq!(read["editable"], true);
+
+    let edited = SKILL.replace("the week", "the month");
+    engine.request("skill/write", json!({"project": cwd, "name": "weekly-report", "content": edited})).await.unwrap();
+    assert_eq!(engine.request("skill/read", json!({"project": cwd, "name": "weekly-report"})).await.unwrap()["content"], edited);
+    assert!(engine
+        .request("skill/write", json!({"project": cwd, "name": "weekly-report", "content": "no front matter"}))
+        .await
+        .unwrap_err()
+        .contains("front matter"));
+    assert!(engine.request("skill/read", json!({"project": cwd, "name": "missing"})).await.unwrap_err().contains("no skill named"));
+}
+
+#[tokio::test]
+async fn lessons_and_remembered_approvals_start_empty_and_refuse_other_files() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = Engine::new(home.path(), TestBackend::new(Arc::new(ScriptedClient::new([]))));
+
+    let lessons = engine.request("lessons/list", json!({"project": null})).await.unwrap();
+    assert_eq!(lessons["machine"]["items"], json!([]));
+    assert!(lessons["project"].is_null());
+    let elsewhere = home.path().join("settings.json");
+    let err = engine
+        .request("lessons/remove", json!({"path": elsewhere.to_string_lossy(), "lesson": "x"}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("is not a lessons file"), "{err}");
+
+    assert_eq!(engine.request("grants/list", json!({})).await.unwrap(), json!([]));
+    engine.request("grants/clear", json!({})).await.unwrap();
+}

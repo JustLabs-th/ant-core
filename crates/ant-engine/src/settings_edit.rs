@@ -1,4 +1,7 @@
-//! The Settings page's "Model & API" section. ant-queen is the only model backend, so there is
+//! What the Settings page edits in `settings.json` (it started as the "Model & API" section): the model
+//! section, the permission rules and hooks, and the remembered "always allow" answers.
+//!
+//! The "Model & API" section. ant-queen is the only model backend, so there is
 //! nothing to register here: the page offers the default model and the limits that apply to a
 //! reply. Everything else in `~/.ant/settings.json` is kept as it is.
 
@@ -7,8 +10,6 @@ use std::path::{Path, PathBuf};
 use ant_core::{Grant, GrantStore, Settings, error_chain, load_settings_files};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-
-use crate::engine::ant_home;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,8 +44,8 @@ pub struct GeneralInput {
     max_tokens: Option<u32>,
 }
 
-fn settings_path() -> Result<PathBuf, String> {
-    Ok(ant_home()?.join("settings.json"))
+fn settings_path(home: &Path) -> PathBuf {
+    home.join("settings.json")
 }
 
 fn load(path: &Path) -> Result<Settings, String> {
@@ -80,9 +81,8 @@ fn write_checked(path: &Path, map: &Map<String, Value>) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("could not save {}: {e}", path.display()))
 }
 
-#[tauri::command]
-pub fn settings_get() -> Result<ModelSettings, String> {
-    let path = settings_path()?;
+pub fn get(home: &Path) -> Result<ModelSettings, String> {
+    let path = settings_path(home);
     let s = load(&path)?;
     let (media_images, media_pdf) = s.media.map_or((true, true), ant_core::MediaSettings::flags);
     let default_model = s.model.clone().unwrap_or_default();
@@ -90,9 +90,8 @@ pub fn settings_get() -> Result<ModelSettings, String> {
 }
 
 /// The default model, context window and attachments.
-#[tauri::command]
-pub fn settings_put(input: GeneralInput) -> Result<(), String> {
-    let path = settings_path()?;
+pub fn put(home: &Path, input: &GeneralInput) -> Result<(), String> {
+    let path = settings_path(home);
     let mut map = read_raw(&path)?;
     match input.default_model.trim() {
         "" => map.remove("model"),
@@ -248,17 +247,15 @@ fn apply_rules(map: &mut Map<String, Value>, input: &RulesSettings) -> Result<()
     Ok(())
 }
 
-#[tauri::command]
-pub fn rules_read() -> Result<RulesSettings, String> {
-    Ok(rules_from(&read_raw(&settings_path()?)?))
+pub fn rules_read(home: &Path) -> Result<RulesSettings, String> {
+    Ok(rules_from(&read_raw(&settings_path(home))?))
 }
 
 /// Saves the rules; refused (with the reason) if ant could not load them, e.g. a bad rule or regex.
-#[tauri::command]
-pub fn rules_save(input: RulesSettings) -> Result<(), String> {
-    let path = settings_path()?;
+pub fn rules_save(home: &Path, input: &RulesSettings) -> Result<(), String> {
+    let path = settings_path(home);
     let mut map = read_raw(&path)?;
-    apply_rules(&mut map, &input)?;
+    apply_rules(&mut map, input)?;
     write_checked(&path, &map)
 }
 
@@ -280,33 +277,30 @@ pub struct WorkspaceGrants {
     grants: Vec<GrantView>,
 }
 
-fn grant_store() -> Result<GrantStore, String> {
-    Ok(GrantStore::in_home(&ant_home()?))
+fn grant_store(home: &Path) -> GrantStore {
+    GrantStore::in_home(home)
 }
 
 /// What the user chose "always allow" for, per project folder.
-#[tauri::command]
-pub fn grants_list() -> Result<Vec<WorkspaceGrants>, String> {
-    Ok(grant_store()?
+pub fn grants_list(home: &Path) -> Vec<WorkspaceGrants> {
+    grant_store(home)
         .all()
         .into_iter()
         .map(|w| WorkspaceGrants {
             workspace: w.workspace,
             grants: w.grants.into_iter().map(|g| GrantView { label: g.describe(), grant: g }).collect(),
         })
-        .collect())
+        .collect()
 }
 
 /// Forgets one answer; new conversations ask again.
-#[tauri::command]
-pub fn grants_revoke(workspace: String, grant: Grant) -> Result<(), String> {
-    grant_store()?.remove(&workspace, &grant).map_err(|e| format!("could not update the remembered approvals: {e}"))
+pub fn grants_revoke(home: &Path, workspace: &str, grant: &Grant) -> Result<(), String> {
+    grant_store(home).remove(workspace, grant).map_err(|e| format!("could not update the remembered approvals: {e}"))
 }
 
 /// Forgets every answer.
-#[tauri::command]
-pub fn grants_clear() -> Result<(), String> {
-    grant_store()?.clear().map_err(|e| format!("could not clear the remembered approvals: {e}"))
+pub fn grants_clear(home: &Path) -> Result<(), String> {
+    grant_store(home).clear().map_err(|e| format!("could not clear the remembered approvals: {e}"))
 }
 
 #[cfg(test)]

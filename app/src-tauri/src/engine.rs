@@ -54,3 +54,65 @@ pub async fn engine_version() -> Result<String, String> {
 pub async fn codex_request(engine: State<'_, Engine>, method: String, params: Value) -> Result<Value, String> {
     engine.request(&method, params).await
 }
+
+// ---- the settings pages: each is one request of the engine's vocabulary ----
+
+#[tauri::command]
+pub async fn skill_save(engine: State<'_, Engine>, input: Value) -> Result<Value, String> {
+    engine.request("skill/save", input).await
+}
+
+#[tauri::command]
+pub async fn skill_read(engine: State<'_, Engine>, project: String, name: String) -> Result<Value, String> {
+    engine.request("skill/read", json!({"project": project, "name": name})).await
+}
+
+#[tauri::command]
+pub async fn skill_write(engine: State<'_, Engine>, project: String, name: String, content: String) -> Result<Value, String> {
+    engine.request("skill/write", json!({"project": project, "name": name, "content": content})).await
+}
+
+#[tauri::command]
+pub async fn skill_suggestions(engine: State<'_, Engine>, project: String) -> Result<Value, String> {
+    engine.request("skill/suggestions", json!({"project": project})).await
+}
+
+#[tauri::command]
+pub async fn lessons_list(engine: State<'_, Engine>, project: Option<String>) -> Result<Value, String> {
+    engine.request("lessons/list", json!({"project": project})).await
+}
+
+#[tauri::command]
+pub async fn lesson_remove(engine: State<'_, Engine>, path: String, lesson: String) -> Result<Value, String> {
+    engine.request("lessons/remove", json!({"path": path, "lesson": lesson})).await
+}
+
+#[tauri::command]
+pub async fn lesson_update(engine: State<'_, Engine>, path: String, old: String, new: String) -> Result<Value, String> {
+    engine.request("lessons/update", json!({"path": path, "old": old, "new": new})).await
+}
+
+#[tauri::command]
+pub async fn rules_read(engine: State<'_, Engine>) -> Result<Value, String> {
+    engine.request("rules/read", json!({})).await
+}
+
+#[tauri::command]
+pub async fn rules_save(engine: State<'_, Engine>, input: Value) -> Result<Value, String> {
+    engine.request("rules/write", input).await
+}
+
+#[tauri::command]
+pub async fn grants_list(engine: State<'_, Engine>) -> Result<Value, String> {
+    engine.request("grants/list", json!({})).await
+}
+
+#[tauri::command]
+pub async fn grants_revoke(engine: State<'_, Engine>, workspace: String, grant: Value) -> Result<Value, String> {
+    engine.request("grants/revoke", json!({"workspace": workspace, "grant": grant})).await
+}
+
+#[tauri::command]
+pub async fn grants_clear(engine: State<'_, Engine>) -> Result<Value, String> {
+    engine.request("grants/clear", json!({})).await
+}

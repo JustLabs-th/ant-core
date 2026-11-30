@@ -9,9 +9,6 @@ mod engine;
 mod files;
 mod git_tool;
 mod job;
-mod learning;
-mod settings_ui;
-mod skills;
 mod updater;
 
 use tauri::Manager;
@@ -44,7 +41,7 @@ fn main() {
             engine::codex_pending,
             engine::codex_disconnect,
             engine::engine_version,
-            skills::skill_save,
+            engine::skill_save,
             files::open_local_file,
             changes::git_changes,
             company::company_status,
@@ -55,19 +52,17 @@ fn main() {
             company::company_connectors,
             company::company_connector_connect,
             company::company_connector_disconnect,
-            settings_ui::settings_get,
-            settings_ui::settings_put,
-            settings_ui::rules_read,
-            settings_ui::rules_save,
-            settings_ui::grants_list,
-            settings_ui::grants_revoke,
-            settings_ui::grants_clear,
-            learning::lessons_list,
-            learning::lesson_remove,
-            learning::lesson_update,
-            skills::skill_read,
-            skills::skill_write,
-            learning::skill_suggestions,
+            engine::rules_read,
+            engine::rules_save,
+            engine::grants_list,
+            engine::grants_revoke,
+            engine::grants_clear,
+            engine::lessons_list,
+            engine::lesson_remove,
+            engine::lesson_update,
+            engine::skill_read,
+            engine::skill_write,
+            engine::skill_suggestions,
             schedule::schedules_list,
             schedule::schedule_save,
             schedule::schedule_remove,

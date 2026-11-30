@@ -10,6 +10,9 @@
 pub mod backend;
 pub mod changes;
 pub mod git_tool;
+mod learning;
+mod settings_edit;
+mod skills;
 
 pub use backend::{Assignment, Backend};
 
@@ -355,9 +358,55 @@ impl Engine {
         Ok(())
     }
 
+    /// The requests that only need the home folder: skills, lessons, settings, rules and remembered
+    /// approvals. `None` when `method` is not one of them.
+    async fn home_request(&self, method: &str, params: &Value) -> Option<Result<Value, String>> {
+        let home = self.home.as_path();
+        let arg = |key: &str| str_param(params, key);
+        let to_value = |v: Result<Value, serde_json::Error>| v.map_err(|e| e.to_string());
+        fn input<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, String> {
+            serde_json::from_value(params.clone()).map_err(|e| format!("bad request: {e}"))
+        }
+        Some(match method {
+            "skill/save" => input::<skills::SkillSaveInput>(params)
+                .and_then(|i| skills::save(home, &i))
+                .and_then(|v| to_value(serde_json::to_value(v))),
+            "skill/read" => arg("project")
+                .and_then(|p| skills::read(home, p, arg("name")?))
+                .and_then(|v| to_value(serde_json::to_value(v))),
+            "skill/write" => arg("project")
+                .and_then(|p| skills::write(home, p, arg("name")?, arg("content")?))
+                .map(|()| json!({})),
+            "skill/suggestions" => match arg("project") {
+                Ok(project) => learning::suggestions(home, project).await.and_then(|v| to_value(serde_json::to_value(v))),
+                Err(e) => Err(e),
+            },
+            "lessons/list" => learning::list(home, params.get("project").and_then(Value::as_str))
+                .and_then(|v| to_value(serde_json::to_value(v))),
+            "lessons/remove" => arg("path").and_then(|p| learning::remove(p, arg("lesson")?)).map(|()| json!({})),
+            "lessons/update" => arg("path").and_then(|p| learning::update(p, arg("old")?, arg("new")?)).map(|()| json!({})),
+            "settings/read" => settings_edit::get(home).and_then(|v| to_value(serde_json::to_value(v))),
+            "settings/write" => input::<settings_edit::GeneralInput>(params).and_then(|i| settings_edit::put(home, &i)).map(|()| json!({})),
+            "rules/read" => settings_edit::rules_read(home).and_then(|v| to_value(serde_json::to_value(v))),
+            "rules/write" => input::<settings_edit::RulesSettings>(params).and_then(|i| settings_edit::rules_save(home, &i)).map(|()| json!({})),
+            "grants/list" => to_value(serde_json::to_value(settings_edit::grants_list(home))),
+            "grants/revoke" => arg("workspace").and_then(|w| {
+                let grant = serde_json::from_value(params.get("grant").cloned().unwrap_or(Value::Null)).map_err(|e| format!("bad request: {e}"))?;
+                settings_edit::grants_revoke(home, w, &grant)
+            }).map(|()| json!({})),
+            "grants/clear" => settings_edit::grants_clear(home).map(|()| json!({})),
+            _ => return None,
+        })
+    }
+
     /// One request of the vocabulary (`thread/start`, `turn/start`, ...). The answer is the result;
     /// progress arrives through the sink.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        // What only touches files in the home folder works without a connection, so Settings can fix a
+        // settings file that stops the connection from opening.
+        if let Some(answer) = self.home_request(method, &params).await {
+            return answer;
+        }
         let c = self.connection.lock().await.clone().ok_or("ant is not connected")?;
     match method {
         "account/read" => Ok(json!({"account": self.backend.account()})),

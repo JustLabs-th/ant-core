@@ -1,4 +1,4 @@
-﻿//! Saves a skill (a folder holding a `SKILL.md`) where ant looks for skills:
+﻿//! Saving, reading and editing skills (a folder holding a `SKILL.md`) where ant looks for them:
 //! `<project>/.ant/skills/<name>/` for a project, or `~/.ant/skills/<name>/` for the user.
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}};
@@ -65,7 +65,7 @@ fn check_content(name: &str, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn skills_root(input: &SkillSaveInput) -> Result<PathBuf, String> {
+fn skills_root(home: &Path, input: &SkillSaveInput) -> Result<PathBuf, String> {
     match input.scope.as_str() {
         "project" => {
             let project = PathBuf::from(input.project_path.as_deref().ok_or("This project has no folder")?);
@@ -74,9 +74,7 @@ fn skills_root(input: &SkillSaveInput) -> Result<PathBuf, String> {
             }
             Ok(project.join(".ant").join("skills"))
         }
-        "global" => {
-            Ok(crate::engine::ant_home()?.join("skills"))
-        }
+        "global" => Ok(home.join("skills")),
         _ => Err("Unknown skill location".into()),
     }
 }
@@ -102,9 +100,9 @@ fn save_in(root: &Path, name: &str, content: &str, overwrite: bool) -> Result<Sk
     Ok(SkillSaved { name: name.to_owned(), dir: dir.display().to_string(), path: path.display().to_string() })
 }
 
-#[tauri::command]
-pub fn skill_save(input: SkillSaveInput) -> Result<SkillSaved, String> {
-    let root = skills_root(&input)?;
+/// Saves a new skill (or, with `overwrite`, replaces one) for a project or for the user.
+pub fn save(home: &Path, input: &SkillSaveInput) -> Result<SkillSaved, String> {
+    let root = skills_root(home, input)?;
     save_in(&root, &input.name, &input.content, input.overwrite)
 }
 
@@ -119,37 +117,34 @@ pub struct SkillText {
 }
 
 /// The skill `name` as this project's sessions see it.
-fn find(project: &str, name: &str) -> Result<ant_core::Skill, String> {
-    let home = crate::engine::ant_home()?;
+fn find(home: &Path, project: &str, name: &str) -> Result<ant_core::Skill, String> {
     let set = ant_core::SkillLibrary::load(Some(home.join("skills")), Some(Path::new(project).join(".ant").join("skills"))).snapshot();
     set.get(name).cloned().ok_or_else(|| format!("no skill named `{name}`"))
 }
 
 /// The whole SKILL.md of one skill, to show and edit.
-#[tauri::command]
-pub fn skill_read(project: String, name: String) -> Result<SkillText, String> {
-    let skill = find(&project, &name)?;
+pub fn read(home: &Path, project: &str, name: &str) -> Result<SkillText, String> {
+    let skill = find(home, project, name)?;
     if skill.source == ant_core::SkillSource::Builtin {
         let body = skill.read_body().map_err(|e| e.to_string())?;
         let content = format!("---\nname: {}\ndescription: {}\n---\n\n{body}\n", skill.name, skill.description);
-        return Ok(SkillText { name, path: skill.location(), content, editable: false });
+        return Ok(SkillText { name: name.to_owned(), path: skill.location(), content, editable: false });
     }
     let path = skill.file();
     let content = fs::read_to_string(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    Ok(SkillText { name, path: path.display().to_string(), content, editable: true })
+    Ok(SkillText { name: name.to_owned(), path: path.display().to_string(), content, editable: true })
 }
 
 /// Saves an edited SKILL.md over the skill's own file (found by name, never by a path from the page).
-#[tauri::command]
-pub fn skill_write(project: String, name: String, content: String) -> Result<(), String> {
-    let skill = find(&project, &name)?;
+pub fn write(home: &Path, project: &str, name: &str, content: &str) -> Result<(), String> {
+    let skill = find(home, project, name)?;
     if skill.source == ant_core::SkillSource::Builtin {
         return Err("built-in skills cannot be changed".into());
     }
-    check_content(&name, &content)?;
+    check_content(name, content)?;
     let path = skill.file();
     let temp = path.with_extension("md.tmp");
-    fs::write(&temp, &content).map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
+    fs::write(&temp, content).map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
     fs::rename(&temp, &path).map_err(|e| {
         let _ = fs::remove_file(&temp);
         format!("Could not save {}: {e}", path.display())
@@ -215,10 +210,11 @@ mod tests {
         let input = |path: Option<&str>| SkillSaveInput {
             scope: "project".into(), project_path: path.map(str::to_owned), name: "x".into(), content: GOOD.into(), overwrite: false,
         };
-        assert!(skills_root(&input(None)).is_err());
-        assert!(skills_root(&input(Some("relative/path"))).is_err());
-        assert!(skills_root(&input(Some("Z:\\definitely\\missing"))).is_err());
+        let home = Path::new("home");
+        assert!(skills_root(home, &input(None)).is_err());
+        assert!(skills_root(home, &input(Some("relative/path"))).is_err());
+        assert!(skills_root(home, &input(Some("Z:\\definitely\\missing"))).is_err());
         let existing = std::env::temp_dir();
-        assert_eq!(skills_root(&input(Some(existing.to_str().unwrap()))).unwrap(), existing.join(".ant").join("skills"));
+        assert_eq!(skills_root(home, &input(Some(existing.to_str().unwrap()))).unwrap(), existing.join(".ant").join("skills"));
     }
 }
