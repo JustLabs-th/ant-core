@@ -416,7 +416,6 @@ pub(crate) fn str_field<'a>(input: &'a Value, key: &str) -> &'a str {
     input.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-/// Cuts `s` to at most `max` characters (on a char boundary).
 /// Reads a bounded response body and reports whether there is more data.
 async fn read_http_body(response: reqwest::Response, limit: usize) -> Result<(Vec<u8>, bool), reqwest::Error> {
     use futures_util::StreamExt as _;
@@ -438,6 +437,7 @@ async fn read_http_body(response: reqwest::Response, limit: usize) -> Result<(Ve
 /// Maximum text sent back to the model for one tool result before agent annotations.
 pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 30_000;
 
+/// Cuts `s` to at most `max` characters (on a char boundary).
 pub(crate) fn truncate_chars(s: &str, max: usize) -> &str {
     match s.char_indices().nth(max) {
         Some((i, _)) => &s[..i],
