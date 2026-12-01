@@ -162,7 +162,7 @@ pub enum AgentError {
     #[error("the turn was cancelled")]
     Cancelled,
 
-    #[error("stopped because `{tool}` failed {attempts} times in a row with the same input")]
+    #[error("stopped because `{tool}` failed {attempts} times this turn with the same input")]
     RepeatedToolFailure { tool: String, attempts: usize },
 }
 

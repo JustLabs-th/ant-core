@@ -701,6 +701,9 @@ impl Agent {
         let mut looking = 0usize;
         let mut failed_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut lesson_reminded = false;
+        // Failed calls this turn, and the count at which the model is next nudged.
+        let mut failed_calls = 0usize;
+        let mut next_failure_nudge = FAILURE_NUDGE_EVERY;
         info!(input_chars = input.chars().count(), "turn started");
 
         for step in 1..=self.config.max_steps {
@@ -811,26 +814,43 @@ impl Agent {
             let mut results = self.execute_calls(calls, events, step).await;
 
             // Loop guard: the same call failing over and over means the model
-            // is stuck. Warn it first, then end the turn.
+            // is stuck. Warn it first, then end the turn. A command that exits
+            // non-zero counts as failing too, and the count survives edits in
+            // between: rewriting a script and running it again is the same attempt.
             let mut stuck = None;
             for ((key, name), block) in keys.iter().zip(&names).zip(results.iter_mut()) {
                 let ContentBlock::ToolResult { content, is_error, .. } = block else { continue };
-                if !*is_error {
+                if !failed_call(content, *is_error) {
                     failures.remove(key);
                     continue;
                 }
+                failed_calls += 1;
                 let n = failures.entry(key.clone()).or_insert(0);
                 *n += 1;
                 if *n >= REPEAT_WARN_AT {
                     warn!(tool = %name, attempts = *n, "same tool call keeps failing");
                     content.push_str(&format!(
-                        "\n\n[ant] This exact call has now failed {n} times in a row. Do not repeat \
-                         it; try a different approach or ask the user for help."
+                        "\n\n[ant] This exact call has now failed {n} times in this turn (editing a file \
+                         in between and running it again still counts). Do not repeat it; try a \
+                         different approach or ask the user for help."
                     ));
                 }
                 if *n >= REPEAT_STOP_AT {
                     stuck = Some((name.clone(), *n));
                 }
+            }
+            // Failure budget: different calls failing one after another (a new
+            // script each time) slip past the guard above.
+            if failed_calls >= next_failure_nudge
+                && let Some(ContentBlock::ToolResult { content, .. }) = results.last_mut()
+            {
+                next_failure_nudge = failed_calls + FAILURE_NUDGE_EVERY;
+                warn!(failed_calls, "many tool calls failed this turn; nudging the model");
+                content.push_str(&format!(
+                    "\n\n[ant] {failed_calls} tool calls have failed so far in this turn. Stop trying \
+                     variations of the same approach. Say in one line what keeps failing and why, then \
+                     either switch to a clearly different approach or stop and ask the user."
+                ));
             }
             // Lesson reminder: once something failed and a later call of the
             // same tool works, the model has just learned something worth
@@ -864,6 +884,19 @@ impl Agent {
                          what it is."
                     ));
                 }
+            }
+            // Progress check: a long turn keeps the user waiting with no idea how
+            // far along it is. Every so many steps, ask the model to say so.
+            if step % PROGRESS_CHECK_EVERY == 0
+                && let Some(ContentBlock::ToolResult { content, .. }) = results.last_mut()
+            {
+                info!(step, "long turn; asking the model for a progress update");
+                content.push_str(&format!(
+                    "\n\n[ant] This turn has taken {step} steps. Before the next tool call, tell the user \
+                     in two or three lines what is done, what is left and roughly how many more steps it \
+                     needs. If most recent steps were retries of things that fail, stop and ask the user \
+                     how to proceed instead."
+                ));
             }
             pending.push(Message {
                 role: Role::User,
@@ -1291,6 +1324,11 @@ fn failed_call(content: &str, is_error: bool) -> bool {
 }
 const REPEAT_WARN_AT: usize = 3;
 const REPEAT_STOP_AT: usize = 5;
+/// Failed calls in one turn (any tool, any input) before the model is told to
+/// change approach, and again every this many after.
+const FAILURE_NUDGE_EVERY: usize = 6;
+/// Steps in one turn between requests for a progress update to the user.
+const PROGRESS_CHECK_EVERY: usize = 25;
 const CONTINUE_PROMPT: &str = "[ant] Your previous reply was cut off by the output token limit. \
     Continue exactly where you stopped. If you were writing a large tool call, split it into \
     smaller calls.";
@@ -1652,8 +1690,101 @@ mod tests {
         let err = agent.run_turn("go", &tx, &CancellationToken::new()).await.unwrap_err();
         assert!(matches!(err, AgentError::RepeatedToolFailure { attempts: 5, .. }), "{err:?}");
         let third = serde_json::to_string(&client.requests()[3]).unwrap();
-        assert!(third.contains("failed 3 times in a row"));
+        assert!(third.contains("failed 3 times in this turn"));
         assert_eq!(agent.history().last().unwrap().role, Role::User);
+    }
+
+    /// Answers like the shell tool, `exit code: N` first. N is the input's `exit`,
+    /// else the next of the queued codes (so one unchanged call can fail, then work).
+    struct Command(std::sync::Mutex<std::collections::VecDeque<i64>>);
+
+    #[async_trait::async_trait]
+    impl Tool for Command {
+        fn name(&self) -> &'static str { "command" }
+        fn description(&self) -> &'static str { "runs a pretend command" }
+        fn input_schema(&self) -> Value { json!({"type": "object"}) }
+        fn operations(&self, _: &Value, _: &ToolContext) -> Vec<crate::policy::Operation> { Vec::new() }
+        fn is_read_only(&self) -> bool { true }
+        fn summarize(&self, _: &Value) -> String { String::new() }
+        async fn call(&self, input: Value, _: &ToolContext) -> Result<String, ToolError> {
+            let queued = self.0.lock().unwrap().pop_front();
+            let exit = input["exit"].as_i64().or(queued).unwrap_or(0);
+            Ok(format!("exit code: {exit}\n--- stdout ---\nran {}\n", input["n"]))
+        }
+    }
+
+    fn command_agent(dir: &Path, client: Arc<ScriptedClient>) -> Agent {
+        command_agent_with_exits(dir, client, &[])
+    }
+
+    fn command_agent_with_exits(dir: &Path, client: Arc<ScriptedClient>, exits: &[i64]) -> Agent {
+        let mut tools = ToolRegistry::new();
+        tools.register(Command(std::sync::Mutex::new(exits.iter().copied().collect())));
+        Agent::new(client, tools, Arc::new(AllowAll), ToolContext::new(dir), AgentConfig::new("m", dir))
+    }
+
+    fn sent(client: &ScriptedClient, request: usize) -> String {
+        serde_json::to_string(&client.requests()[request]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_command_exiting_non_zero_counts_as_a_repeated_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = || tool_response("t", "command", json!({"exit": 1, "n": "script"}));
+        let client = Arc::new(ScriptedClient::new([run(), run(), run(), run(), run(), text_response("never")]));
+        let mut agent = command_agent(dir.path(), client.clone());
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let err = agent.run_turn("go", &tx, &CancellationToken::new()).await.unwrap_err();
+        assert!(matches!(err, AgentError::RepeatedToolFailure { attempts: 5, .. }), "{err:?}");
+        assert!(!sent(&client, 2).contains("failed 2 times"), "no warning before the third failure");
+        assert!(sent(&client, 3).contains("failed 3 times in this turn"));
+    }
+
+    #[tokio::test]
+    async fn a_command_that_works_resets_its_repeat_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = || tool_response("t", "command", json!({"n": "script"}));
+        let client = Arc::new(ScriptedClient::new([run(), run(), run(), run(), run(), text_response("done")]));
+        let mut agent = command_agent_with_exits(dir.path(), client.clone(), &[1, 1, 0, 1, 1]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("go", &tx, &CancellationToken::new()).await.unwrap();
+        assert!(!sent(&client, 5).contains("times in this turn"), "two failures since it last worked");
+    }
+
+    #[tokio::test]
+    async fn many_different_failures_get_a_nudge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script: Vec<_> = (0..FAILURE_NUDGE_EVERY)
+            .map(|i| tool_response("t", "command", json!({"exit": 1, "n": i})))
+            .collect();
+        script.push(text_response("done"));
+        let client = Arc::new(ScriptedClient::new(script));
+        let mut agent = command_agent(dir.path(), client.clone());
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("go", &tx, &CancellationToken::new()).await.unwrap();
+        let n = FAILURE_NUDGE_EVERY;
+        assert!(!sent(&client, n - 1).contains("tool calls have failed"));
+        assert!(sent(&client, n).contains(&format!("{n} tool calls have failed so far")));
+    }
+
+    #[tokio::test]
+    async fn a_long_turn_is_asked_for_a_progress_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script: Vec<_> = (0..PROGRESS_CHECK_EVERY)
+            .map(|i| tool_response("t", "command", json!({"n": i})))
+            .collect();
+        script.push(text_response("done"));
+        let client = Arc::new(ScriptedClient::new(script));
+        let mut agent = command_agent(dir.path(), client.clone());
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("go", &tx, &CancellationToken::new()).await.unwrap();
+        let n = PROGRESS_CHECK_EVERY;
+        assert!(!sent(&client, n - 1).contains("This turn has taken"));
+        assert!(sent(&client, n).contains(&format!("This turn has taken {n} steps")));
     }
 
     #[tokio::test]

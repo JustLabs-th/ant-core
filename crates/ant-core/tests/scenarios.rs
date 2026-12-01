@@ -410,7 +410,7 @@ async fn stuck_model_is_stopped() {
     let err = run.result.unwrap_err();
     assert!(matches!(err, AgentError::RepeatedToolFailure { ref tool, attempts: 5 } if tool == "edit_file"), "{err:?}");
     assert_eq!(model.requests().len(), 5, "no requests after being stopped");
-    assert!(everything_sent(&model).contains("failed 3 times in a row"));
+    assert!(everything_sent(&model).contains("failed 3 times in this turn"));
     assert_eq!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap(), before);
     assert_eq!(agent.history().last().unwrap().role, Role::User, "history stays valid");
 }
