@@ -30,6 +30,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+tempfile.workspace = true
 zip = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
 calamine = { workspace = true, optional = true }
@@ -37,7 +38,6 @@ keyring = { workspace = true, optional = true }
 
 [dev-dependencies]
 dotenvy.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

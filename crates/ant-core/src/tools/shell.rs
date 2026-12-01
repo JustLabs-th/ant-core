@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -20,7 +21,7 @@ const MAX_TIMEOUT_SECS: u64 = 600;
 
 #[cfg(windows)]
 const DESCRIPTION: &str = "Run a command in Windows PowerShell (powershell.exe -NoProfile -Command) \
-    in the working directory and return its exit code, stdout and stderr. Use PowerShell syntax. \
+    in the working directory and return its exit code, stdout and stderr. Directory changes carry over to later shell calls. Use PowerShell syntax. \
     There is no interactive input or console; commands that wait for input fail or time out, so \
     pass options that skip prompts (e.g. `ssh -o BatchMode=yes`, `-y`, `--yes`). For servers and \
     watchers that keep running, set run_in_background and check them with shell_output.\n\n\
@@ -39,7 +40,7 @@ const DESCRIPTION: &str = "Run a command in Windows PowerShell (powershell.exe -
     `-LiteralPath`, or read the file with read_file instead.";
 #[cfg(not(windows))]
 const DESCRIPTION: &str = "Run a command with `bash -c` in the working directory and return its \
-    exit code, stdout and stderr. There is no interactive input; commands that wait for input \
+    exit code, stdout and stderr. Directory changes carry over to later shell calls. There is no interactive input; commands that wait for input \
     will time out. For servers and watchers that keep running, set run_in_background and check \
     them with shell_output.";
 
@@ -63,13 +64,33 @@ struct Input {
 #[derive(Debug, Default, Clone)]
 pub struct Shell {
     jobs: Arc<Jobs>,
+    cwd: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Shell {
     /// A shell whose background commands live in `jobs` (shared with
     /// `shell_output` / `shell_kill`).
     pub fn new(jobs: Arc<Jobs>) -> Self {
-        Self { jobs }
+        Self { jobs, cwd: Arc::default() }
+    }
+
+    fn working_dir(&self, ctx: &ToolContext) -> PathBuf {
+        self.cwd.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref().filter(|path| path.is_dir()).unwrap_or(&ctx.cwd).clone()
+    }
+}
+
+/// Capture the final directory separately so it never enters streamed output.
+fn track_directory(script: &str, path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        let path = path.replace('\'', "''");
+        format!(
+            "$global:LASTEXITCODE = 0\ntry {{\n{script}\n            if ($?) {{ exit 0 }}\n            if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 1\n            }} finally {{\n            [IO.File]::WriteAllText('{path}', (Get-Location).ProviderPath)\n}}"
+        )
+    } else {
+        let path = path.replace('\'', "'\\''");
+        format!("trap 'pwd -P > \"$ANT_SHELL_CWD_FILE\"' EXIT\nANT_SHELL_CWD_FILE='{path}'\n{script}")
     }
 }
 
@@ -164,10 +185,16 @@ impl Tool for Shell {
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .clamp(1, MAX_TIMEOUT_SECS);
 
-        let mut command = command_for(&input.command);
+        let cwd = self.working_dir(ctx);
+        let working_dir_note = |out: &mut String, path: &Path| {
+            if path != ctx.cwd {
+                let _ = writeln!(out, "(working directory: {})", path.display());
+            }
+        };
         if input.run_in_background {
+            let mut command = command_for(&input.command);
             command
-                .current_dir(&ctx.cwd)
+                .current_dir(&cwd)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -176,16 +203,23 @@ impl Tool for Shell {
             command.process_group(0);
             let child = command
                 .spawn()
-                .map_err(|e| ToolError::io("start the shell in", &ctx.cwd, e))?;
+                .map_err(|e| ToolError::io("start the shell in", &cwd, e))?;
             let id = self.jobs.add(&input.command, child)?;
-            return Ok(format!(
+            let mut out = format!(
                 "started in the background as {id}. Use shell_output with id \"{id}\" to see its \
                  output (pass wait_seconds and until, e.g. \"Ready\", to wait for it in one call), \
-                 and shell_kill to stop it."
-            ));
+                 and shell_kill to stop it.\n"
+            );
+            working_dir_note(&mut out, &cwd);
+            return Ok(out);
+
         }
+        let location_dir = tempfile::tempdir()
+            .map_err(|e| ToolError::io("create a shell location directory in", &std::env::temp_dir(), e))?;
+        let location = location_dir.path().join("cwd");
+        let mut command = command_for(&track_directory(&input.command, &location));
         command
-            .current_dir(&ctx.cwd)
+            .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -194,7 +228,7 @@ impl Tool for Shell {
         command.process_group(0); // so the whole group can be killed
         let mut child = command
             .spawn()
-            .map_err(|e| ToolError::io("start the shell in", &ctx.cwd, e))?;
+            .map_err(|e| ToolError::io("start the shell in", &cwd, e))?;
         // Declared after `child` so it drops first: the tree is killed while
         // the parent is still alive and its children can still be found.
         // Covers timeouts and the turn being cancelled.
@@ -215,7 +249,7 @@ impl Tool for Shell {
             return Err(ToolError::Timeout { secs });
         };
         guard.disarm();
-        let status = status.map_err(|e| ToolError::io("wait for the command in", &ctx.cwd, e))?;
+        let status = status.map_err(|e| ToolError::io("wait for the command in", &cwd, e))?;
 
         let stdout = String::from_utf8_lossy(&stdout);
         let stderr = String::from_utf8_lossy(&stderr);
@@ -232,6 +266,13 @@ impl Tool for Shell {
         if stdout.trim().is_empty() && stderr.trim().is_empty() {
             out.push_str("(no output)\n");
         }
+        let end_dir = std::fs::read_to_string(&location).ok()
+            .map(|path| PathBuf::from(path.trim_end_matches(['\r', '\n'])))
+            .filter(|path| path.is_absolute() && path.is_dir());
+        if let Some(path) = &end_dir {
+            *self.cwd.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.clone());
+        }
+        working_dir_note(&mut out, end_dir.as_deref().unwrap_or(&cwd));
         Ok(out)
     }
 }
@@ -382,6 +423,21 @@ mod tests {
             .unwrap();
         assert!(out.starts_with("exit code: 0"), "{out}");
         assert!(out.contains("hello"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn remembers_directory_and_preserves_the_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let shell = Shell::default();
+        let out = shell.call(json!({"command": "cd subdir; exit 7"}), &ctx).await.unwrap();
+        assert!(out.starts_with("exit code: 7\n(no output)\n"), "{out}");
+        assert!(out.contains("(working directory: "), "{out}");
+        let command = if cfg!(windows) { "(Get-Location).ProviderPath" } else { "pwd -P" };
+        let out = shell.call(json!({"command": command}), &ctx).await.unwrap();
+        let (_, stdout) = out.split_once("--- stdout ---\n").unwrap();
+        assert!(stdout.lines().next().unwrap().ends_with("subdir"), "{out}");
     }
 
     #[tokio::test]
