@@ -28,10 +28,8 @@ fn validate(items: &[TodoItem]) -> Result<(), String> {
     if let Some(i) = items.iter().position(|t| t.content.trim().is_empty()) {
         return Err(format!("item {} has empty content", i + 1));
     }
-    let active = items.iter().filter(|t| t.status == TodoStatus::InProgress).count();
-    if active > 1 {
-        return Err(format!("{active} items are in_progress; keep exactly one in_progress at a time"));
-    }
+    // Several in_progress items are accepted (a rejection only costs a step and leaves the
+    // visible list stale); the result reminds the model to work on one at a time.
     Ok(())
 }
 
@@ -76,12 +74,16 @@ impl Tool for TodoWrite {
             message,
         })?;
         let count = |s| input.todos.iter().filter(|t| t.status == s).count();
-        Ok(format!(
-            "Task list updated: {} completed, {} in progress, {} pending.",
+        let active = count(TodoStatus::InProgress);
+        let mut out = format!(
+            "Task list updated: {} completed, {active} in progress, {} pending.",
             count(TodoStatus::Completed),
-            count(TodoStatus::InProgress),
             count(TodoStatus::Pending)
-        ))
+        );
+        if active > 1 {
+            out.push_str(" Keep one item in_progress at a time: mark it completed before starting the next.");
+        }
+        Ok(out)
     }
 }
 
@@ -106,12 +108,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_two_in_progress() {
+    async fn accepts_two_in_progress_with_a_reminder() {
         let input = json!({"todos": [
             {"content": "a", "status": "in_progress"},
             {"content": "b", "status": "in_progress"}
         ]});
-        let err = TodoWrite.call(input, &ToolContext::new(".")).await.unwrap_err();
-        assert!(err.to_string().contains("keep exactly one in_progress"));
+        let out = TodoWrite.call(input, &ToolContext::new(".")).await.unwrap();
+        assert!(out.starts_with("Task list updated: 0 completed, 2 in progress"), "{out}");
+        assert!(out.contains("Keep one item in_progress at a time"), "{out}");
     }
 }

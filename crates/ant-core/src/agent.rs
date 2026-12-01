@@ -1028,7 +1028,10 @@ impl Agent {
                 && latest_todos(&self.history).is_some_and(|todos| has_open_items(&todos))
             {
                 since_plan_update += 1;
-                if since_plan_update % TODO_NUDGE_EVERY == 0
+                let due = since_plan_update == TODO_NUDGE_FIRST
+                    || (since_plan_update > TODO_NUDGE_FIRST
+                        && (since_plan_update - TODO_NUDGE_FIRST) % TODO_NUDGE_AGAIN == 0);
+                if due
                     && let Some(ContentBlock::ToolResult { content, .. }) = results.last_mut()
                 {
                     info!(steps = since_plan_update, "task list not updated; reminding the model");
@@ -1485,8 +1488,10 @@ const FAILURE_NUDGE_EVERY: usize = 6;
 /// Steps in one turn between requests for a progress update to the user.
 const PROGRESS_CHECK_EVERY: usize = 25;
 /// Steps without a todo_write, while the list has open items, before the model is reminded to
-/// update it (and again every this many after).
-const TODO_NUDGE_EVERY: usize = 8;
+/// update it. One item often takes several reads and edits, so a shorter wait mostly nags.
+const TODO_NUDGE_FIRST: usize = 12;
+/// Further steps between reminders while the list stays unchanged.
+const TODO_NUDGE_AGAIN: usize = 24;
 
 /// Whether a list from [`latest_todos`] still has pending or in-progress items.
 fn has_open_items(todos: &str) -> bool {
@@ -1847,22 +1852,26 @@ mod tests {
         ]}));
         let look = || tool_response("g", "glob", json!({"pattern": "*"}));
         let mut script = vec![plan("in_progress", "pending")];
-        script.extend((0..TODO_NUDGE_EVERY).map(|_| look()));
+        script.extend((0..TODO_NUDGE_FIRST + TODO_NUDGE_AGAIN).map(|_| look()));
         // Updating the list resets the count; a finished list is never nagged about.
         script.push(plan("completed", "completed"));
-        script.extend((0..TODO_NUDGE_EVERY).map(|_| look()));
+        script.extend((0..TODO_NUDGE_FIRST).map(|_| look()));
         script.push(text_response("done"));
         let client = Arc::new(ScriptedClient::new(script));
         let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
         let (tx, _rx) = mpsc::unbounded_channel();
 
         agent.run_turn("build it", &tx, &CancellationToken::new()).await.unwrap();
-        let n = TODO_NUDGE_EVERY;
+        let n = TODO_NUDGE_FIRST;
+        let again = n + TODO_NUDGE_AGAIN;
+        let reminders = |i: usize| sent(&client, i).matches("task list has not been updated").count();
+        assert_eq!(reminders(again), 1, "only one reminder until {again} steps");
+        assert_eq!(reminders(again + 1), 2, "a second reminder at {again} steps");
         let reminded = |i: usize| sent(&client, i).contains("task list has not been updated");
         assert!(!reminded(n), "not before {n} steps without an update");
         assert!(reminded(n + 1) && sent(&client, n + 1).contains(&format!("updated for {n} steps")));
         let last = sent(&client, client.requests().len() - 1);
-        assert_eq!(last.matches("task list has not been updated").count(), 1, "none once every item is completed");
+        assert_eq!(last.matches("task list has not been updated").count(), 2, "none once every item is completed");
     }
 
     #[tokio::test]

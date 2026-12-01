@@ -87,7 +87,10 @@ fn track_directory(script: &str, path: &Path) -> String {
     if cfg!(windows) {
         let path = path.replace('\'', "''");
         format!(
-            "$global:LASTEXITCODE = 0\ntry {{\n{script}\n            if ($?) {{ exit 0 }}\n            if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 1\n            }} finally {{\n            [IO.File]::WriteAllText('{path}', (Get-Location).ProviderPath)\n}}"
+            // PowerShell 5.1 turns a native program's stderr into an error record when it is
+            // redirected (`2>$null`, `2>&1`), so `$?` is false even though the program exited 0.
+            // When that record is the last error and the exit code is 0, the command succeeded.
+            "$global:LASTEXITCODE = 0\n$Error.Clear()\ntry {{\n{script}\n            if ($?) {{ exit 0 }}\n            if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n            if ($Error.Count -gt 0 -and \"$($Error[0].FullyQualifiedErrorId)\" -like 'NativeCommandError*') {{ exit 0 }}\nexit 1\n            }} finally {{\n            [IO.File]::WriteAllText('{path}', (Get-Location).ProviderPath)\n}}"
         )
     } else {
         let path = path.replace('\'', "'\\''");
@@ -454,6 +457,29 @@ mod tests {
             .unwrap();
         assert!(out.starts_with("exit code: 0"), "{out}");
         assert!(out.contains("hello"), "{out}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn redirected_stderr_of_a_successful_program_is_not_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let shell = Shell::default();
+        // PowerShell 5.1 sets $? to false here although cmd exits 0.
+        let out = shell
+            .call(json!({"command": "cmd /c \"echo out & echo err 1>&2 & exit 0\" 2>$null"}), &ctx)
+            .await
+            .unwrap();
+        assert!(out.starts_with("exit code: 0"), "{out}");
+        // A failing cmdlet after a successful program still fails.
+        let out = shell
+            .call(json!({"command": "cmd /c \"echo err 1>&2\" 2>$null; Get-Item C:\\no-such-path-ant"}), &ctx)
+            .await
+            .unwrap();
+        assert!(out.starts_with("exit code: 1"), "{out}");
+        // A real non-zero exit is kept.
+        let out = shell.call(json!({"command": "cmd /c \"echo err 1>&2 & exit 3\" 2>$null"}), &ctx).await.unwrap();
+        assert!(out.starts_with("exit code: 3"), "{out}");
     }
 
     #[test]
