@@ -26,7 +26,7 @@ use ant_core::trust;
 use ant_core::{
     Agent, AgentConfig, AgentEvent, PermissionMode, ContentBlock, ContextLimits, Hooks, McpManager, MediaSettings,
     MediaSource, MediaSupport, Message, PROJECT_FILE, PermissionDecision, PermissionHandler,
-    PermissionRequest, Question, Role, SessionStore, SkillLibrary, TodoStatus, ToolContext, ToolRegistry, Usage,
+    PermissionRequest, PolicyConfig, Question, Role, SessionStore, SkillLibrary, TodoStatus, ToolContext, ToolRegistry, Usage,
     error_chain, load_context_files, load_custom, load_settings_files, skill_prompt,
 };
 use async_trait::async_trait;
@@ -651,11 +651,13 @@ async fn build_agent(
     );
     // Read before `s.permissions` moves out of `s`.
     let remember_approvals = s.remembers_approvals();
-    agent.set_permission_rules(s.permissions);
-    // Folders beyond the project: the person's own list, plus those their company tool set names.
-    let extra: Vec<PathBuf> = s.additional_directories.iter().chain(&rules.paths).map(PathBuf::from).collect();
-    agent.set_additional_directories(&extra);
-    agent.set_fetch_hosts(&rules.network_hosts);
+    // What the settings and the company's tool set say about permissions. Folders beyond the project are the
+    // person's own list plus the tool set's; the tool set's hosts are the only ones web requests may reach.
+    agent.set_policy_config(PolicyConfig {
+        rules: s.permissions,
+        extra_dirs: s.additional_directories.iter().chain(&rules.paths).map(PathBuf::from).collect(),
+        fetch_hosts: rules.network_hosts.clone(),
+    });
     if let Some(mode) = s.mode {
         agent.set_mode(mode);
     }

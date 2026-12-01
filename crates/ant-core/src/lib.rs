@@ -45,7 +45,7 @@ pub use custom::{AgentDefinition, CustomCommand, CustomDefinitions, load_custom}
 pub use mcp::{McpError, McpManager, McpServerConfig, McpServerStatus, McpTool};
 pub use mentions::{Expanded, expand_mentions};
 pub use grant_store::{GrantStore, StoredGrants};
-pub use policy::{Grant, PermissionMode, PermissionRules, SharedGrants};
+pub use policy::{Grant, PermissionMode, PermissionRules, PolicyConfig, SharedGrants};
 pub use skills::{
     SKILL_FILE, Skill, SkillLibrary, SkillProblem, SkillSet, SkillSource, load_skills, skill_prompt,
 };

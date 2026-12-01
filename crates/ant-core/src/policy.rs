@@ -211,6 +211,19 @@ impl PermissionRules {
     }
 }
 
+/// What the person's settings and the company's tool set say about a policy, as one value. It leaves out what
+/// changes during a session (the mode, "always allow" answers, the scratch folder). A subagent gets the same
+/// value as its parent, so it can never be less restricted than the agent that started it.
+#[derive(Debug, Clone, Default)]
+pub struct PolicyConfig {
+    /// Allow and deny rules.
+    pub rules: PermissionRules,
+    /// Folders besides the workspace that files may be read and changed in. Only absolute paths count.
+    pub extra_dirs: Vec<PathBuf>,
+    /// When not empty, the only hosts web requests may reach (and their subdomains).
+    pub fetch_hosts: Vec<String>,
+}
+
 // ---- policy ----------------------------------------------------------------
 
 struct ResolvedPath {
@@ -355,15 +368,27 @@ impl Policy {
         }
     }
 
-    /// Limits web requests to these hosts (and their subdomains). A host outside the list is refused, not asked
-    /// about: nobody on the machine can widen what the company allows. An empty list leaves the usual asking.
-    pub fn set_fetch_hosts(&mut self, hosts: &[String]) {
+    /// Uses `config` from now on, all of it at once.
+    pub fn apply(&mut self, config: PolicyConfig) {
+        self.rules = config.rules;
+        self.set_extra_dirs(&config.extra_dirs);
+        self.set_fetch_hosts(&config.fetch_hosts);
+    }
+
+    /// The configuration in force, to give to another policy (a subagent's).
+    pub fn config(&self) -> PolicyConfig {
+        PolicyConfig { rules: self.rules.clone(), extra_dirs: self.extra_dirs.clone(), fetch_hosts: self.fetch_hosts.clone() }
+    }
+
+    /// A host outside the list is refused, not asked about: nobody on the machine can widen what the company
+    /// allows. An empty list leaves the usual asking.
+    fn set_fetch_hosts(&mut self, hosts: &[String]) {
         self.fetch_hosts = hosts.iter().map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
     }
 
-    /// Makes these folders count as part of the workspace for file reads and changes. Entries that are not
-    /// absolute paths are ignored: a relative one would depend on where the program was started.
-    pub fn set_extra_dirs(&mut self, dirs: &[PathBuf]) {
+    /// Entries that are not absolute paths are ignored: a relative one would depend on where the program was
+    /// started.
+    fn set_extra_dirs(&mut self, dirs: &[PathBuf]) {
         self.extra_dirs = dirs.iter().filter(|d| d.is_absolute()).map(|d| real_path(d)).collect();
     }
 
@@ -1315,6 +1340,27 @@ mod tests {
         // An empty list says nothing.
         policy.set_fetch_hosts(&[]);
         assert_eq!(policy.check(&Operation::Fetch("evil.example".into())), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_policy_given_the_parents_config_is_restricted_the_same_way() {
+        let (dir, root, mut parent) = setup();
+        let extra = dir.path().join("services");
+        std::fs::create_dir_all(&extra).unwrap();
+        parent.apply(PolicyConfig {
+            rules: PermissionRules { allow: vec![], deny: vec![Rule::parse("shell(git push *)").unwrap()] },
+            extra_dirs: vec![extra.clone()],
+            fetch_hosts: vec!["docs.internal.example".into()],
+        });
+        // What a subagent does: a fresh policy for the same workspace, given the parent's config.
+        let mut child = Policy::new(Workspace::new(&root));
+        child.apply(parent.config());
+        for policy in [&parent, &child] {
+            assert!(matches!(policy.check(&Operation::Fetch("evil.example".into())), Verdict::Deny(_)));
+            assert!(matches!(policy.check(&Operation::Execute("git push origin".into())), Verdict::Deny(_)));
+            assert!(is_ask(&policy.check(&Operation::Write(extra.join("env.py"))), true), "inside the extra folder");
+            assert!(is_ask(&policy.check(&Operation::Write(dir.path().join("other.py"))), false), "outside");
+        }
     }
 
     #[test]

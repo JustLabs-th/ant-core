@@ -21,7 +21,7 @@ use crate::error::{ToolError, error_chain};
 use crate::event::AgentEvent;
 use crate::llm::ModelClient;
 use crate::permission::PermissionHandler;
-use crate::policy::{Operation, PermissionRules};
+use crate::policy::{Operation, PolicyConfig};
 use crate::tools::TodoWrite;
 use crate::types::StopReason;
 use tokio_util::sync::CancellationToken;
@@ -61,7 +61,8 @@ pub(crate) struct SubagentSpec {
     pub max_tokens: u32,
     pub context: ContextLimits,
     pub system_prompt: String,
-    pub rules: PermissionRules,
+    /// The parent's rules, extra folders and web hosts: a subagent is never less restricted than its parent.
+    pub policy: PolicyConfig,
     pub auto_approve: bool,
     pub hooks: crate::hooks::Hooks,
     pub mode: crate::policy::PermissionMode,
@@ -229,7 +230,7 @@ impl Tool for Task {
             config,
             false,
         );
-        agent.set_permission_rules(spec.rules.clone());
+        agent.set_policy_config(spec.policy.clone());
         agent.set_auto_approve(spec.auto_approve);
         agent.set_hooks(spec.hooks.clone());
         agent.set_mode(spec.mode);

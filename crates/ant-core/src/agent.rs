@@ -26,7 +26,7 @@ use crate::error::{AgentError, ToolError, error_chain};
 use crate::event::{AgentEvent, EventSender, emit};
 use crate::llm::{ModelClient, ModelRequest, StreamDelta};
 use crate::permission::{PermissionDecision, PermissionHandler, PermissionRequest};
-use crate::policy::{PermissionRules, Policy, Verdict};
+use crate::policy::{PermissionRules, Policy, PolicyConfig, Verdict};
 use crate::workspace::Workspace;
 use tokio_util::sync::CancellationToken;
 use crate::project::{ContextFile, render_context};
@@ -219,21 +219,16 @@ impl Agent {
         }
     }
 
-    /// Allow/deny rules from settings files.
+    /// Allow/deny rules from settings files, leaving the other policy settings as they are.
     pub fn set_permission_rules(&mut self, rules: PermissionRules) {
-        self.policy.set_rules(rules);
-        self.refresh_subagents();
+        let config = PolicyConfig { rules, ..self.policy.config() };
+        self.set_policy_config(config);
     }
 
-    /// Folders besides the workspace that files may be read and changed in, like the workspace itself.
-    pub fn set_additional_directories(&mut self, dirs: &[std::path::PathBuf]) {
-        self.policy.set_extra_dirs(dirs);
-        self.refresh_subagents();
-    }
-
-    /// The only hosts web requests may reach, from the company's tool set; empty leaves any host (still asked).
-    pub fn set_fetch_hosts(&mut self, hosts: &[String]) {
-        self.policy.set_fetch_hosts(hosts);
+    /// Everything the settings and the company's tool set say about permissions (rules, extra folders, web hosts),
+    /// for this agent and for the subagents it starts.
+    pub fn set_policy_config(&mut self, config: PolicyConfig) {
+        self.policy.apply(config);
         self.refresh_subagents();
     }
 
@@ -599,7 +594,7 @@ impl Agent {
             max_tokens: self.config.max_tokens,
             context: self.config.context,
             system_prompt: self.config.system_prompt.clone(),
-            rules: self.policy.rules().clone(),
+            policy: self.policy.config(),
             auto_approve: self.policy.auto_approve(),
             hooks: self.hooks.clone(),
             mode: self.policy.mode(),
