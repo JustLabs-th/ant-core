@@ -545,6 +545,16 @@ class CodexClient {
     } catch (error) { this.update({ status: 'error', error: String(error) }); throw error; }
   }
 
+  /** Asks the engine for the model list again. ant-queen's answer changes after a sign-in or when an administrator
+   *  edits the person's policies, and the list read at connect time would otherwise stay as it was. */
+  refreshModels = async () => {
+    if (this.snapshot.status !== 'ready') return;
+    try {
+      const catalog = await this.catalog();
+      this.update({ models: catalog.models, defaultModel: catalog.defaultModel });
+    } catch { /* the next refresh tries again */ }
+  };
+
   private async catalog() {
     const data: LiveModel[] = [];
     let cursor: string | undefined;

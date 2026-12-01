@@ -10,6 +10,7 @@ import { ConnectorsPage } from '@/components/connectors/connectors-page';
 import { SchedulesPage, type ScheduleFire } from '@/components/schedules/schedules-page';
 import { ProjectTrustCard, needsTrust, type ProjectTrust } from '@/components/chat/project-trust';
 import { listen } from '@tauri-apps/api/event';
+import { refreshCompany, useCompany } from '@/lib/company';
 import { SaveSkillDialog } from '@/components/dialogs/save-skill-dialog';
 import { ConfirmDeleteDialog, type ItemTarget } from '@/components/dialogs/confirm-delete-dialog';
 import { buildSkillDraft, type SkillDraft } from '@/lib/skills';
@@ -110,8 +111,16 @@ export function App() {
 
   useSearchShortcut(setSearchOpen);
   useEffect(() => {
-    if (isTauri()) void codex.connect().catch(() => {});
+    if (!isTauri()) return;
+    // The models ant-queen allows change when the person signs in or an administrator edits their policies. The
+    // engine learns that from refreshCompany, so ask it for the list again after each, and when the window comes back.
+    const sync = () => void refreshCompany().then(() => codex.refreshModels());
+    void codex.connect().then(sync).catch(() => {});
+    window.addEventListener('focus', sync);
+    return () => window.removeEventListener('focus', sync);
   }, []);
+  const companyModels = useCompany().status.models?.join(',');
+  useEffect(() => { void codex.refreshModels(); }, [companyModels]);
 
   // ant has no sign-in of its own: the API key lives in ~/.ant/settings.json.
   const needsSignIn = false;
