@@ -39,7 +39,8 @@ connect(sink)  ─►  requests ◄─► notifications  ─►  disconnect()
 | `model/list` | none | `{data: [{id, model, displayName, provider, isDefault, defaultReasoningEffort, supportedReasoningEfforts}], nextCursor}` |
 | `thread/list` | `cwd?` | `{data: [{id, name, preview, cwd, updatedAt}], nextCursor}`; chats with no messages, and archived ones, are left out |
 | `thread/start` | `cwd`, `developerInstructions?` | `{thread}` |
-| `thread/resume`, `thread/read` | `threadId` | `{thread}` with its history as `turns` |
+| `thread/resume` | `threadId` | `{thread}` with its history as `turns` |
+| `thread/read` | `threadId` | Same request handling and response as `thread/resume` |
 | `thread/changes` | `threadId` | `{added, removed, files, names, created}`: what the chat changed in its folder since its first request |
 | `thread/compact/start` | `threadId` | `{}`; progress as notifications |
 | `thread/rewind` | `threadId`, `turnsBack` | `{thread, restored, deleted, failed: [{path, reason}], conversationRestored}` |

@@ -561,7 +561,7 @@ fn documented(section: &str) -> std::collections::BTreeSet<String> {
 /// The quoted names in the engine's source that match `shape`, found with `marker` before them.
 fn in_source(marker: &str, valid: impl Fn(&str) -> bool) -> std::collections::BTreeSet<String> {
     let src = include_str!("lib.rs");
-    let src = &src[..src.find("#[cfg(test)]\nmod protocol_tests").unwrap_or(src.len())];
+    let src = &src[..src.find("\nmod protocol_tests;").unwrap_or(src.len())];
     let mut found = std::collections::BTreeSet::new();
     for line in src.lines() {
         let mut rest = line;
@@ -581,7 +581,7 @@ fn in_source(marker: &str, valid: impl Fn(&str) -> bool) -> std::collections::BT
 fn every_request_in_the_code_is_documented_and_the_other_way_round() {
     // The arms of the two dispatchers: `"method" =>` or `"method" |`.
     let src = include_str!("lib.rs");
-    let src = &src[..src.find("#[cfg(test)]\nmod protocol_tests").unwrap()];
+    let src = &src[..src.find("\nmod protocol_tests;").unwrap()];
     let mut code = std::collections::BTreeSet::new();
     for line in src.lines() {
         let line = line.trim_start();

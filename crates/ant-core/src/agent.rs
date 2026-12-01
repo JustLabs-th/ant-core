@@ -1582,6 +1582,8 @@ mod tests {
             // Room for the tool definitions too, which count toward the context.
             window: 13_000,
             keep_recent_results: 1,
+            // This fixture scripts normal requests only. Compaction has its own tests.
+            auto_compact: false,
             ..ContextLimits::default()
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
