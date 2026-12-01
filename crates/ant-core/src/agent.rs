@@ -867,6 +867,13 @@ impl Agent {
                     _ => None,
                 })
                 .collect();
+            // Cut off while still reasoning, before writing a word: the reasoning is not sent back
+            // to the model, so "continue where you stopped" makes it plan the whole job again.
+            let thought_only = response.stop_reason == StopReason::MaxTokens
+                && !response
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()));
             if !response.content.is_empty() {
                 pending.push(Message {
                     role: Role::Assistant,
@@ -880,14 +887,15 @@ impl Agent {
             if calls.is_empty() {
                 if response.stop_reason == StopReason::MaxTokens && continuations < MAX_CONTINUATIONS {
                     continuations += 1;
-                    info!(step, continuations, "reply hit max_tokens; asking the model to continue");
-                    emit(
-                        events,
-                        AgentEvent::Warning {
-                            message: "the reply hit the output token limit; asking the model to continue".to_owned(),
-                        },
-                    );
-                    pending.push(Message::user_text(CONTINUE_PROMPT));
+                    let (prompt, message) = if thought_only {
+                        info!(step, continuations, "reasoning used the whole output limit; asking for the next action");
+                        (THINKING_CUT_PROMPT, "the model's reasoning used the whole output limit; asking it to act instead")
+                    } else {
+                        info!(step, continuations, "reply hit max_tokens; asking the model to continue");
+                        (CONTINUE_PROMPT, "the reply hit the output token limit; asking the model to continue")
+                    };
+                    emit(events, AgentEvent::Warning { message: message.to_owned() });
+                    pending.push(Message::user_text(prompt));
                     self.commit(std::mem::take(&mut pending), events);
                     continue;
                 }
@@ -1480,6 +1488,11 @@ fn has_open_items(todos: &str) -> bool {
 const CONTINUE_PROMPT: &str = "[ant] Your previous reply was cut off by the output token limit. \
     Continue exactly where you stopped. If you were writing a large tool call, split it into \
     smaller calls.";
+const THINKING_CUT_PROMPT: &str = "[ant] Your reasoning used up the whole output limit before you \
+    wrote anything, and that reasoning is not kept, so continuing it would only start over. Do not \
+    plan the whole job again and do not draft file contents in your reasoning. Decide the single \
+    next action and make that tool call now, with little or no reasoning first. Write one file per \
+    call and keep each under about 300 lines; plan the rest as you go.";
 
 struct ToolCall {
     id: String,
@@ -2278,6 +2291,24 @@ mod tests {
         let update = sent(&client, n);
         assert!(update.contains(&format!("This turn has taken {n} steps")));
         assert!(update.contains("Then continue the authorized work in this turn."));
+    }
+
+    #[tokio::test]
+    async fn reasoning_cut_off_before_any_reply_asks_for_the_next_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let thinking_only = crate::types::ModelResponse {
+            content: vec![ContentBlock::Thinking { thinking: "plan every file…".into(), signature: String::new() }],
+            stop_reason: StopReason::MaxTokens,
+            usage: Usage::default(),
+        };
+        let client = Arc::new(ScriptedClient::new([thinking_only, text_response("done")]));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("build the app", &tx, &CancellationToken::new()).await.unwrap();
+        let asked = client.requests()[1].last().unwrap().text();
+        assert!(asked.contains("make that tool call now") && !asked.contains("Continue exactly where you stopped"), "{asked}");
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::Warning { message } if message.contains("reasoning"))));
     }
 
     #[tokio::test]
