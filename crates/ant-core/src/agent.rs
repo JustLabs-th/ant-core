@@ -545,6 +545,8 @@ impl Agent {
         self.tracker.reset();
         self.ctx.forget_reads();
         self.deferred.reset();
+        // e.g. the shell's remembered directory: a new conversation starts in the session folder.
+        self.tools.reset();
         self.session = None;
     }
 

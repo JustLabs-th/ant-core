@@ -200,6 +200,10 @@ impl Tool for Shell {
         s
     }
 
+    fn reset(&self) {
+        *self.cwd.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {
         let input: Input = parse_input(self.name(), input)?;
         if input.command.trim().is_empty() {
@@ -483,6 +487,13 @@ mod tests {
         let out = shell.call(json!({"command": command}), &ctx).await.unwrap();
         let (_, stdout) = out.split_once("--- stdout ---\n").unwrap();
         assert!(stdout.lines().next().unwrap().ends_with("subdir"), "{out}");
+
+        // A new conversation starts in the session folder again.
+        shell.reset();
+        let out = shell.call(json!({"command": command}), &ctx).await.unwrap();
+        assert!(!out.contains("(working directory: "), "{out}");
+        let (_, stdout) = out.split_once("--- stdout ---\n").unwrap();
+        assert!(!stdout.lines().next().unwrap().ends_with("subdir"), "{out}");
     }
 
     #[tokio::test]

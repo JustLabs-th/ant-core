@@ -273,6 +273,8 @@ pub trait Tool: Send + Sync {
     /// One-line description of a call, shown in logs and permission prompts.
     fn summarize(&self, input: &Value) -> String;
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError>;
+    /// Forgets what the tool kept from earlier calls, when a new conversation starts.
+    fn reset(&self) {}
     /// Like [`Tool::call`], for tools that can also return images or PDFs.
     async fn call_rich(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         self.call(input, ctx).await.map(ToolOutput::text)
@@ -363,6 +365,13 @@ impl ToolRegistry {
 
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.tools.keys().copied()
+    }
+
+    /// Lets every tool forget what it kept from the last conversation (see [`Tool::reset`]).
+    pub fn reset(&self) {
+        for tool in self.tools.values() {
+            tool.reset();
+        }
     }
 
     /// Drops every tool the filter does not permit.
