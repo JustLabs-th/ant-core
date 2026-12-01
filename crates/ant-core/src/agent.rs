@@ -452,7 +452,7 @@ impl Agent {
         // step, which is what the summary is for: ask for the rest.
         let mut summary = String::new();
         let mut usage = Usage::default();
-        let mut cut_short = false;
+        let mut cut_short;
         let mut round = 0;
         // The turn's own prompt and tools keep the server's prompt cache, but with tools on offer
         // the model may call one instead of summarizing. Then ask once more with the summary-only
