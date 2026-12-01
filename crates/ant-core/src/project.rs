@@ -10,12 +10,15 @@
 //! [`render_context`]), not as instructions from the user.
 
 use std::fmt::Write as _;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use tracing::{debug, warn};
 
 pub const PROJECT_FILE: &str = "ANT.md";
 const MAX_FILE_CHARS: usize = 40_000;
+// Enough room for the longest UTF-8 characters plus a byte beyond the limit.
+const MAX_FILE_BYTES: usize = MAX_FILE_CHARS * 4 + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextFile {
@@ -46,17 +49,17 @@ pub fn load_context_files(cwd: &Path, user_file: Option<&Path>) -> Vec<ContextFi
 }
 
 fn read_one(path: &Path) -> Option<ContextFile> {
-    match std::fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => None,
-        Ok(mut content) => {
-            let truncated = match content.char_indices().nth(MAX_FILE_CHARS) {
-                Some((i, _)) => {
-                    content.truncate(i);
-                    warn!(path = %path.display(), max_chars = MAX_FILE_CHARS, "instruction file truncated");
-                    true
-                }
-                None => false,
-            };
+    match read_prefix(path) {
+        Ok((text, _)) if text.trim().is_empty() => None,
+        Ok((mut content, cut_inside_character)) => {
+            let mut truncated = cut_inside_character;
+            if let Some((index, _)) = content.char_indices().nth(MAX_FILE_CHARS) {
+                content.truncate(index);
+                truncated = true;
+            }
+            if truncated {
+                warn!(path = %path.display(), max_chars = MAX_FILE_CHARS, "instruction file truncated");
+            }
             debug!(path = %path.display(), chars = content.chars().count(), "loaded instruction file");
             Some(ContextFile {
                 path: path.to_path_buf(),
@@ -70,6 +73,24 @@ fn read_one(path: &Path) -> Option<ContextFile> {
             warn!(path = %path.display(), error = %e, "could not read instruction file");
             None
         }
+    }
+}
+
+fn read_prefix(path: &Path) -> io::Result<(String, bool)> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "instruction path is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(MAX_FILE_BYTES as u64).read_to_end(&mut bytes)?;
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => Ok((text.to_owned(), false)),
+        // The byte budget may end inside a character beyond the retained prefix.
+        Err(e) if bytes.len() == MAX_FILE_BYTES && e.error_len().is_none() => {
+            bytes.truncate(e.valid_up_to());
+            String::from_utf8(bytes).map(|text| (text, true))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        }
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
     }
 }
 
@@ -115,6 +136,22 @@ pub fn render_context(files: &[ContextFile]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_instruction_file_is_cut_at_a_valid_character_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROJECT_FILE);
+        let character = "\u{1f600}";
+        let prefix = character.repeat(MAX_FILE_CHARS);
+        std::fs::write(&path, format!("{prefix}{character} ignored tail")).unwrap();
+
+        let file = read_one(&path).unwrap();
+        assert!(file.truncated);
+        assert_eq!(file.content, prefix);
+
+        std::fs::write(&path, &file.content).unwrap();
+        assert!(!read_one(&path).unwrap().truncated);
+    }
 
     #[test]
     fn loads_user_then_outer_then_inner() {

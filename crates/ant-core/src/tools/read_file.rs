@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::{Tool, ToolContext, ToolOutput, base64, path_op, parse_input, schema_for, str_field, truncate_chars};
+use super::{MAX_TOOL_OUTPUT_CHARS, Tool, ToolContext, ToolOutput, base64, path_op, parse_input, schema_for, str_field, truncate_chars};
 use crate::error::ToolError;
 use crate::policy::Operation;
 use crate::types::Attachment;
@@ -27,7 +27,9 @@ fn media_type(path: &std::path::Path) -> Option<&'static str> {
     })
 }
 
-const DEFAULT_LIMIT: usize = 2000;
+const MAX_PAGE_LINES: usize = 2000;
+// Leave room for the page footer and the next offset.
+const PAGE_BODY_CHARS: usize = MAX_TOOL_OUTPUT_CHARS - 128;
 const MAX_LINE_CHARS: usize = 2000;
 /// Office files hold pictures, so they may be larger; only their text is read.
 const MAX_OFFICE_BYTES: u64 = 50 * 1024 * 1024;
@@ -70,7 +72,7 @@ struct Input {
     /// 1-based line number to start reading from. Defaults to 1.
     #[serde(default)]
     offset: Option<usize>,
-    /// Maximum number of lines to return. Defaults to 2000.
+    /// Maximum number of lines to return, up to 2000. Long pages may end earlier.
     #[serde(default)]
     limit: Option<usize>,
 }
@@ -176,7 +178,7 @@ impl Tool for ReadFile {
 
         // The same range of an unchanged file is already in the conversation:
         // say so instead of sending it again (models re-read the same files a lot).
-        let (offset_key, limit_key) = (input.offset.unwrap_or(1).max(1), input.limit.unwrap_or(DEFAULT_LIMIT).max(1));
+        let (offset_key, limit_key) = (input.offset.unwrap_or(1).max(1), input.limit.unwrap_or(MAX_PAGE_LINES).clamp(1, MAX_PAGE_LINES));
         if ctx.already_read(&path, offset_key, limit_key, &meta) {
             return Ok(format!(
                 "(`{}` has not changed since you read this part of it earlier in this conversation; \
@@ -225,22 +227,31 @@ impl ReadFile {
             return Ok("(file is empty)".to_owned());
         }
 
-        let lines: Vec<&str> = text.lines().collect();
-        let total = lines.len();
+        let total = text.lines().count();
         let start = input.offset.unwrap_or(1).max(1);
         if start > total {
             return Err(ToolError::Failed(format!(
                 "offset {start} is past the end of the file ({total} lines)"
             )));
         }
-        let limit = input.limit.unwrap_or(DEFAULT_LIMIT).max(1);
-        let end = (start - 1 + limit).min(total);
+        let limit = input.limit.unwrap_or(MAX_PAGE_LINES).clamp(1, MAX_PAGE_LINES);
 
         let mut out = String::new();
-        for (i, line) in lines[start - 1..end].iter().enumerate() {
-            let _ = writeln!(out, "{:>6}\t{}", start + i, truncate_chars(line, MAX_LINE_CHARS));
+        let mut used = 0;
+        let mut end = start - 1;
+        for (i, line) in text.lines().skip(start - 1).take(limit).enumerate() {
+            let row = format!("{:>6}\t{}\n", start + i, truncate_chars(line, MAX_LINE_CHARS));
+            let len = row.chars().count();
+            if used + len > PAGE_BODY_CHARS {
+                break;
+            }
+            out.push_str(&row);
+            used += len;
+            end = start + i;
         }
-        if start > 1 || end < total {
+        if end < total {
+            let _ = write!(out, "\n(showing lines {start}-{end} of {total}; next offset: {})", end + 1);
+        } else if start > 1 {
             let _ = write!(out, "\n(showing lines {start}-{end} of {total})");
         }
         Ok(out)
@@ -332,7 +343,23 @@ mod tests {
             .call(json!({"path": "a.txt", "offset": 2, "limit": 1}), &ctx)
             .await
             .unwrap();
-        assert_eq!(out, "     2\ttwo\n\n(showing lines 2-2 of 3)");
+        assert_eq!(out, "     2\ttwo\n\n(showing lines 2-2 of 3; next offset: 3)");
+    }
+
+    #[tokio::test]
+    async fn a_large_limit_returns_a_complete_page_and_a_usable_next_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let text: String = (1..=40).map(|n| format!("row {n} {}", "x".repeat(1900)) + "\n").collect();
+        std::fs::write(dir.path().join("wide.txt"), text).unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let page = ReadFile.call(json!({"path": "wide.txt", "offset": 2, "limit": usize::MAX}), &ctx).await.unwrap();
+        assert!(page.chars().count() <= MAX_TOOL_OUTPUT_CHARS);
+        let next: usize = page.rsplit_once("next offset: ").unwrap().1.trim_end_matches(')').parse().unwrap();
+        let rows: Vec<_> = page.lines().filter(|line| line.contains('\t')).collect();
+        assert_eq!(rows.len(), next - 2);
+        assert!(rows.last().unwrap().contains(&format!("row {} ", next - 1)));
+        let tail = ReadFile.call(json!({"path": "wide.txt", "offset": next, "limit": 1}), &ctx).await.unwrap();
+        assert!(tail.contains(&format!("row {next} ")));
     }
 
     #[tokio::test]

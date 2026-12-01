@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fmt::Write as _;
 use std::time::SystemTime;
 
@@ -72,26 +74,26 @@ impl Tool for Glob {
             .compile_matcher();
 
         blocking(move || {
-            let mut hits: Vec<(SystemTime, String)> = walk_files(&root)
-                .filter_map(|p| {
-                    let rel = display_relative(&p, &root);
-                    matcher.is_match(&rel).then(|| {
-                        let modified = p
-                            .metadata()
-                            .and_then(|m| m.modified())
-                            .unwrap_or(SystemTime::UNIX_EPOCH);
-                        (modified, rel)
-                    })
-                })
-                .collect();
-            if hits.is_empty() {
+            // The heap keeps the worst retained hit at the top.
+            let mut hits = BinaryHeap::with_capacity(MAX_RESULTS + 1);
+            let mut total = 0;
+            for path in walk_files(&root) {
+                let rel = display_relative(&path, &root);
+                if !matcher.is_match(&rel) {
+                    continue;
+                }
+                total += 1;
+                let modified = path.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+                hits.push((Reverse(modified), rel));
+                if hits.len() > MAX_RESULTS {
+                    hits.pop();
+                }
+            }
+            if total == 0 {
                 return Ok(format!("No files match `{}`", input.pattern));
             }
-            hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-            let total = hits.len();
             let mut out = String::new();
-            for (_, path) in hits.iter().take(MAX_RESULTS) {
+            for (_, path) in hits.into_sorted_vec() {
                 let _ = writeln!(out, "{path}");
             }
             if total > MAX_RESULTS {
@@ -143,6 +145,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.trim(), "src/main.rs");
+    }
+
+    #[tokio::test]
+    async fn keeps_only_the_newest_matches_and_breaks_ties_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..=MAX_RESULTS + 1 {
+            let file = std::fs::File::create(dir.path().join(format!("{n:03}.txt"))).unwrap();
+            let seconds = if n == MAX_RESULTS + 1 { 120 } else { 60 };
+            file.set_times(std::fs::FileTimes::new().set_modified(
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+            )).unwrap();
+        }
+        let out = Glob.call(json!({"pattern": "*.txt"}), &ToolContext::new(dir.path())).await.unwrap();
+        let paths: Vec<_> = out.lines().filter(|line| line.ends_with(".txt")).collect();
+        assert_eq!(paths.len(), MAX_RESULTS);
+        assert_eq!(&paths[..2], ["201.txt", "000.txt"]);
+        assert_eq!(paths[MAX_RESULTS - 1], "198.txt");
+        assert!(out.contains("202 files matched"));
     }
 
     #[tokio::test]

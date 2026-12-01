@@ -26,8 +26,8 @@ pub fn render(dir: &Path) -> String {
          only use what is installed globally: Node and Python look for imports next to the script, \
          so a script that imports the project's packages (node_modules, its venv) or its own code \
          will not run from scratch. Put such a script in the project with `.tmp` in its name \
-         (e.g. `inspect.tmp.ts`), run it there, and delete it when you are done. Files the user \
-         asked for always go in the project.\n",
+         (e.g. `inspect.tmp.ts`), run it there, and delete it when you are done. Save deliverables \
+         where the user requested, or in the project if no destination was given.\n",
         crate::workspace::display_path(dir)
     )
 }

@@ -233,10 +233,9 @@ impl Tool for Shell {
                 .kill_on_drop(true);
             #[cfg(unix)]
             command.process_group(0);
-            let child = command
-                .spawn()
-                .map_err(|e| ToolError::io("start the shell in", &cwd, e))?;
-            let id = self.jobs.add(&input.command, child)?;
+            let id = self.jobs.spawn(&input.command, || {
+                command.spawn().map_err(|e| ToolError::io("start the shell in", &cwd, e))
+            })?;
             let mut out = format!(
                 "started in the background as {id}. Use shell_output with id \"{id}\" to see its \
                  output (pass wait_seconds and until, e.g. \"Ready\", to wait for it in one call), \

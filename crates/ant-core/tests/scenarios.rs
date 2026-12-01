@@ -701,8 +701,7 @@ async fn session_log_records_how_long_each_step_took() {
     assert_eq!(loaded.messages.len(), 4);
 }
 
-/// Thirty steps of only looking around get a nudge to act; a file change
-/// resets the count.
+/// A long investigation gets a nudge that respects read-only work.
 #[tokio::test]
 async fn long_investigation_without_changes_gets_a_nudge() {
     let dir = project();
@@ -717,7 +716,10 @@ async fn long_investigation_without_changes_gets_a_nudge() {
     let requests = model.requests();
     let at = |n: usize| serde_json::to_string(&requests[n]).unwrap();
     assert!(!at(29).contains("steps in a row without changing"), "no nudge before 30 steps");
-    assert!(at(30).contains("30 steps in a row without changing a file"), "nudged after 30");
+    let nudge = at(30);
+    assert!(nudge.contains("30 steps in a row without changing a file"), "nudged after 30");
+    assert!(nudge.contains("report your findings"));
+    assert!(!nudge.contains("make the change now"));
 }
 
 /// With lessons on, the first call that works after a failure carries a

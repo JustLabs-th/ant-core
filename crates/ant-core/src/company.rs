@@ -943,37 +943,21 @@ fn profile(all: &Map<String, Value>) -> Profile {
 
 /// What the agent is told about the person it works for.
 pub fn render_profile(p: &Profile) -> String {
-    let mut lines = Vec::new();
-    let mut add = |label: &str, v: &Option<String>| {
-        if let Some(v) = v {
-            lines.push(format!("- {label}: {v}"));
-        }
-    };
-    add("Name", &p.name);
-    add("Email", &p.email);
-    add("Username", &p.username);
-    add("Employee ID", &p.employee_id);
-    add("Department", &p.department);
-    add("Title", &p.title);
-    if !p.groups.is_empty() {
-        lines.push(format!("- Groups: {}", p.groups.join(", ")));
-    }
-    if !p.roles.is_empty() {
-        lines.push(format!("- Roles: {}", p.roles.join(", ")));
-    }
-    for (k, v) in &p.other {
-        if let Some(v) = v.as_str() {
-            lines.push(format!("- {k}: {v}"));
-        }
-    }
+    // Email stays: the agent uses it as the person's address (git author, "send as me").
+    let lines: Vec<_> = [("Name", &p.name), ("Email", &p.email), ("Department", &p.department), ("Title", &p.title)]
+        .into_iter()
+        .filter_map(|(label, value)| {
+            let value = value.as_deref()?.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!value.is_empty()).then(|| format!("- {label}: {value}"))
+        })
+        .collect();
     if lines.is_empty() {
         return String::new();
     }
     format!(
         "\n\n# Who you are working for\n\
-         The user signed in with the company's SSO. This is what the company's directory says about them; \
-         use it where it helps (an author or owner name, their team, what their groups can reach), \
-         but it grants no permissions by itself.\n{}",
+         These details come from the company's directory. Use them when relevant to the user's work. \
+         Permissions are checked separately.\n{}",
         lines.join("\n")
     )
 }
@@ -1062,8 +1046,10 @@ mod tests {
         assert_eq!(p.other.get("locale").and_then(Value::as_str), Some("th"));
         assert!(!p.other.contains_key("access_token") && !p.other.contains_key("exp") && !p.other.contains_key("sub"));
         let text = render_profile(&p);
-        assert!(text.contains("Somchai Jaidee") && text.contains("Department: Digital") && text.contains("developer"));
-        assert!(!text.contains("nope"));
+        assert!(text.contains("Somchai Jaidee") && text.contains("Email: s@corp") && text.contains("Department: Digital"));
+        for omitted in ["015298", "/digital/dev", "developer", "locale", "nope"] {
+            assert!(!text.contains(omitted), "{text}");
+        }
     }
 
     /// Live: ant's own requests through a running ant-queen.

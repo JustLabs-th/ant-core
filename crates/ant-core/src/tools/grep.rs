@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
-use std::io::Read as _;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use globset::GlobBuilder;
@@ -10,13 +10,14 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::search::{blocking, display_relative, search_root, walk_files};
-use super::{Tool, ToolContext, search_op, parse_input, schema_for, str_field, truncate_chars};
+use super::{MAX_TOOL_OUTPUT_CHARS, Tool, ToolContext, search_op, parse_input, schema_for, str_field, truncate_chars};
 use crate::error::ToolError;
 use crate::policy::Operation;
 
 const DEFAULT_MAX_RESULTS: usize = 200;
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_LINE_CHARS: usize = 300;
+const MAX_RESULT_CHARS: usize = MAX_TOOL_OUTPUT_CHARS - 128;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -117,20 +118,31 @@ impl Tool for Grep {
 
         blocking(move || {
             // A file root is searched directly; display paths relative to its folder.
-            let (files, base): (Vec<_>, _) = if root.is_file() {
-                let base = root.parent().map(Path::to_path_buf).unwrap_or_default();
-                (vec![root.clone()], base)
+            let (files, base): (Box<dyn Iterator<Item = PathBuf>>, &Path) = if root.is_file() {
+                (Box::new(std::iter::once(root.clone())), root.parent().unwrap_or(&root))
             } else {
-                (walk_files(&root).collect(), root.clone())
+                (Box::new(walk_files(&root)), &root)
             };
 
             let mut out = String::new();
             let mut lines_out = 0usize;
-            let mut files_matched = 0usize;
-            let mut truncated = false;
+            let mut remaining = MAX_RESULT_CHARS;
+            let mut truncation = None;
+            let mut push = |row: String| {
+                let chars = row.chars().count() + 1;
+                if lines_out >= limit || chars > remaining {
+                    truncation = Some(lines_out);
+                    return false;
+                }
+                remaining -= chars;
+                lines_out += 1;
+                out.push_str(&row);
+                out.push('\n');
+                true
+            };
 
-            for file in files {
-                let rel = display_relative(&file, &base);
+            'files: for file in files {
+                let rel = display_relative(&file, base);
                 if include.as_ref().is_some_and(|m| !m.is_match(&rel)) {
                     continue;
                 }
@@ -142,49 +154,36 @@ impl Tool for Grep {
                         continue;
                     }
                     count += 1;
-                    if mode == OutputMode::Content {
-                        if lines_out >= limit {
-                            truncated = true;
-                            break;
+                    match mode {
+                        OutputMode::Content => {
+                            if !push(format!("{rel}:{}:{}", n + 1, truncate_chars(line, MAX_LINE_CHARS))) {
+                                break 'files;
+                            }
                         }
-                        let _ = writeln!(out, "{rel}:{}:{}", n + 1, truncate_chars(line, MAX_LINE_CHARS));
-                        lines_out += 1;
-                    } else if mode == OutputMode::FilesWithMatches {
-                        break; // one match is enough
+                        OutputMode::FilesWithMatches => break,
+                        OutputMode::Count => {}
                     }
                 }
                 if count == 0 {
                     continue;
                 }
-                files_matched += 1;
-                match mode {
-                    OutputMode::Content => {}
-                    OutputMode::FilesWithMatches | OutputMode::Count => {
-                        if lines_out >= limit {
-                            truncated = true;
-                            break;
-                        }
-                        if mode == OutputMode::Count {
-                            let _ = writeln!(out, "{rel}:{count}");
-                        } else {
-                            let _ = writeln!(out, "{rel}");
-                        }
-                        lines_out += 1;
-                    }
-                }
-                if truncated {
+                let row = match mode {
+                    OutputMode::Content => continue,
+                    OutputMode::FilesWithMatches => rel,
+                    OutputMode::Count => format!("{rel}:{count}"),
+                };
+                if !push(row) {
                     break;
                 }
             }
 
-            if files_matched == 0 {
-                return Ok(format!("No matches for `{}`", regex.as_str()));
-            }
-            if truncated {
+            if let Some(shown) = truncation {
                 let _ = write!(
                     out,
-                    "\n(results truncated at {limit}; narrow the pattern, path or include glob)"
+                    "\n(results truncated at {shown}; narrow the pattern, path or include glob)"
                 );
+            } else if out.is_empty() {
+                return Ok(format!("No matches for `{}`", regex.as_str()));
             }
             Ok(out)
         })
@@ -195,12 +194,16 @@ impl Tool for Grep {
 /// Reads a file as UTF-8 text, skipping large, binary or non-UTF-8 files.
 fn read_text(path: &Path) -> Option<String> {
     let meta = path.metadata().ok()?;
-    if meta.len() > MAX_FILE_BYTES {
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return None;
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    std::fs::File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
-    if bytes.iter().take(8192).any(|&b| b == 0) {
+    read_text_capped(std::fs::File::open(path).ok()?, MAX_FILE_BYTES)
+}
+
+fn read_text_capped(reader: impl Read, limit: u64) -> Option<String> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit || bytes.iter().take(8192).any(|&b| b == 0) {
         return None;
     }
     String::from_utf8(bytes).ok()
@@ -223,6 +226,12 @@ mod tests {
 
     async fn grep(dir: &Path, input: Value) -> String {
         Grep.call(input, &ToolContext::new(dir)).await.unwrap()
+    }
+
+    #[test]
+    fn search_stops_reading_at_the_byte_limit() {
+        assert_eq!(read_text_capped(std::io::repeat(b'x'), 8), None);
+        assert_eq!(read_text_capped(&b"12345678"[..], 8).as_deref(), Some("12345678"));
     }
 
     #[tokio::test]
@@ -260,6 +269,20 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidInput { tool: "grep", .. }));
+    }
+
+    #[tokio::test]
+    async fn large_result_limit_still_respects_the_output_budget() {
+        let dir = tree();
+        let line = format!("match {}\n", "x".repeat(500));
+        std::fs::write(dir.path().join("large.txt"), line.repeat(200)).unwrap();
+        let out = grep(dir.path(), json!({
+            "pattern": "^match", "output_mode": "content", "max_results": usize::MAX
+        })).await;
+        assert!(out.chars().count() <= MAX_TOOL_OUTPUT_CHARS);
+        let rows = out.lines().filter(|line| line.starts_with("large.txt:")).count();
+        assert!((1..200).contains(&rows));
+        assert!(out.contains(&format!("results truncated at {rows}")));
     }
 
     #[tokio::test]

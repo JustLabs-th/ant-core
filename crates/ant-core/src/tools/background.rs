@@ -5,7 +5,7 @@
 //! when the [`Jobs`] table is dropped (the agent or app goes away), so
 //! nothing outlives the session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,7 +23,9 @@ use crate::error::ToolError;
 use crate::policy::Operation;
 
 /// Running jobs at once; more is almost always a mistake (a loop).
-pub(crate) const MAX_JOBS: usize = 8;
+const MAX_JOBS: usize = 8;
+/// Keep recent results available without growing the session's job table forever.
+const MAX_COMPLETED_JOBS: usize = 16;
 /// Output kept per job; older output is dropped first.
 const MAX_BUFFER: usize = 200_000;
 /// Output returned by one `shell_output` call.
@@ -57,8 +59,8 @@ struct Job {
     command: String,
     started: Instant,
     buffer: Arc<Mutex<Buffer>>,
-    /// Never read: it kills the process tree when the job is dropped.
-    _guard: KillTreeOnDrop,
+    /// Kills the process tree if the job is dropped while it is still running.
+    guard: KillTreeOnDrop,
 }
 
 /// The background jobs of one agent.
@@ -71,6 +73,7 @@ pub struct Jobs {
 struct JobTable {
     next_id: u32,
     jobs: BTreeMap<String, Job>,
+    completed: VecDeque<String>,
 }
 
 impl std::fmt::Debug for Jobs {
@@ -89,11 +92,11 @@ impl Jobs {
         table.jobs.values().filter(|j| lock(&j.buffer).status.is_none()).count()
     }
 
-    /// Takes ownership of a spawned child and starts collecting its output.
-    pub(crate) fn add(
-        &self,
+    /// Check capacity and spawn under the same lock so a rejected command never runs.
+    pub(crate) fn spawn(
+        self: &Arc<Self>,
         command: &str,
-        mut child: tokio::process::Child,
+        spawn_child: impl FnOnce() -> Result<tokio::process::Child, ToolError>,
     ) -> Result<String, ToolError> {
         let mut table = lock(&self.inner);
         if Self::running_count(&table) >= MAX_JOBS {
@@ -101,31 +104,66 @@ impl Jobs {
                 "{MAX_JOBS} background commands are already running; stop one with shell_kill first"
             )));
         }
+        let mut child = spawn_child()?;
         table.next_id += 1;
         let id = format!("bg{}", table.next_id);
         let guard = KillTreeOnDrop::new(child.id());
         let buffer = Arc::new(Mutex::new(Buffer::default()));
         let (out, err) = (child.stdout.take(), child.stderr.take());
         let b = buffer.clone();
+        let jobs = Arc::downgrade(self);
+        let completed_id = id.clone();
         tokio::spawn(async move {
             tokio::join!(pump(out, &b), pump(err, &b));
             let status = child.wait().await.map_err(|e| e.to_string());
-            lock(&b).status = Some(status);
+            if let Some(jobs) = jobs.upgrade() {
+                jobs.finish(completed_id, status);
+            }
         });
         table.jobs.insert(
             id.clone(),
-            Job { command: command.to_owned(), started: Instant::now(), buffer, _guard: guard },
+            Job { command: command.to_owned(), started: Instant::now(), buffer, guard },
         );
         Ok(id)
     }
 
-    fn read(&self, id: &str) -> Result<String, ToolError> {
+    fn finish(&self, id: String, status: Result<ExitStatus, String>) {
+        let mut table = lock(&self.inner);
+        let Some(job) = table.jobs.get_mut(&id) else { return };
+        if status.is_ok() {
+            job.guard.disarm(); // The child was reaped. Its PID can now be reused.
+        }
+        lock(&job.buffer).status = Some(status);
+        table.completed.push_back(id);
+        let evicted = if table.completed.len() > MAX_COMPLETED_JOBS {
+            table.completed.pop_front().and_then(|old| table.jobs.remove(&old))
+        } else {
+            None
+        };
+        drop(table);
+        drop(evicted);
+    }
+
+    /// Check the wait condition and consume output under the same lock.
+    fn read_if_ready(
+        &self,
+        id: &str,
+        until: Option<&str>,
+        wait: Duration,
+        deadline: Instant,
+    ) -> Result<Option<String>, ToolError> {
         let table = lock(&self.inner);
         let job = table.jobs.get(id).ok_or_else(|| unknown(id, &table))?;
         let mut buf = lock(&job.buffer);
         let start = buf.read_to.saturating_sub(buf.dropped);
         let skipped = buf.dropped.saturating_sub(buf.read_to);
-        let new = buf.text[start.min(buf.text.len())..].to_owned();
+        let new = &buf.text[start.min(buf.text.len())..];
+        let matched = until.is_some_and(|text| new.contains(text));
+        let ready = until.map_or_else(|| !new.trim().is_empty(), |_| matched);
+        if !ready && buf.status.is_none() && Instant::now() < deadline {
+            return Ok(None);
+        }
+        let new = new.to_owned();
         buf.read_to = buf.dropped + buf.text.len();
 
         let mut out = format!(
@@ -143,44 +181,34 @@ impl Jobs {
             out.push_str(&truncate_output(new.trim_end(), MAX_READ_CHARS));
             out.push('\n');
         }
-        Ok(out)
-    }
-
-    /// Whether `id` has output not yet returned (containing `until`, if given) or has ended.
-    fn ready(&self, id: &str, until: Option<&str>) -> Result<bool, ToolError> {
-        let table = lock(&self.inner);
-        let job = table.jobs.get(id).ok_or_else(|| unknown(id, &table))?;
-        let buf = lock(&job.buffer);
-        if buf.status.is_some() {
-            return Ok(true);
+        if let Some(text) = until.filter(|_| !wait.is_zero()) {
+            if matched {
+                let _ = writeln!(out, "(matched `{text}` in command output)");
+            } else if buf.status.is_some() {
+                let _ = writeln!(out, "(command ended without matching `{text}`)");
+            } else {
+                let _ = writeln!(out, "(`{text}` did not appear within {}s)", wait.as_secs());
+            }
         }
-        let start = buf.read_to.saturating_sub(buf.dropped).min(buf.text.len());
-        let new = &buf.text[start..];
-        Ok(match until {
-            Some(text) => new.contains(text),
-            None => !new.trim().is_empty(),
-        })
+        Ok(Some(out))
     }
 
-    /// Reads after waiting up to `wait` for new output (or for `until` to appear, or the command to end).
+    /// Reads when output is ready, the job ends, or the wait expires.
     async fn read_waiting(&self, id: &str, wait: Duration, until: Option<&str>) -> Result<String, ToolError> {
         let deadline = Instant::now() + wait;
-        while !self.ready(id, until)? && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+        loop {
+            if let Some(out) = self.read_if_ready(id, until, wait, deadline)? {
+                return Ok(out);
+            }
+            tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(250)).into()).await;
         }
-        let mut out = self.read(id)?;
-        if let Some(text) = until
-            && !out.contains(text)
-            && !wait.is_zero()
-        {
-            let _ = writeln!(out, "(`{text}` did not appear within {}s)", wait.as_secs());
-        }
-        Ok(out)
     }
 
     fn kill(&self, id: &str) -> Result<String, ToolError> {
         let mut table = lock(&self.inner);
         let job = table.jobs.remove(id).ok_or_else(|| unknown(id, &table))?;
+        table.completed.retain(|completed_id| completed_id != id);
+        drop(table);
         let was = status_text(lock(&job.buffer).status.as_ref());
         drop(job); // kills the tree
         Ok(format!("{id} stopped (it was {was})"))
@@ -302,9 +330,6 @@ impl Tool for ShellOutput {
     fn operations(&self, _input: &Value, _ctx: &ToolContext) -> Vec<Operation> {
         Vec::new() // reads output of a command that was already approved
     }
-    fn is_read_only(&self) -> bool {
-        true
-    }
     fn summarize(&self, input: &Value) -> String {
         str_field(input, "id").to_owned()
     }
@@ -355,6 +380,75 @@ impl Tool for ShellKill {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_rejects_before_starting_and_spawn_errors_leave_capacity() {
+        let jobs = Arc::new(Jobs::default());
+        let fail = || Err(ToolError::Failed("spawn failed".into()));
+        for _ in 0..MAX_JOBS {
+            assert!(jobs.spawn("failure", fail).unwrap_err().to_string().contains("spawn failed"));
+        }
+        let mut table = lock(&jobs.inner);
+        for n in 1..=MAX_JOBS {
+            insert_job(&mut table, &format!("bg{n}"));
+        }
+        drop(table);
+        let error = jobs.spawn("rejected", || panic!("rejected command was started")).unwrap_err();
+        assert!(error.to_string().contains("already running"));
+    }
+
+    #[test]
+    fn completed_job_retention_evicts_the_oldest_completion() {
+        let jobs = Jobs::default();
+        insert_job(&mut lock(&jobs.inner), "running");
+        for n in (1..=MAX_COMPLETED_JOBS + 1).rev() {
+            let id = format!("bg{n}");
+            insert_job(&mut lock(&jobs.inner), &id);
+            jobs.finish(id, Err("test exit".into()));
+        }
+        let table = lock(&jobs.inner);
+        assert_eq!(table.completed.len(), MAX_COMPLETED_JOBS);
+        assert!(!table.jobs.contains_key(&format!("bg{}", MAX_COMPLETED_JOBS + 1)));
+        assert!(table.jobs.contains_key("bg1"));
+        assert!(table.jobs.contains_key("running"));
+    }
+
+    fn insert_job(table: &mut JobTable, id: &str) {
+        table.jobs.insert(id.to_owned(), Job {
+            command: String::new(),
+            started: Instant::now(),
+            buffer: Arc::default(),
+            guard: KillTreeOnDrop::new(None),
+        });
+    }
+
+    #[tokio::test]
+    async fn wait_reports_a_match_even_if_the_matching_output_is_truncated() {
+        let jobs = Jobs::default();
+        let id = "bg1";
+        let wait = Duration::from_secs(1);
+        {
+            let mut table = lock(&jobs.inner);
+            insert_job(&mut table, id);
+            let mut buffer = lock(&table.jobs[id].buffer);
+            buffer.push(&format!("{}Ready{}", "a".repeat(MAX_READ_CHARS), "z".repeat(MAX_READ_CHARS)));
+        }
+        let out = jobs.read_waiting(id, wait, Some("Ready")).await.unwrap();
+        assert!(out.contains("matched `Ready` in command output"), "{out}");
+        assert!(!out.contains("did not appear"), "{out}");
+        assert!(jobs.read_waiting(id, Duration::ZERO, None).await.unwrap().contains("no new output"));
+    }
+
+    #[tokio::test]
+    async fn wait_does_not_match_the_job_header_and_is_ordered_by_the_agent() {
+        let jobs = Arc::new(Jobs::default());
+        insert_job(&mut lock(&jobs.inner), "bg1");
+        jobs.finish("bg1".into(), Err("ended".into()));
+        let shell_output = ShellOutput::new(jobs.clone());
+        assert!(!shell_output.is_read_only());
+        let out = jobs.read_waiting("bg1", Duration::from_secs(1), Some("bg1")).await.unwrap();
+        assert!(out.contains("command ended without matching `bg1`"), "{out}");
+    }
 
     #[test]
     fn buffer_keeps_the_tail() {

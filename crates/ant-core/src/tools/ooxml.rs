@@ -82,28 +82,31 @@ impl Package {
     pub(crate) fn write(&self, path: &Path) -> Result<(), String> {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir).map_err(|e| format!("could not create `{}`: {e}", dir.display()))?;
-        let file_name = path.file_name().map_or_else(|| "document".into(), |n| n.to_string_lossy().into_owned());
-        let tmp = dir.join(format!(".{file_name}.ant-tmp"));
-        let result = self.write_to(&tmp).and_then(|()| {
-            std::fs::rename(&tmp, path).map_err(|e| {
-                format!("could not replace `{}`: {e} (is it open in another program?)", path.display())
-            })
-        });
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".ant-office-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Match the previous File::create mode, including the process umask.
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
-        result
+        let mut tmp = builder.tempfile_in(dir)
+            .map_err(|e| format!("could not create a temporary file in `{}`: {e}", dir.display()))?;
+        self.write_to(tmp.as_file_mut())?;
+        tmp.persist(path).map_err(|e| {
+            format!("could not replace `{}`: {} (is it open in another program?)", path.display(), e.error)
+        })?;
+        Ok(())
     }
 
-    fn write_to(&self, tmp: &Path) -> Result<(), String> {
-        let file = std::fs::File::create(tmp).map_err(|e| format!("could not write `{}`: {e}", tmp.display()))?;
+    fn write_to(&self, file: &mut std::fs::File) -> Result<(), String> {
         let mut zip = zip::ZipWriter::new(file);
         let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for (name, data) in &self.parts {
             zip.start_file(name.as_str(), options).map_err(|e| format!("could not write part `{name}`: {e}"))?;
             zip.write_all(data).map_err(|e| format!("could not write part `{name}`: {e}"))?;
         }
-        let mut file = zip.finish().map_err(|e| format!("could not finish the file: {e}"))?;
+        let file = zip.finish().map_err(|e| format!("could not finish the file: {e}"))?;
         file.flush().map_err(|e| format!("could not finish the file: {e}"))?;
         Ok(())
     }
@@ -141,7 +144,33 @@ mod tests {
         let back = Package::read(&p).unwrap();
         assert_eq!(back.names().collect::<Vec<_>>(), ["b.xml", "a/c.xml"]);
         assert_eq!(back.get_str("a/c.xml").unwrap(), "<c/>");
-        assert!(!dir.path().join(".a.zip.ant-tmp").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_package_write_preserves_the_existing_file_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.docx");
+        Package::new(vec![("word/document.xml".into(), b"original".to_vec())]).write(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let broken = Package::new(vec![
+            ("word/document.xml".into(), b"first".to_vec()),
+            ("word/document.xml".into(), b"duplicate".to_vec()),
+        ]);
+        assert!(broken.write(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(Package::read(&path).unwrap().get_str("word/document.xml").as_deref(), Some("original"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn package_write_leaves_other_staging_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join(".existing.xlsx.ant-tmp");
+        std::fs::write(&other, "another writer").unwrap();
+        Package::new(vec![("xl/workbook.xml".into(), b"workbook".to_vec())])
+            .write(&dir.path().join("existing.xlsx")).unwrap();
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "another writer");
     }
 
     #[test]

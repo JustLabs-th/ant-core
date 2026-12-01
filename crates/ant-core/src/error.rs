@@ -159,6 +159,9 @@ pub enum AgentError {
     #[error("stopped after {limit} steps without finishing")]
     MaxStepsExceeded { limit: usize },
 
+    #[error("the model requested a tool during conversation compaction; the summary was discarded")]
+    CompactionToolCall,
+
     #[error("the turn was cancelled")]
     Cancelled,
 
@@ -176,14 +179,14 @@ impl AgentError {
             Self::RepeatedToolFailure { .. } => {
                 Some("the model got stuck; rephrase the request or give it more specific guidance")
             }
-            Self::Cancelled => None,
+            Self::Cancelled | Self::CompactionToolCall => None,
         }
     }
 
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::Llm(e) => e.request_id(),
-            Self::MaxStepsExceeded { .. } | Self::Cancelled | Self::RepeatedToolFailure { .. } => None,
+            Self::MaxStepsExceeded { .. } | Self::Cancelled | Self::CompactionToolCall | Self::RepeatedToolFailure { .. } => None,
         }
     }
 }

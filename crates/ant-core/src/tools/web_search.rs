@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::html::{decode_entities, to_text};
-use super::{Tool, ToolContext, parse_input, schema_for, str_field, truncate_chars};
+use super::{Tool, ToolContext, parse_input, read_http_body, schema_for, str_field, truncate_chars};
 use crate::error::ToolError;
 use crate::policy::Operation;
 
@@ -16,6 +16,7 @@ const BRAVE_HOST: &str = "api.search.brave.com";
 const TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_COUNT: u32 = 8;
 const MAX_COUNT: u32 = 20;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct Input {
@@ -136,16 +137,20 @@ impl Tool for WebSearch {
             };
             return Err(ToolError::Failed(format!("search failed with HTTP {status}{hint}")));
         }
-        let body: BraveResponse = resp
-            .json()
+        let (bytes, truncated) = read_http_body(resp, MAX_RESPONSE_BYTES)
             .await
+            .map_err(|e| ToolError::Failed(format!("could not read the search results: {e}")))?;
+        if truncated {
+            return Err(ToolError::Failed("search response exceeded the 1 MiB limit".to_owned()));
+        }
+        let body: BraveResponse = serde_json::from_slice(&bytes)
             .map_err(|e| ToolError::Failed(format!("could not read the search results: {e}")))?;
         let results = body.web.map(|w| w.results).unwrap_or_default();
         if results.is_empty() {
             return Ok(format!("No results for \"{query}\"."));
         }
         let mut out = format!("Results for \"{query}\":\n");
-        for (i, r) in results.iter().enumerate() {
+        for (i, r) in results.iter().take(count as usize).enumerate() {
             out.push_str(&format!("\n{}. {}\n   {}\n", i + 1, plain(&r.title), r.url));
             let snippet = plain(&r.description);
             if !snippet.is_empty() {
@@ -162,7 +167,8 @@ mod tests {
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn serve(status: &'static str, body: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+    async fn serve(status: &'static str, body: impl AsRef<str> + Send + 'static) -> (String, tokio::task::JoinHandle<String>) {
+        let body = body.as_ref().to_owned();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -193,6 +199,27 @@ mod tests {
         assert!(request.contains("x-subscription-token: test-key"));
         assert!(request.contains("q=rust+serde") && request.contains("count=3"), "{request}");
         assert!(!format!("{tool:?}").contains("test-key"));
+    }
+
+    #[tokio::test]
+    async fn returns_only_the_requested_results() {
+        let (url, request) = serve("200 OK",
+            r#"{"web":{"results":[{"title":"first","url":"https://one.test"},{"title":"second","url":"https://two.test"}]}}"#
+        ).await;
+        let out = WebSearch::brave("test").with_endpoint(url)
+            .call(json!({"query": "docs", "count": 1}), &ToolContext::new(".")).await.unwrap();
+        assert!(out.contains("https://one.test") && !out.contains("https://two.test"));
+        request.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_an_oversized_response_before_parsing() {
+        let body = format!(r#"{{"padding":"{}"}}"#, "x".repeat(MAX_RESPONSE_BYTES));
+        let (url, request) = serve("200 OK", body).await;
+        let err = WebSearch::brave("test").with_endpoint(url)
+            .call(json!({"query": "docs"}), &ToolContext::new(".")).await.unwrap_err();
+        assert!(err.to_string().contains("exceeded the 1 MiB limit"), "{err}");
+        request.await.unwrap();
     }
 
     #[tokio::test]

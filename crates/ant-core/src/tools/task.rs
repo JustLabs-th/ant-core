@@ -16,6 +16,7 @@ use super::{
     truncate_chars,
 };
 use crate::agent::{Agent, AgentConfig};
+use crate::context::ContextLimits;
 use crate::error::{ToolError, error_chain};
 use crate::event::AgentEvent;
 use crate::llm::ModelClient;
@@ -58,6 +59,7 @@ pub(crate) struct SubagentSpec {
     pub permissions: Arc<dyn PermissionHandler>,
     pub model: String,
     pub max_tokens: u32,
+    pub context: ContextLimits,
     pub system_prompt: String,
     pub rules: PermissionRules,
     pub auto_approve: bool,
@@ -193,7 +195,14 @@ impl Tool for Task {
             })?),
         };
         let model = def.and_then(|d| d.model.clone()).unwrap_or_else(|| spec.model.clone());
+        let mut context = spec.context;
+        if model != spec.model {
+            context.window = crate::company::model_info(&model).context_window
+                .filter(|window| *window > 0)
+                .unwrap_or(context.window);
+        }
         let mut config = AgentConfig::new(model, &ctx.cwd);
+        config.context = context;
         config.system_prompt = match def {
             Some(d) => format!(
                 "{}{SUBAGENT_PROMPT}\n\n# Your role: {}\n{}",
@@ -212,12 +221,13 @@ impl Tool for Task {
             None => Self::registry(input.allow_edits),
         };
         tools.retain_permitted(&spec.tool_filter);
-        let mut agent = Agent::new(
+        let mut agent = Agent::new_with_question_access(
             spec.client.clone(),
             tools,
             spec.permissions.clone(),
             ctx.with_fresh_reads(),
             config,
+            false,
         );
         agent.set_permission_rules(spec.rules.clone());
         agent.set_auto_approve(spec.auto_approve);
@@ -258,11 +268,11 @@ impl Tool for Task {
             count(&e);
             ctx.forward(e);
         }
-        let outcome = result.map_err(|e| ToolError::Failed(format!("the subagent failed: {}", error_chain(&e))))?;
         spec.usage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .add(&agent.total_usage());
+        let outcome = result.map_err(|e| ToolError::Failed(format!("the subagent failed: {}", error_chain(&e))))?;
         let report = agent.last_reply().unwrap_or_default();
         tracing::info!(task = %input.description, steps = outcome.steps, calls, "subagent finished");
 

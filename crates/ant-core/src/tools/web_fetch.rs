@@ -1,14 +1,13 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use reqwest::Url;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::html;
-use super::{Tool, ToolContext, parse_input, schema_for, str_field, truncate_chars};
+use super::{Tool, ToolContext, parse_input, read_http_body, schema_for, str_field, truncate_chars};
 use crate::error::ToolError;
 use crate::policy::Operation;
 
@@ -133,18 +132,9 @@ impl Tool for WebFetch {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let mut bytes = Vec::new();
-        let mut truncated_download = false;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ToolError::Failed(format!("download from {url} failed: {e}")))?;
-            bytes.extend_from_slice(&chunk);
-            if bytes.len() >= MAX_BYTES {
-                bytes.truncate(MAX_BYTES);
-                truncated_download = true;
-                break;
-            }
-        }
+        let (bytes, truncated_download) = read_http_body(resp, MAX_BYTES)
+            .await
+            .map_err(|e| ToolError::Failed(format!("download from {url} failed: {e}")))?;
 
         let is_html = content_type.contains("html")
             || (content_type.is_empty() && bytes.iter().take(512).any(|&b| b == b'<'));
@@ -179,15 +169,15 @@ impl Tool for WebFetch {
         }
         if input.start_char >= total && total > 0 {
             out.push_str(&format!("\n(start_char {} is past the end; the text has {total} characters)\n", input.start_char));
-            return Ok(out);
-        }
-        out.push('\n');
-        out.push_str(if part.trim().is_empty() { "(the page has no readable text)" } else { &part });
-        if end < total {
-            out.push_str(&format!(
-                "\n\n[showing characters {}..{end} of {total}; call again with start_char: {end} for more]",
-                input.start_char
-            ));
+        } else {
+            out.push('\n');
+            out.push_str(if part.trim().is_empty() { "(the page has no readable text)" } else { &part });
+            if end < total {
+                out.push_str(&format!(
+                    "\n\n[showing characters {}..{end} of {total}; call again with start_char: {end} for more]",
+                    input.start_char
+                ));
+            }
         }
         if !status.is_success() {
             return Err(ToolError::Failed(out));
@@ -212,7 +202,7 @@ mod tests {
     }
 
     /// A tiny one-shot HTTP server on localhost.
-    async fn serve(response: &'static str) -> String {
+    async fn serve(response: impl AsRef<[u8]> + Send + 'static) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -220,7 +210,7 @@ mod tests {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf = [0u8; 2048];
                 let _ = sock.read(&mut buf).await;
-                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.write_all(response.as_ref()).await;
             }
         });
         format!("http://{addr}/page")
@@ -245,6 +235,26 @@ mod tests {
         .await;
         let out = WebFetch.call(json!({"url": url}), &ToolContext::new(".")).await.unwrap();
         assert!(out.contains("redirects to https://elsewhere.example/x"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn an_out_of_range_offset_does_not_hide_http_failure() {
+        let url = serve("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\nmissing").await;
+        let err = WebFetch.call(json!({"url": url, "start_char": 100}), &ToolContext::new(".")).await.unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("404") && message.contains("past the end"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn only_bytes_beyond_the_download_cap_mark_it_truncated() {
+        for (length, truncated) in [(MAX_BYTES, false), (MAX_BYTES + 1, true)] {
+            let url = serve(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {length}\r\n\r\n{}",
+                "x".repeat(length)
+            )).await;
+            let out = WebFetch.call(json!({"url": url, "max_chars": 1}), &ToolContext::new(".")).await.unwrap();
+            assert_eq!(out.contains("only the first 5 MB"), truncated, "{out}");
+        }
     }
 
     #[tokio::test]

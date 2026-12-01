@@ -44,6 +44,13 @@ pub struct Deferred {
     state: Mutex<State>,
 }
 
+#[derive(Default)]
+struct SearchResult {
+    tools: Vec<(String, String, bool)>,
+    ambiguous: Vec<(String, Vec<String>)>,
+    truncated: bool,
+}
+
 impl Deferred {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -107,22 +114,31 @@ impl Deferred {
         s
     }
 
-    fn search(&self, query: &str, max: usize) -> Vec<(String, String, bool)> {
+    fn search(&self, query: &str, max: usize) -> SearchResult {
         let mut state = self.state();
+        let mut result = SearchResult::default();
         let picked: Vec<ToolSpec> = match query.trim().strip_prefix("select:") {
-            Some(list) => list
-                .split(',')
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-                .filter_map(|n| {
-                    state
-                        .catalog
-                        .iter()
-                        .find(|s| s.name == n)
-                        .or_else(|| state.catalog.iter().find(|s| s.name.ends_with(&format!("__{n}"))))
-                        .cloned()
-                })
-                .collect(),
+            Some(list) => {
+                let mut aliases = BTreeSet::new();
+                list.split(',').map(str::trim).filter(|n| !n.is_empty() && aliases.insert(*n))
+                    .filter_map(|name| {
+                        if let Some(spec) = state.catalog.iter().find(|s| s.name == name) {
+                            return Some(spec.clone());
+                        }
+
+                        let suffix = format!("__{name}");
+                        let mut matches = state.catalog.iter().filter(|s| s.name.ends_with(&suffix));
+                        let first = matches.next()?;
+                        if let Some(second) = matches.next() {
+                            let names = std::iter::once(first).chain(std::iter::once(second)).chain(matches)
+                                .map(|spec| spec.name.clone()).collect();
+                            result.ambiguous.push((name.to_owned(), names));
+                            return None;
+                        }
+                        Some(first.clone())
+                    })
+                    .collect()
+            }
             None => {
                 let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
                 let mut scored: Vec<(usize, &ToolSpec)> = state
@@ -141,22 +157,25 @@ impl Deferred {
                     .collect();
                 // Highest score first; the catalog's name order breaks ties.
                 scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-                scored.into_iter().take(max).map(|(_, s)| s.clone()).collect()
+                scored.into_iter().map(|(_, s)| s.clone()).collect()
             }
         };
         let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
         for spec in picked {
             if !seen.insert(spec.name.clone()) {
                 continue;
+            }
+            if result.tools.len() == max {
+                result.truncated = true;
+                break;
             }
             let fresh = !state.loaded.contains(&spec.name);
             if fresh {
                 state.loaded.push(spec.name.clone());
             }
-            out.push((spec.name, first_line(&spec.description), fresh));
+            result.tools.push((spec.name, first_line(&spec.description), fresh));
         }
-        out
+        result
     }
 }
 
@@ -176,7 +195,7 @@ fn first_line(s: &str) -> String {
 struct Input {
     /// `select:<name>` or `select:<a>,<b>` for exact tool names, or keywords to search names and descriptions.
     query: String,
-    /// Most tools to load for a keyword search (default 5, at most 20).
+    /// Maximum number of distinct tools to return (default 5, at most 20).
     max_results: Option<usize>,
 }
 
@@ -215,17 +234,31 @@ impl Tool for ToolSearch {
         let input: Input = parse_input(self.name(), input)?;
         let max = input.max_results.unwrap_or(DEFAULT_RESULTS).clamp(1, MAX_RESULTS);
         let found = self.0.search(&input.query, max);
-        if found.is_empty() {
+        if found.tools.is_empty() && found.ambiguous.is_empty() {
             return Ok(format!(
                 "No tool matched `{}`. Use a name from \"Tools you must load before use\" with `select:`, \
                  or other keywords.",
                 input.query
             ));
         }
-        let mut out = String::from("These tools can be called from your next step:\n");
-        for (name, description, fresh) in found {
-            let note = if fresh { "" } else { " (already loaded)" };
-            out.push_str(&format!("- {name}{note}: {description}\n"));
+        let mut out = String::new();
+        if !found.tools.is_empty() {
+            out.push_str("These tools can be called from your next step:\n");
+            for (name, description, fresh) in found.tools {
+                let note = if fresh { "" } else { " (already loaded)" };
+                out.push_str(&format!("- {name}{note}: {description}\n"));
+            }
+        }
+        for (name, candidates) in found.ambiguous {
+            out.push_str(&format!(
+                "Short name {name:?} matches multiple tools. Use select: with a full name: {}.\n",
+                candidates.join(", ")
+            ));
+        }
+        if found.truncated {
+            out.push_str(&format!(
+                "Showing at most {max} distinct tools. Narrow the query or select the remaining names separately.\n"
+            ));
         }
         Ok(out)
     }
@@ -297,6 +330,39 @@ mod tests {
         assert!(out.contains("mcp__q__coolify__list_servers") && !out.contains("email"), "{out}");
         let none = ToolSearch(d).call(json!({"query": "kubernetes"}), &ToolContext::new(".")).await.unwrap();
         assert!(none.starts_with("No tool matched"));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_short_names_do_not_load_a_tool() {
+        let deferred = Arc::new(Deferred::default());
+        let specs = vec![spec("mcp__one__search", "one", 1000), spec("mcp__two__search", "two", 1000)];
+        deferred.request_specs(specs.clone(), 1000);
+        let tool = ToolSearch(deferred.clone());
+        let ctx = ToolContext::new(".");
+        let out = tool.call(serde_json::json!({"query": "select:search"}), &ctx).await.unwrap();
+        assert!(out.contains("matches multiple tools"));
+        assert!(out.contains("mcp__one__search") && out.contains("mcp__two__search"));
+        assert!(deferred.request_specs(specs.clone(), 1000).is_empty());
+
+        tool.call(serde_json::json!({"query": "select:mcp__two__search"}), &ctx).await.unwrap();
+        assert_eq!(names(&deferred.request_specs(specs, 1000)), ["mcp__two__search"]);
+    }
+
+    #[tokio::test]
+    async fn explicit_selection_applies_the_cap_after_deduplication() {
+        let deferred = Arc::new(Deferred::default());
+        let specs: Vec<_> = (0..22).map(|n| spec(&format!("mcp__srv__tool{n:02}"), "test", 1000)).collect();
+        let mut selected = vec!["tool00".to_owned(), "mcp__srv__tool00".to_owned()];
+        selected.extend(specs.iter().skip(1).map(|spec| spec.name.clone()));
+        deferred.request_specs(specs.clone(), 1000);
+        let out = ToolSearch(deferred.clone()).call(
+            serde_json::json!({"query": format!("select:{}", selected.join(",")), "max_results": 100}),
+            &ToolContext::new("."),
+        ).await.unwrap();
+        assert!(out.contains("at most 20 distinct tools"));
+        let loaded = deferred.request_specs(specs, 1000);
+        assert_eq!(loaded.len(), 20);
+        assert_eq!(loaded[19].name, "mcp__srv__tool19");
     }
 
     #[test]

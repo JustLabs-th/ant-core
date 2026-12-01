@@ -89,12 +89,20 @@ impl Lessons {
 
 /// The lessons in a file, one per list item. A missing file has none.
 pub fn read(path: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
-    text.lines()
+    read_for_update(path).unwrap_or_default()
+}
+
+fn read_for_update(path: &Path) -> Result<Vec<String>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    Ok(text.lines()
         .filter_map(|l| l.trim().strip_prefix("- "))
         .map(|l| l.trim().to_owned())
         .filter(|l| !l.is_empty())
-        .collect()
+        .collect())
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -123,7 +131,7 @@ pub fn validate(lesson: &str) -> Result<String, String> {
 /// Adds a lesson at the end, keeping at most [`MAX_LESSONS`].
 pub fn add(path: &Path, lesson: &str) -> Result<Added, String> {
     let lesson = validate(lesson)?;
-    let mut items = read(path);
+    let mut items = read_for_update(path)?;
     if items.iter().any(|l| same(l, &lesson)) {
         return Ok(Added::AlreadyKnown);
     }
@@ -135,7 +143,7 @@ pub fn add(path: &Path, lesson: &str) -> Result<Added, String> {
 
 /// Removes the lesson with this text. False if it was not there.
 pub fn remove(path: &Path, lesson: &str) -> Result<bool, String> {
-    let items = read(path);
+    let items = read_for_update(path)?;
     let kept: Vec<String> = items.iter().filter(|l| !same(l, lesson)).cloned().collect();
     if kept.len() == items.len() {
         return Ok(false);
@@ -147,7 +155,7 @@ pub fn remove(path: &Path, lesson: &str) -> Result<bool, String> {
 /// Rewrites one lesson in place. Errors if `old` is not there or `new` is not a valid lesson.
 pub fn replace(path: &Path, old: &str, new: &str) -> Result<(), String> {
     let new = validate(new)?;
-    let mut items = read(path);
+    let mut items = read_for_update(path)?;
     let at = items.iter().position(|l| same(l, old)).ok_or("that lesson is no longer in the file")?;
     if items.iter().enumerate().any(|(i, l)| i != at && same(l, &new)) {
         return Err("the same lesson is already saved".into());
@@ -176,6 +184,19 @@ pub fn is_lessons_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updates_refuse_to_overwrite_unreadable_lesson_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lessons.md");
+        let contents = [0xff, 0xfe];
+        std::fs::write(&path, contents).unwrap();
+
+        assert!(add(&path, "Use the local tool.").unwrap_err().contains("could not read"));
+        assert!(remove(&path, "Use the local tool.").is_err());
+        assert!(replace(&path, "old", "new").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), contents);
+    }
 
     #[test]
     fn add_dedupes_caps_and_removes() {

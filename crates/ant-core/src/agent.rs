@@ -32,11 +32,9 @@ use tokio_util::sync::CancellationToken;
 use crate::project::{ContextFile, render_context};
 use crate::session::{SessionWriter, Timing};
 use crate::skills::{SkillLibrary, render_skills};
-use crate::tools::{CreateSkill, LoadSkill, SHELL_NAME, Tool, ToolContext, ToolFilter, ToolRegistry, truncate_chars, truncate_output};
+use crate::tools::{CreateSkill, LoadSkill, MAX_TOOL_OUTPUT_CHARS, SHELL_NAME, Tool, ToolContext, ToolFilter, ToolRegistry, truncate_chars, truncate_output};
 use crate::types::{ContentBlock, Message, Role, StopReason, ToolSpec, Usage, push_merged};
 
-/// Tool output sent back to the model is capped to protect the context window.
-const MAX_TOOL_OUTPUT_CHARS: usize = 30_000;
 const PREVIEW_CHARS: usize = 160;
 /// Model requests one message may take; settings.json `max_steps` overrides it.
 pub const DEFAULT_MAX_STEPS: usize = 200;
@@ -84,39 +82,25 @@ pub fn default_system_prompt(cwd: &Path) -> String {
          Environment:\n\
          - Working directory: {cwd}\n\
          - Operating system: {os}\n\
-         - The shell tool runs {shell}\n\
          \n\
          Guidelines:\n\
-         - Use glob to find files by name and grep to search contents; prefer them over the shell.\n\
-         - For tasks with 3 or more steps, plan with todo_write and keep it updated as you go.\n\
-         - Read a file before editing it. Use edit_file for one change, multi_edit for several \
-           changes to one file, and write_file for new files or full rewrites.\n\
-         - Independent read-only calls (read_file, grep, glob) in one reply run in parallel; \
-           batch them when you need several.\n\
-         - Start dev servers and watchers with shell run_in_background, check them with \
-           shell_output, and stop them with shell_kill when done.\n\
-         - Use web_fetch to read documentation or pages the user links (and web_search, when \
-           available, to find them).\n\
-         - For broad searches or investigations across many files, hand the work to a subagent \
-           with task so the details stay out of this conversation.\n\
-         - When you are blocked on a decision that is the user's to make, ask with ask_user (if \
-           available) instead of guessing.\n\
+         - Read a file before editing it.\n\
+         - Batch independent read-only tool calls when you need several.\n\
          - Keep changes focused on what the user asked for.\n\
          - After changing code, verify it (build, run tests) when practical.\n\
          - If a tool call fails, read the error, fix the cause, and try again rather than repeating \
            the same call.\n\
          - Before your first tool call in a turn, say in one short sentence what you are about to \
            do. Do not start working silently.\n\
-         - During multi-step work, post a one-line status update after each meaningful stage (what \
-           you found or finished, and what you do next) instead of chaining many tool calls with \
-           no text.\n\
+         - During multi-step work, post a brief update at meaningful stages, then take the next\n\
+           authorized step in the same turn. Finish the requested work and practical verification\n\
+           before ending unless a decision, permission, or dependency blocks further work.\n\
          - End every turn with a short summary: what you did, what you changed, and anything you \
            could not do or verify.\n\
          - Keep replies short and concrete, but never skip the announcement, the status updates \
            or the final summary.",
         cwd = cwd.display(),
         os = std::env::consts::OS,
-        shell = SHELL_NAME,
     )
 }
 
@@ -192,9 +176,20 @@ impl Agent {
         ctx: ToolContext,
         config: AgentConfig,
     ) -> Self {
+        Self::new_with_question_access(client, tools, permissions, ctx, config, true)
+    }
+
+    // Subagents share the permission handler for tool approvals and report questions to their parent.
+    pub(crate) fn new_with_question_access(
+        client: Arc<dyn ModelClient>,
+        mut tools: ToolRegistry,
+        permissions: Arc<dyn PermissionHandler>,
+        ctx: ToolContext,
+        config: AgentConfig,
+        allow_questions: bool,
+    ) -> Self {
         let policy = Policy::new(Workspace::new(&ctx.cwd));
-        let mut tools = tools;
-        if permissions.can_ask() {
+        if allow_questions && permissions.can_ask() {
             tools.register(crate::tools::AskUser::new(permissions.clone()));
         }
         let deferred = Arc::new(crate::tools::Deferred::default());
@@ -471,6 +466,11 @@ impl Agent {
             let response = self.client.send(&request, &|_| {}).await?;
             self.total_usage.add(&response.usage);
             usage.add(&response.usage);
+            if response.stop_reason == StopReason::ToolUse
+                || response.content.iter().any(|block| matches!(block, ContentBlock::ToolUse { .. }))
+            {
+                return Err(AgentError::CompactionToolCall);
+            }
             let part: String = response
                 .content
                 .iter()
@@ -503,7 +503,11 @@ impl Agent {
         // the part most often lost.
         if let Some(todos) = latest_todos(&self.history[..cut]) {
             summary.push_str("\n\nThe todo list as it last stood (from todo_write):\n");
-            summary.push_str(&todos);
+            if todos.is_empty() {
+                summary.push_str("(The todo list was cleared.)");
+            } else {
+                summary.push_str(&todos);
+            }
         }
 
         let mut history = vec![Message::user_text(format!(
@@ -568,6 +572,7 @@ impl Agent {
             permissions: self.permissions.clone(),
             model: self.config.model.clone(),
             max_tokens: self.config.max_tokens,
+            context: self.config.context,
             system_prompt: self.config.system_prompt.clone(),
             rules: self.policy.rules().clone(),
             auto_approve: self.policy.auto_approve(),
@@ -626,20 +631,49 @@ impl Agent {
         let mut prompt = self.config.system_prompt.clone();
         // Early, because it rarely changes: what follows a change misses the server's prompt cache.
         prompt.push_str(&self.deferred.render());
-        if let Some(lib) = &self.skills {
+        let mut hints = String::new();
+        let mut hint = |required: &[&str], text: &str| {
+            if required.iter().all(|name| self.tools.get(name).is_some()) {
+                hints.push_str("\n- ");
+                hints.push_str(text);
+            }
+        };
+        hint(&["glob"], "Use glob to find files by name.");
+        hint(&["grep"], "Use grep to search file contents.");
+        hint(&["todo_write"], "For tasks with 3 or more steps, plan with todo_write and keep it updated.");
+        hint(&["read_file"], "Use read_file to inspect files before editing.");
+        hint(&["edit_file"], "Use edit_file for one change to a file.");
+        hint(&["multi_edit"], "Use multi_edit for several changes to one file.");
+        hint(&["write_file"], "Use write_file for new files or full rewrites.");
+        hint(&["shell"], &format!("The shell tool runs {SHELL_NAME}."));
+        hint(&["shell", "shell_output", "shell_kill"], "Run dev servers and watchers in the background, check them with shell_output, and stop them with shell_kill when done.");
+        hint(&["web_fetch"], "Use web_fetch to read linked documentation or pages.");
+        hint(&["web_search"], "Use web_search to find documentation or other current information.");
+        hint(&["task"], "Consider task for broad investigations across many files.");
+        hint(&["ask_user"], "Use ask_user when blocked on a decision the user needs to make.");
+        if !hints.is_empty() {
+            prompt.push_str("\n\n# Tool guidance");
+            prompt.push_str(&hints);
+        }
+        if let Some(lib) = &self.skills
+            && self.tools.get("skill").is_some()
+        {
             prompt.push_str(&render_skills(&lib.snapshot()));
         }
         // A turn takes one snapshot so saved lessons apply from the next turn.
         if let Some(lessons) = &self.lessons {
-            prompt.push_str(&lessons.render(true));
+            prompt.push_str(&lessons.render(self.tools.get("remember_lesson").is_some()));
         }
-        if let Some(dir) = self.policy.scratch() {
+        let plan_mode = self.policy.mode() == crate::policy::PermissionMode::Plan;
+        if let Some(dir) = self.policy.scratch()
+            && !plan_mode
+        {
             prompt.push_str(&crate::scratch::render(dir));
         }
-        if self.subagents {
+        if self.tools.get("task").is_some() {
             prompt.push_str(&crate::custom::render_agents(&self.agents));
         }
-        if self.policy.mode() == crate::policy::PermissionMode::Plan {
+        if plan_mode {
             prompt.push_str(PLAN_MODE_PROMPT);
         }
         prompt
@@ -741,7 +775,7 @@ impl Agent {
         let mut usage = Usage::default();
         let mut continuations = 0;
         let mut failures: HashMap<String, usize> = HashMap::new();
-        // Steps in a row that only looked around (no file changed, nothing asked).
+        // Steps without a successful edit or an answer from the user.
         let mut looking = 0usize;
         let mut failed_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut lesson_reminded = false;
@@ -907,7 +941,7 @@ impl Agent {
             // Lesson reminder: once something failed and a later call of the
             // same tool works, the model has just learned something worth
             // keeping. Remind it once per turn to save it.
-            if self.lessons.is_some() && !lesson_reminded {
+            if self.lessons.is_some() && self.tools.get("remember_lesson").is_some() && !lesson_reminded {
                 for (name, block) in names.iter().zip(results.iter_mut()) {
                     let ContentBlock::ToolResult { content, is_error, .. } = block else { continue };
                     if failed_call(content, *is_error) {
@@ -919,9 +953,13 @@ impl Agent {
                     }
                 }
             }
-            // Investigation guard: many steps of reading and checking with
-            // nothing changed usually means the model is going round in circles.
-            if names.iter().any(|n| ACTING_TOOLS.contains(&n.as_str())) {
+            // Investigations can be read-only. Nudge away from repeated checks
+            // without assuming the task needs an edit.
+            if names.iter().zip(&results).any(|(name, result)| {
+                ACTING_TOOLS.contains(&name.as_str())
+                    && matches!(result, ContentBlock::ToolResult { content, is_error: false, .. }
+                        if name != "ask_user" || content.starts_with("The user answered:"))
+            }) {
                 looking = 0;
             } else {
                 looking += 1;
@@ -931,9 +969,8 @@ impl Agent {
                     warn!(steps = looking, "many steps without changing anything; nudging the model");
                     content.push_str(&format!(
                         "\n\n[ant] {looking} steps in a row without changing a file or asking the user. \
-                         Do not re-read files or re-run checks you already did. If you have what you \
-                         need, make the change now; if something blocks you, stop and tell the user \
-                         what it is."
+                         Avoid repeating checks. If the task only asks for review or investigation and you have enough evidence, \
+                         report your findings. Otherwise take the next authorized step or explain the blocker."
                     ));
                 }
             }
@@ -945,9 +982,9 @@ impl Agent {
                 info!(step, "long turn; asking the model for a progress update");
                 content.push_str(&format!(
                     "\n\n[ant] This turn has taken {step} steps. Before the next tool call, tell the user \
-                     in two or three lines what is done, what is left and roughly how many more steps it \
-                     needs. If most recent steps were retries of things that fail, stop and ask the user \
-                     how to proceed instead."
+                     briefly what is done and what remains. Then continue the authorized work in this turn. \
+                     Ask the user only if a decision or permission is needed to proceed. If repeated attempts \
+                     are failing, change approach or explain the blocker."
                 ));
             }
             pending.push(Message {
@@ -983,6 +1020,8 @@ impl Agent {
             let (results, freed) =
                 prune_tool_results(&mut self.history, limits.keep_recent_results, to_free);
             if results > 0 {
+                // A remembered read may no longer be visible to the model.
+                self.ctx.forget_reads();
                 let after = before.saturating_sub(freed);
                 info!(results, tokens_before = before, tokens_after = after, "pruned old tool results");
                 emit(
@@ -1325,10 +1364,16 @@ const SUMMARY_CONTINUATIONS: usize = 2;
 const SUMMARY_CONTINUE: &str = "[ant] Your summary was cut off by the output token limit. \
     Continue it exactly where it stopped, without repeating what you already wrote. Do not call tools.";
 
-/// The todo list from the last `todo_write` call in `messages`, one item a line.
+/// The last successful todo update. An empty list records an explicit clear.
 fn latest_todos(messages: &[Message]) -> Option<String> {
+    let mut successful = std::collections::HashSet::new();
     let input = messages.iter().rev().flat_map(|m| m.content.iter().rev()).find_map(|b| match b {
-        ContentBlock::ToolUse { name, input, .. } if name == "todo_write" => Some(input),
+        ContentBlock::ToolResult { tool_use_id, is_error: false, .. } => {
+            successful.insert(tool_use_id);
+            None
+        }
+        ContentBlock::ToolUse { id, name, input }
+            if name == "todo_write" && successful.contains(id) => Some(input),
         _ => None,
     })?;
     let items = input.get("todos")?.as_array()?;
@@ -1340,7 +1385,7 @@ fn latest_todos(messages: &[Message]) -> Option<String> {
             Some(format!("- [{status}] {content}"))
         })
         .collect();
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    Some(lines.join("\n"))
 }
 const COMPACT_SYSTEM: &str = "You write summaries of coding-agent conversations so the work can \
     continue in a fresh context. You will be given a conversation between a user and an AI \
@@ -1577,6 +1622,7 @@ mod tests {
             tool_response("t1", "read_file", read(1)),
             tool_response("t2", "read_file", read(2)),
             tool_response("t3", "read_file", read(3)),
+            tool_response("t4", "read_file", read(1)),
             text_response("done"),
         ]));
         let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
@@ -1590,7 +1636,7 @@ mod tests {
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        agent.run_turn("read it three times", &tx, &CancellationToken::new()).await.unwrap();
+        agent.run_turn("read three ranges and revisit the first", &tx, &CancellationToken::new()).await.unwrap();
 
         assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::ContextPruned { .. })));
         let last_request = client.requests().pop().unwrap();
@@ -1600,6 +1646,113 @@ mod tests {
             .filter(|b| matches!(b, ContentBlock::ToolResult { content, .. } if content == PRUNED_PLACEHOLDER))
             .count();
         assert!(pruned >= 1);
+        assert!(last_request.iter().flat_map(|m| &m.content).any(|block| {
+            matches!(block, ContentBlock::ToolResult { tool_use_id, content, .. }
+                if tool_use_id == "t4" && content.starts_with("     1\tword"))
+        }), "the model can reread a pruned range");
+    }
+
+    #[test]
+    fn compaction_uses_only_successful_todo_updates_and_respects_clearing() {
+        let update = |id: &str, todos: serde_json::Value, is_error: bool| [
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.to_owned(),
+                    name: "todo_write".to_owned(),
+                    input: json!({"todos": todos}),
+                }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![tool_result(id.to_owned(), PRUNED_PLACEHOLDER.to_owned(), is_error)],
+            },
+        ];
+        let mut messages = Vec::from(update("valid", json!([{"content": "Verify", "status": "pending"}]), false));
+        messages.extend(update("rejected", json!([
+            {"content": "One", "status": "in_progress"},
+            {"content": "Two", "status": "in_progress"}
+        ]), true));
+        messages.push(update("unfinished", json!([]), false)[0].clone());
+        assert_eq!(latest_todos(&messages).as_deref(), Some("- [pending] Verify"));
+        messages.extend(update("clear", json!([]), false));
+        assert_eq!(latest_todos(&messages).as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn subagent_does_not_offer_user_questions_even_with_a_handler() {
+        struct Questions;
+        #[async_trait::async_trait]
+        impl PermissionHandler for Questions {
+            async fn decide(&self, _: &PermissionRequest) -> PermissionDecision {
+                PermissionDecision::Allow
+            }
+            fn can_ask(&self) -> bool { true }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(ScriptedClient::new([
+            tool_response("task", "task", json!({"description": "Find it", "prompt": "Find it."})),
+            text_response("Nothing found."),
+            text_response("Done."),
+        ]));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(Questions));
+        agent.enable_subagents();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        agent.run_turn("delegate", &tx, &CancellationToken::new()).await.unwrap();
+
+        let names = client.tool_names();
+        assert!(names[0].iter().any(|name| name == "ask_user"));
+        assert!(!names[1].iter().any(|name| name == "ask_user"));
+        assert!(!client.systems()[1].contains("Use ask_user"));
+    }
+
+    #[tokio::test]
+    async fn compaction_rejects_tool_calls_and_leaves_history_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bad_summary = tool_response("unexpected", "write_file", json!({"path": "unexpected.txt", "content": "no"}));
+        bad_summary.content.insert(0, ContentBlock::Text { text: "Partial summary".to_owned() });
+        let client = Arc::new(ScriptedClient::new([text_response("Original answer"), bad_summary]));
+        let mut agent = agent(dir.path(), client, Arc::new(AllowAll));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        agent.run_turn("remember the original", &tx, &CancellationToken::new()).await.unwrap();
+        let before = serde_json::to_value(agent.history()).unwrap();
+
+        assert!(matches!(agent.compact(&tx).await, Err(AgentError::CompactionToolCall)));
+        assert_eq!(serde_json::to_value(agent.history()).unwrap(), before);
+        assert!(!dir.path().join("unexpected.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_subagent_uses_the_parent_context_limits_and_counts_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = vec![tool_response("task", "task", json!({
+            "description": "Read a missing file",
+            "prompt": "Read the file."
+        }))];
+        for i in 0..REPEAT_STOP_AT {
+            let mut response = tool_response(&format!("read{i}"), "read_file", json!({"path": "missing.txt"}));
+            response.usage.input_tokens = 37;
+            script.push(response);
+        }
+        script.push(text_response("The delegated read failed."));
+        let client = Arc::new(ScriptedClient::new(script));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        agent.config.context = ContextLimits { window: 128, auto_compact: false, ..ContextLimits::default() };
+        agent.enable_subagents();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("delegate", &tx, &CancellationToken::new()).await.unwrap();
+
+        assert_eq!(agent.total_usage().input_tokens, 37 * REPEAT_STOP_AT as u64);
+        let last = client.requests().pop().unwrap();
+        assert!(last.iter().flat_map(|m| &m.content).any(|block| {
+            matches!(block, ContentBlock::ToolResult { tool_use_id, is_error: true, .. } if tool_use_id == "task")
+        }));
+        assert!(drain(&mut rx).iter().any(|event| matches!(event,
+            AgentEvent::SubagentEvent { event, .. }
+                if matches!(event.as_ref(), AgentEvent::Warning { message } if message.contains("context window"))
+        )));
     }
 
     #[tokio::test]
@@ -1924,6 +2077,42 @@ mod tests {
         assert!(!client.systems()[0].contains("Tools you must load"));
     }
 
+    #[test]
+    fn plan_mode_omits_scratch_write_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(ScriptedClient::new([]));
+        let mut agent = agent(dir.path(), client, Arc::new(AllowAll));
+        agent.set_scratch_dir(Some(dir.path().join("scratch")));
+
+        let prompt = agent.system_prompt();
+        assert!(prompt.contains("# Scratch folder"));
+        assert!(prompt.contains("Save deliverables where the user requested"));
+
+        agent.set_mode(crate::policy::PermissionMode::Plan);
+        let prompt = agent.system_prompt();
+        assert!(prompt.contains("# Plan mode is on"));
+        assert!(!prompt.contains("# Scratch folder"));
+    }
+
+    #[test]
+    fn prompt_guidance_only_names_available_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(ScriptedClient::new([]));
+        let mut agent = agent(dir.path(), client, Arc::new(AllowAll));
+        agent.enable_subagents();
+        agent.set_skills(Arc::new(crate::skills::SkillLibrary::load(None, None)));
+        agent.set_lessons(crate::lessons::Lessons::new(None, Some(dir.path())));
+        let prompt = agent.system_prompt();
+        assert!(prompt.contains("todo_write") && prompt.contains("remember_lesson") && prompt.contains("Consider task"));
+
+        agent.set_tool_filter(ToolFilter::new(vec!["grep".to_owned()], Vec::new()));
+        let prompt = agent.system_prompt();
+        assert!(prompt.contains("Use grep") && prompt.contains("authorized step in the same turn"));
+        for hidden in ["todo_write", "remember_lesson", "Consider task", "# Skills", "Use glob", "shell_output"] {
+            assert!(!prompt.contains(hidden), "{hidden}: {prompt}");
+        }
+    }
+
     #[tokio::test]
     async fn a_long_turn_is_asked_for_a_progress_update() {
         let dir = tempfile::tempdir().unwrap();
@@ -1938,7 +2127,9 @@ mod tests {
         agent.run_turn("go", &tx, &CancellationToken::new()).await.unwrap();
         let n = PROGRESS_CHECK_EVERY;
         assert!(!sent(&client, n - 1).contains("This turn has taken"));
-        assert!(sent(&client, n).contains(&format!("This turn has taken {n} steps")));
+        let update = sent(&client, n);
+        assert!(update.contains(&format!("This turn has taken {n} steps")));
+        assert!(update.contains("Then continue the authorized work in this turn."));
     }
 
     #[tokio::test]

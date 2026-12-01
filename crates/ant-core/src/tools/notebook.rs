@@ -131,11 +131,25 @@ fn invalid(message: impl Into<String>) -> ToolError {
     ToolError::InvalidInput { tool: "notebook_edit", message: message.into() }
 }
 
-fn new_cell(kind: CellType, source: &str, with_id: bool, index: usize) -> Value {
+fn unique_cell_id(cells: &[Value]) -> String {
+    let used: std::collections::HashSet<_> = cells.iter()
+        .filter_map(|cell| cell.get("id").and_then(Value::as_str))
+        .collect();
+    let mut n = cells.len();
+    loop {
+        let id = format!("ant-{n}");
+        if !used.contains(id.as_str()) {
+            return id;
+        }
+        n += 1;
+    }
+}
+
+fn new_cell(kind: CellType, source: &str, id: Option<String>) -> Value {
     let mut cell = Map::new();
     cell.insert("cell_type".into(), json!(if kind == CellType::Code { "code" } else { "markdown" }));
-    if with_id {
-        cell.insert("id".into(), json!(format!("ant-{index}-{:x}", source.len() ^ (index << 8))));
+    if let Some(id) = id {
+        cell.insert("id".into(), Value::String(id));
     }
     cell.insert("metadata".into(), json!({}));
     if kind == CellType::Code {
@@ -226,7 +240,8 @@ impl Tool for NotebookEdit {
             Mode::Insert => {
                 let source = need_source()?;
                 let kind = input.cell_type.unwrap_or(CellType::Code);
-                cells.insert(i, new_cell(kind, source, wants_ids, i));
+                let id = wants_ids.then(|| unique_cell_id(cells));
+                cells.insert(i, new_cell(kind, source, id));
                 format!("inserted a {} cell at {i}", if kind == CellType::Code { "code" } else { "markdown" })
             }
             Mode::Delete => {
@@ -269,6 +284,29 @@ mod tests {
         let t = render(NB, Path::new("n.ipynb")).unwrap();
         assert!(t.contains("--- cell 0 [markdown] id=a1 ---\n# Title\nintro"), "{t}");
         assert!(t.contains("--- cell 1 [code] id=b2 ---\nprint('hello')\n[output]\nhello"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn repeated_inserts_keep_existing_ids_and_assign_unique_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n.ipynb");
+        std::fs::write(&path, serde_json::to_vec(&json!({
+            "nbformat": 4, "nbformat_minor": 5, "metadata": {},
+            "cells": [{"id":"ant-1","cell_type":"markdown","metadata":{},"source":["existing"]}]
+        })).unwrap()).unwrap();
+        let ctx = ToolContext::new(dir.path());
+        for source in ["abc", "def"] {
+            NotebookEdit.call(json!({
+                "path":"n.ipynb", "mode":"insert", "cell_index":0, "cell_type":"markdown", "source":source
+            }), &ctx).await.unwrap();
+        }
+        let notebook: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let cells = notebook["cells"].as_array().unwrap();
+        let ids: std::collections::HashSet<_> = cells.iter()
+            .map(|cell| cell["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(cells[2]["id"], "ant-1");
+        assert_eq!(cells[2]["source"], json!(["existing"]));
     }
 
     #[tokio::test]
