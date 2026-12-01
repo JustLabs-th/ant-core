@@ -225,6 +225,18 @@ impl Agent {
         self.refresh_subagents();
     }
 
+    /// Folders besides the workspace that files may be read and changed in, like the workspace itself.
+    pub fn set_additional_directories(&mut self, dirs: &[std::path::PathBuf]) {
+        self.policy.set_extra_dirs(dirs);
+        self.refresh_subagents();
+    }
+
+    /// The only hosts web requests may reach, from the company's tool set; empty leaves any host (still asked).
+    pub fn set_fetch_hosts(&mut self, hosts: &[String]) {
+        self.policy.set_fetch_hosts(hosts);
+        self.refresh_subagents();
+    }
+
     /// Switches permission mode (default, accept-edits, plan).
     pub fn set_mode(&mut self, mode: crate::policy::PermissionMode) {
         self.policy.set_mode(mode);

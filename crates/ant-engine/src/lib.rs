@@ -652,6 +652,10 @@ async fn build_agent(
     // Read before `s.permissions` moves out of `s`.
     let remember_approvals = s.remembers_approvals();
     agent.set_permission_rules(s.permissions);
+    // Folders beyond the project: the person's own list, plus those their company tool set names.
+    let extra: Vec<PathBuf> = s.additional_directories.iter().chain(&rules.paths).map(PathBuf::from).collect();
+    agent.set_additional_directories(&extra);
+    agent.set_fetch_hosts(&rules.network_hosts);
     if let Some(mode) = s.mode {
         agent.set_mode(mode);
     }

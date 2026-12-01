@@ -321,6 +321,11 @@ pub struct Policy {
     destructive: Vec<Regex>,
     /// The session's scratch folder: read and written like the workspace.
     scratch: Option<PathBuf>,
+    /// Folders besides the workspace that are read and changed like it (the person's `additional_directories`,
+    /// the company's tool-set `paths`). Secrets, `.git` and the other guards still ask there.
+    extra_dirs: Vec<PathBuf>,
+    /// The only hosts web requests may reach (the company's tool set `network.hosts`). Empty says nothing.
+    fetch_hosts: Vec<String>,
 }
 
 impl Policy {
@@ -343,7 +348,25 @@ impl Policy {
             auto_approve: false,
             destructive,
             scratch: None,
+            extra_dirs: Vec::new(),
+            fetch_hosts: Vec::new(),
         }
+    }
+
+    /// Limits web requests to these hosts (and their subdomains). A host outside the list is refused, not asked
+    /// about: nobody on the machine can widen what the company allows. An empty list leaves the usual asking.
+    pub fn set_fetch_hosts(&mut self, hosts: &[String]) {
+        self.fetch_hosts = hosts.iter().map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+    }
+
+    /// Makes these folders count as part of the workspace for file reads and changes. Entries that are not
+    /// absolute paths are ignored: a relative one would depend on where the program was started.
+    pub fn set_extra_dirs(&mut self, dirs: &[PathBuf]) {
+        self.extra_dirs = dirs.iter().filter(|d| d.is_absolute()).map(|d| real_path(d)).collect();
+    }
+
+    fn in_extra_dirs(&self, p: &ResolvedPath) -> bool {
+        self.extra_dirs.iter().any(|d| p.real.starts_with(d))
     }
 
     /// Files in dir may be read and changed without asking, like the
@@ -477,6 +500,12 @@ impl Policy {
         if let Some(v) = self.denied_by(&op) {
             return v;
         }
+        if !self.fetch_hosts.is_empty() && !self.fetch_hosts.iter().any(|d| host_matches(host, d)) {
+            return Verdict::Deny(format!(
+                "your company's tool set lets web requests reach only: {}",
+                self.fetch_hosts.join(", ")
+            ));
+        }
         let granted = self
             .grants()
             .iter()
@@ -489,6 +518,25 @@ impl Policy {
             return Verdict::Allow;
         }
         ask(format!("connects to {host}"), Some(Grant::Domain(host.to_owned())))
+    }
+
+    /// The first place in `cmd`, an argument of one of its pieces, that lies outside the workspace, the
+    /// scratch folder and the extra folders. Only what looks like an absolute path, the home folder or a
+    /// climb out with `..` counts; the program being run is not an argument.
+    fn command_path_outside(&self, cmd: &str) -> Option<String> {
+        for piece in split_command(cmd) {
+            for word in piece.split_whitespace().skip(1) {
+                for part in std::iter::once(word).chain(word.split_once('=').map(|(_, v)| v)) {
+                    let token = part.trim_matches(['"', '\'', '(', ')', ';', ',', '`']);
+                    let Some(path) = command_word_path(token, self.workspace.root()) else { continue };
+                    let resolved = self.resolve(&path);
+                    if resolved.rel.is_none() && !self.in_scratch(&resolved) && !self.in_extra_dirs(&resolved) {
+                        return Some(format!("`{token}`"));
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn resolve(&self, path: &Path) -> ResolvedPath {
@@ -520,14 +568,17 @@ impl Policy {
         if is_secret_path(&p.real) {
             return ask(format!("`{}` may contain secrets", display_path(&p.real)), None);
         }
-        if p.rel.is_some() || self.in_scratch(&p) || self.allowed_by_rule(&op) {
+        if p.rel.is_some() || self.in_scratch(&p) || self.in_extra_dirs(&p) || self.allowed_by_rule(&op) {
             return Verdict::Allow;
         }
         let granted = self
             .grants()
             .iter()
             .any(|g| matches!(g, Grant::ReadUnder(dir) if p.real.starts_with(dir)));
-        if granted || self.approving() {
+        // Auto mode does not cover this: what lies outside the folders is not what the person pointed the agent at,
+        // and a file read can carry a page's or a repository's instructions into the conversation. Allowing a folder
+        // once lets the agent read there for the session.
+        if granted {
             return Verdict::Allow;
         }
         let dir = if p.real.is_dir() {
@@ -553,7 +604,7 @@ impl Policy {
         if self.in_scratch(&p) {
             return Verdict::Allow;
         }
-        if p.rel.is_none() {
+        if p.rel.is_none() && !self.in_extra_dirs(&p) {
             return ask(
                 format!("writes outside the workspace ({})", display_path(self.workspace.root())),
                 None,
@@ -598,6 +649,14 @@ impl Policy {
         if redirect_overwrites(cmd, !cfg!(windows)) {
             return ask("this command redirects output over a file".to_owned(), None);
         }
+        // A command that names a place outside the folders can read or change it, whatever the mode. This reads
+        // the command text, so a path built some other way (`cd ..; ...`, a variable) is not seen: the real
+        // boundary would be the operating system's, which this does not replace.
+        if !self.allowed_by_rule(&ResolvedOp::Execute(cmd)) {
+            if let Some(place) = self.command_path_outside(cmd) {
+                return ask(format!("this command refers to {place}, outside the workspace"), None);
+            }
+        }
         let chained = has_shell_operator(cmd);
         if chained {
             if self.approving() {
@@ -618,6 +677,39 @@ impl Policy {
         }
         ask("runs a command".to_owned(), suggest_pattern(cmd).map(Grant::Command))
     }
+}
+
+/// The path a word of a command names, when it looks like one that could lead outside the workspace: a Windows
+/// drive or UNC path, a Unix absolute path (a lone `/c` or `/s` is a flag), the home folder, or a relative path
+/// that climbs with `..`. `None` for everything else, including `/dev/null` and URLs.
+fn command_word_path(word: &str, root: &Path) -> Option<PathBuf> {
+    if word.is_empty() || word.contains("://") {
+        return None;
+    }
+    let lower = word.to_ascii_lowercase();
+    if matches!(lower.as_str(), "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr" | "/dev/tty") {
+        return None;
+    }
+    let bytes = word.as_bytes();
+    let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
+    if drive || word.starts_with("\\\\") {
+        return Some(PathBuf::from(word));
+    }
+    const HOME: &[&str] = &["~", "$home", "${home}", "%userprofile%", "$env:userprofile", "$env:appdata", "$env:localappdata", "$env:temp"];
+    if HOME.iter().any(|h| lower == *h || lower.strip_prefix(h).is_some_and(|r| r.starts_with(['/', '\\']))) {
+        // Where it leads depends on the person's machine: it is outside the project folder either way.
+        return Some(PathBuf::from("/~outside-the-workspace"));
+    }
+    if let Some(rest) = word.strip_prefix('/') {
+        const ROOTS: &[&str] = &["etc", "tmp", "usr", "var", "home", "root", "opt", "mnt", "proc", "sys", "bin", "lib", "srv", "boot"];
+        let first = rest.split('/').next().unwrap_or("");
+        if (rest.contains('/') && !first.is_empty()) || ROOTS.contains(&first) {
+            return Some(PathBuf::from(word));
+        }
+        return None;
+    }
+    let climbs = word.split(['/', '\\']).any(|seg| seg == "..");
+    climbs.then(|| root.join(word))
 }
 
 /// Whether a command reads `environ`, `cmdline`, `mem` or `kcore` under `/proc`.
@@ -1204,6 +1296,91 @@ mod tests {
     }
 
     #[test]
+    fn auto_mode_still_asks_before_reading_outside_the_folders() {
+        let (dir, root, mut policy) = setup();
+        policy.set_mode(PermissionMode::Auto);
+        let other = dir.path().join("other").join("notes.txt");
+        let v = policy.check(&Operation::Read(other.clone()));
+        let Verdict::Ask(Ask { remember: Some(g), .. }) = v else { panic!("{v:?}") };
+        assert_eq!(policy.check(&Operation::Read(root.join("src/a.rs"))), Verdict::Allow);
+        policy.grant(g);
+        assert_eq!(policy.check(&Operation::Read(other)), Verdict::Allow, "allowed once for the session");
+    }
+
+    #[test]
+    fn a_shell_command_naming_a_place_outside_the_folders_asks_even_in_auto() {
+        let (dir, root, mut policy) = setup();
+        policy.set_mode(PermissionMode::Auto);
+        let ask_for = |p: &Policy, cmd: &str| is_ask(&p.check(&Operation::Execute(cmd.to_owned())), false);
+        let inside = root.join("src").join("a.rs");
+        let outside = dir.path().join("other").join("x.txt");
+
+        assert_eq!(policy.check(&Operation::Execute(format!("cat {}", inside.display()))), Verdict::Allow);
+        assert_eq!(policy.check(&Operation::Execute("cargo build --release".into())), Verdict::Allow);
+        assert_eq!(policy.check(&Operation::Execute("cat src/a.rs src/../Cargo.toml".into())), Verdict::Allow, "climbing but staying inside");
+        assert_eq!(policy.check(&Operation::Execute("cargo test 2>/dev/null".into())), Verdict::Allow);
+        assert_eq!(policy.check(&Operation::Execute("curl https://docs.rs/x".into())), Verdict::Allow, "a URL is not a path");
+        assert_eq!(policy.check(&Operation::Execute("dir /s /b".into())), Verdict::Allow, "flags are not paths");
+        assert_eq!(policy.check(&Operation::Execute("/usr/bin/git status".into())), Verdict::Allow, "the program itself is not an argument");
+
+        assert!(ask_for(&policy, &format!("cat {}", outside.display())));
+        assert!(ask_for(&policy, "cat ../secret.txt"));
+        assert!(ask_for(&policy, "cat src/../../secret.txt"));
+        assert!(ask_for(&policy, r"type C:\Windows\win.ini"));
+        assert!(ask_for(&policy, "cat /etc/hosts"));
+        assert!(ask_for(&policy, "cat ~/notes.txt"));
+        assert!(ask_for(&policy, "cat --file=/etc/hosts"));
+        assert!(ask_for(&policy, &format!("cargo build && cat {}", outside.display())), "in a chain");
+
+        // The extra folders count as inside; a rule the person wrote lifts the question.
+        policy.set_extra_dirs(&[dir.path().join("other")]);
+        assert_eq!(policy.check(&Operation::Execute(format!("cat {}", outside.display()))), Verdict::Allow);
+        policy.set_rules(PermissionRules { allow: vec![Rule::parse("shell(cat /etc/*)").unwrap()], deny: vec![] });
+        assert_eq!(policy.check(&Operation::Execute("cat /etc/hosts".into())), Verdict::Allow);
+    }
+
+    #[test]
+    fn the_company_host_list_is_a_ceiling_nobody_can_widen() {
+        let (_dir, _root, mut policy) = setup();
+        policy.set_mode(PermissionMode::Auto);
+        policy.set_fetch_hosts(&["Docs.Internal.example".into()]);
+        assert!(matches!(policy.check(&Operation::Fetch("evil.example".into())), Verdict::Deny(_)));
+        assert!(is_ask(&policy.check(&Operation::Fetch("docs.internal.example".into())), true), "listed hosts still ask once");
+        assert!(is_ask(&policy.check(&Operation::Fetch("api.docs.internal.example".into())), true), "subdomains too");
+        // Neither `--yes` nor a rule the person wrote opens a host the list leaves out.
+        policy.set_auto_approve(true);
+        policy.set_rules(PermissionRules { allow: vec![Rule::parse("fetch(evil.example)").unwrap()], deny: vec![] });
+        assert!(matches!(policy.check(&Operation::Fetch("evil.example".into())), Verdict::Deny(_)));
+        assert_eq!(policy.check(&Operation::Fetch("docs.internal.example".into())), Verdict::Allow);
+        // An empty list says nothing.
+        policy.set_fetch_hosts(&[]);
+        assert_eq!(policy.check(&Operation::Fetch("evil.example".into())), Verdict::Allow);
+    }
+
+    #[test]
+    fn an_extra_folder_is_treated_like_the_workspace_but_keeps_the_guards() {
+        let (dir, _root, mut policy) = setup();
+        let extra = dir.path().join("services");
+        std::fs::create_dir_all(extra.join(".git")).unwrap();
+        let file = extra.join("env.py");
+        let outside = |v: &Verdict| matches!(v, Verdict::Ask(a) if a.reason.starts_with("writes outside the workspace"));
+        policy.set_mode(PermissionMode::Auto);
+        assert!(outside(&policy.check(&Operation::Write(file.clone()))), "outside until set");
+
+        policy.set_extra_dirs(&[extra.clone(), PathBuf::from("relative/dir")]);
+        assert_eq!(policy.check(&Operation::Write(file.clone())), Verdict::Allow, "auto goes ahead there");
+        assert_eq!(policy.check(&Operation::Read(file.clone())), Verdict::Allow);
+        assert!(is_ask(&policy.check(&Operation::Write(extra.join(".env"))), false), "secrets still ask");
+        assert!(is_ask(&policy.check(&Operation::Write(extra.join(".git").join("config"))), false), ".git still asks");
+        assert!(outside(&policy.check(&Operation::Write(dir.path().join("elsewhere.py")))), "a sibling is still outside");
+        assert!(outside(&policy.check(&Operation::Write(PathBuf::from("relative/dir/x.py")))), "relative entries are ignored");
+
+        // Without auto it asks like the workspace does: "changes a file", which can be remembered.
+        policy.set_mode(PermissionMode::Default);
+        assert!(is_ask(&policy.check(&Operation::Write(file)), true));
+    }
+
+    #[test]
     fn mcp_tools_ask_by_name_and_follow_rules() {
         let (_dir, _root, mut policy) = setup();
         let call = |t: &str| Operation::Mcp(t.to_owned());
@@ -1262,8 +1439,10 @@ mod tests {
             "ls ~/.antique".to_owned(),
             format!("ls {h}/skills"),
         ];
+        // Not guarded as credentials. They are outside the project, so they may still ask for that reason alone.
         for cmd in &fine {
-            assert_eq!(policy.check(&Operation::Execute(cmd.clone())), Verdict::Allow, "{cmd}");
+            let v = policy.check(&Operation::Execute(cmd.clone()));
+            assert!(v == Verdict::Allow || matches!(&v, Verdict::Ask(a) if a.reason.starts_with("this command refers to")), "{cmd}: {v:?}");
         }
     }
 
@@ -1292,7 +1471,8 @@ mod tests {
         }
         // Other /proc files, and look-alike names, are ordinary.
         for cmd in ["cat /proc/cpuinfo", "cat /proc/meminfo", "cat /proc/self/status", "ls /proc", "cat /proc/self/environment.txt", "cat /srv/proc/x/environ.md"] {
-            assert_eq!(policy.check(&Operation::Execute(cmd.into())), Verdict::Allow, "{cmd}");
+            let v = policy.check(&Operation::Execute(cmd.into()));
+            assert!(v == Verdict::Allow || matches!(&v, Verdict::Ask(a) if a.reason.starts_with("this command refers to")), "{cmd}: {v:?}");
         }
     }
 

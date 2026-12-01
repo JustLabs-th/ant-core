@@ -154,6 +154,9 @@ pub struct Settings {
     /// Keep "always allow" answers between sessions (`remember_approvals`).
     /// Not set means yes.
     pub remember_approvals: Option<bool>,
+    /// Folders besides the project that files may be read and changed in (`additional_directories`, absolute
+    /// paths). Only the user's own file can add them: a project file could otherwise open any folder.
+    pub additional_directories: Vec<String>,
     /// MCP servers from the user's own settings.
     pub mcp_servers: std::collections::BTreeMap<String, crate::mcp::McpServerConfig>,
     /// MCP servers from the project's settings. Starting them runs commands
@@ -194,6 +197,8 @@ struct SettingsFile {
     max_tokens: Option<u32>,
     mode: Option<crate::policy::PermissionMode>,
     remember_approvals: Option<bool>,
+    #[serde(default)]
+    additional_directories: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -297,6 +302,17 @@ fn merge(settings: &mut Settings, path: &Path, is_user: bool) -> Result<(), Sett
             ignore_project(settings, path, "remember_approvals: true".to_owned());
         }
     }
+    if !file.additional_directories.is_empty() {
+        if is_user {
+            for dir in file.additional_directories {
+                if !settings.additional_directories.contains(&dir) {
+                    settings.additional_directories.push(dir);
+                }
+            }
+        } else {
+            ignore_project(settings, path, format!("additional_directories ({})", file.additional_directories.join(", ")));
+        }
+    }
     for (name, config) in file.mcp_servers {
         crate::mcp::validate_server_name(&name)
             .map_err(|message| SettingsError::Mcp { path: path.to_owned(), message })?;
@@ -341,6 +357,16 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, text).unwrap();
         p
+    }
+
+    #[test]
+    fn only_the_users_file_can_add_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write(dir.path(), "user.json", r#"{"additional_directories":["E:/Projects/services"]}"#);
+        let project = write(dir.path(), "project.json", r#"{"additional_directories":["/etc"]}"#);
+        let s = load_settings(Some(&user), Some(&project)).unwrap();
+        assert_eq!(s.additional_directories, vec!["E:/Projects/services".to_owned()]);
+        assert_eq!(s.ignored_project_settings.len(), 1, "{:?}", s.ignored_project_settings);
     }
 
     #[test]

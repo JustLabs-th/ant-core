@@ -289,6 +289,10 @@ pub struct ClientConfig {
     pub capture_encryption: bool,
     /// The tools the person's tool set allows and denies (see `ToolFilter`). Empty lists leave every tool.
     pub tools: ToolLists,
+    /// Folders besides the project the person's tool set lets the agent work in (absolute paths).
+    pub paths: Vec<String>,
+    /// The only hosts web requests may reach, when the tool set names any.
+    pub network_hosts: Vec<String>,
 }
 
 /// Tool name patterns from the person's tool set.
