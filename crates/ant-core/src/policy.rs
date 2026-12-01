@@ -16,6 +16,8 @@ use globset::{GlobBuilder, GlobMatcher};
 use regex::{Regex, RegexBuilder};
 use thiserror::Error;
 
+mod command_paths;
+
 use crate::workspace::{
     ANT_CREDENTIAL_FILES, PROC_SECRET_FILES, Workspace, ant_home, display_path, is_protected_for_write, is_secret_path,
     real_path, slash_path,
@@ -520,23 +522,14 @@ impl Policy {
         ask(format!("connects to {host}"), Some(Grant::Domain(host.to_owned())))
     }
 
-    /// The first place in `cmd`, an argument of one of its pieces, that lies outside the workspace, the
-    /// scratch folder and the extra folders. Only what looks like an absolute path, the home folder or a
-    /// climb out with `..` counts; the program being run is not an argument.
+    /// The first place the command names that lies outside the workspace, the scratch folder and the extra
+    /// folders (see `command_paths`).
     fn command_path_outside(&self, cmd: &str) -> Option<String> {
-        for piece in split_command(cmd) {
-            for word in piece.split_whitespace().skip(1) {
-                for part in std::iter::once(word).chain(word.split_once('=').map(|(_, v)| v)) {
-                    let token = part.trim_matches(['"', '\'', '(', ')', ';', ',', '`']);
-                    let Some(path) = command_word_path(token, self.workspace.root()) else { continue };
-                    let resolved = self.resolve(&path);
-                    if resolved.rel.is_none() && !self.in_scratch(&resolved) && !self.in_extra_dirs(&resolved) {
-                        return Some(format!("`{token}`"));
-                    }
-                }
-            }
-        }
-        None
+        command_paths::named_by(cmd, self.workspace.root()).into_iter().find_map(|named| {
+            let resolved = self.resolve(&named.path);
+            let outside = resolved.rel.is_none() && !self.in_scratch(&resolved) && !self.in_extra_dirs(&resolved);
+            outside.then(|| format!("`{}`", named.token))
+        })
     }
 
     fn resolve(&self, path: &Path) -> ResolvedPath {
@@ -677,39 +670,6 @@ impl Policy {
         }
         ask("runs a command".to_owned(), suggest_pattern(cmd).map(Grant::Command))
     }
-}
-
-/// The path a word of a command names, when it looks like one that could lead outside the workspace: a Windows
-/// drive or UNC path, a Unix absolute path (a lone `/c` or `/s` is a flag), the home folder, or a relative path
-/// that climbs with `..`. `None` for everything else, including `/dev/null` and URLs.
-fn command_word_path(word: &str, root: &Path) -> Option<PathBuf> {
-    if word.is_empty() || word.contains("://") {
-        return None;
-    }
-    let lower = word.to_ascii_lowercase();
-    if matches!(lower.as_str(), "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr" | "/dev/tty") {
-        return None;
-    }
-    let bytes = word.as_bytes();
-    let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
-    if drive || word.starts_with("\\\\") {
-        return Some(PathBuf::from(word));
-    }
-    const HOME: &[&str] = &["~", "$home", "${home}", "%userprofile%", "$env:userprofile", "$env:appdata", "$env:localappdata", "$env:temp"];
-    if HOME.iter().any(|h| lower == *h || lower.strip_prefix(h).is_some_and(|r| r.starts_with(['/', '\\']))) {
-        // Where it leads depends on the person's machine: it is outside the project folder either way.
-        return Some(PathBuf::from("/~outside-the-workspace"));
-    }
-    if let Some(rest) = word.strip_prefix('/') {
-        const ROOTS: &[&str] = &["etc", "tmp", "usr", "var", "home", "root", "opt", "mnt", "proc", "sys", "bin", "lib", "srv", "boot"];
-        let first = rest.split('/').next().unwrap_or("");
-        if (rest.contains('/') && !first.is_empty()) || ROOTS.contains(&first) {
-            return Some(PathBuf::from(word));
-        }
-        return None;
-    }
-    let climbs = word.split(['/', '\\']).any(|seg| seg == "..");
-    climbs.then(|| root.join(word))
 }
 
 /// Whether a command reads `environ`, `cmdline`, `mem` or `kcore` under `/proc`.
