@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,6 +15,7 @@ use super::background::Jobs;
 use super::{Tool, ToolContext, parse_input, schema_for, str_field, truncate_chars};
 use crate::error::ToolError;
 use crate::policy::Operation;
+use crate::workspace::{is_secret_path, real_path};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
@@ -153,8 +154,35 @@ impl Tool for Shell {
         schema_for::<Input>()
     }
 
-    fn operations(&self, input: &Value, _ctx: &ToolContext) -> Vec<Operation> {
-        vec![Operation::Execute(str_field(input, "command").to_owned())]
+    fn operations(&self, input: &Value, ctx: &ToolContext) -> Vec<Operation> {
+        // Literal path arguments are enough to route common shell reads through
+        // the same approval rules as read_file.
+        static WORDS: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+            regex::Regex::new(r#"[^\s'";|&<>(){},=]+|'([^']*)'|"([^"]*)""#).ok()
+        });
+        let command = str_field(input, "command");
+        let cwd = self.working_dir(ctx);
+        let mut operations = vec![Operation::Execute(command.to_owned())];
+        let Some(words) = WORDS.as_ref() else { return operations };
+        for word in words.captures_iter(command) {
+            let Some(word) = word.get(1).or_else(|| word.get(2)).or_else(|| word.get(0)) else { continue };
+            let path = word.as_str().replace('\\', "/");
+            let path = if let Some(relative) = path.strip_prefix("~/")
+                && let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+            {
+                PathBuf::from(home).join(relative)
+            } else {
+                cwd.join(path)
+            };
+            let path = real_path(&path);
+            if is_secret_path(&path) {
+                let op = Operation::Read(path);
+                if !operations.contains(&op) {
+                    operations.push(op);
+                }
+            }
+        }
+        operations
     }
 
     fn summarize(&self, input: &Value) -> String {
@@ -423,6 +451,23 @@ mod tests {
             .unwrap();
         assert!(out.starts_with("exit code: 0"), "{out}");
         assert!(out.contains("hello"), "{out}");
+    }
+
+    #[test]
+    fn literal_secret_paths_require_approval_even_in_yes_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let shell = Shell::default();
+        let mut policy = crate::policy::Policy::new(crate::workspace::Workspace::new(dir.path()));
+        policy.set_auto_approve(true);
+        for command in ["Get-Content .env", "cat ./config/.env", r"type C:\x\.env", r#"cat "my folder/.env.local""#] {
+            let ops = shell.operations(&json!({"command": command}), &ctx);
+            assert!(matches!(policy.check_all(&ops), crate::policy::Verdict::Ask(_)), "{command}");
+        }
+        for command in ["git status", "cat README.md", "cat .env.example", "cat .env.sample"] {
+            let ops = shell.operations(&json!({"command": command}), &ctx);
+            assert_eq!(policy.check_all(&ops), crate::policy::Verdict::Allow, "{command}");
+        }
     }
 
     #[tokio::test]
