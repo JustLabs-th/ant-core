@@ -1046,12 +1046,18 @@ impl Agent {
     async fn fit_context(&mut self, pending: &[Message], specs: &[ToolSpec], system: &str, events: &EventSender) -> Usage {
         let mut spent = Usage::default();
         let limits = self.config.context;
-        // Always: file contents already written to disk don't need resending.
-        let (calls, freed) = compact_tool_inputs(&mut self.history, KEEP_RECENT_INPUTS);
-        if calls > 0 {
-            debug!(calls, freed, "compacted old file-writing tool inputs");
+        let mut before = self.usage_with(pending, specs, system).tokens;
+        // Only when space runs short, and first: the bodies of old file writes are on disk and can
+        // be read back. Doing it every step made the model forget the code it had just written
+        // (and the interfaces between its own files), and rewriting the middle of the history each
+        // step also cost the server's prompt cache.
+        if before > limits.tokens_at(limits.prune_at) {
+            let (calls, freed) = compact_tool_inputs(&mut self.history, KEEP_RECENT_INPUTS);
+            if calls > 0 {
+                debug!(calls, freed, "compacted old file-writing tool inputs");
+                before = self.usage_with(pending, specs, system).tokens;
+            }
         }
-        let before = self.usage_with(pending, specs, system).tokens;
         if before > limits.tokens_at(limits.prune_at) {
             let to_free = before.saturating_sub(limits.tokens_at(limits.prune_to));
             let (results, freed) =
@@ -1768,6 +1774,48 @@ mod tests {
         assert_eq!(serde_json::to_value(agent.history()).unwrap(), before);
         assert!(!dir.path().join("unexpected.txt").exists());
         assert_eq!(client.requests().len(), 3, "one retry, not more");
+    }
+
+    /// Three file writes of `size` characters each, then a final answer.
+    fn three_writes(size: usize) -> Vec<crate::types::ModelResponse> {
+        let write = |id: &str, file: &str, c: char| tool_response(id, "write_file", json!({
+            "path": file, "content": c.to_string().repeat(size)
+        }));
+        vec![write("w1", "a.ts", 'a'), write("w2", "b.ts", 'b'), write("w3", "c.ts", 'c'), text_response("done")]
+    }
+
+    #[tokio::test]
+    async fn written_code_stays_in_the_conversation_while_there_is_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(ScriptedClient::new(three_writes(2_000)));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("write three files", &tx, &CancellationToken::new()).await.unwrap();
+        let last = sent(&client, client.requests().len() - 1);
+        assert!(last.contains(&"a".repeat(2_000)), "the first file's code is still there");
+        assert!(!last.contains("omitted from history"));
+    }
+
+    #[tokio::test]
+    async fn old_written_code_is_dropped_first_when_space_runs_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(ScriptedClient::new(three_writes(8_000)));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        // Room for the prompt and tools plus about two of the three files.
+        // No summaries: this checks the cheaper step that runs before them.
+        agent.config.context = ContextLimits {
+            window: agent.context_usage().tokens + 5_000,
+            auto_compact: false,
+            ..ContextLimits::default()
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("write three files", &tx, &CancellationToken::new()).await.unwrap();
+        let last = sent(&client, client.requests().len() - 1);
+        assert!(!last.contains(&"a".repeat(8_000)), "the oldest file's code was dropped");
+        assert!(last.contains("omitted from history"));
+        assert!(last.contains(&"c".repeat(8_000)), "the latest write is kept");
     }
 
     #[tokio::test]
