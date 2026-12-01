@@ -570,19 +570,63 @@ pub async fn access_token(home: &Path) -> Result<String, String> {
     }
 }
 
+const MODEL_AUTH_BACKOFF: Duration = Duration::from_secs(180);
+
+struct ModelListResult {
+    gateway: String,
+    token: String,
+    finished: Instant,
+    rejected: bool,
+    result: Result<Vec<String>, String>,
+}
+
+impl ModelListResult {
+    fn for_request(&self, gateway: &str, token: &str, started: Instant) -> Option<Result<Vec<String>, String>> {
+        if self.gateway == gateway && self.token == token
+            && (started <= self.finished || (self.rejected && self.finished.elapsed() < MODEL_AUTH_BACKOFF))
+        {
+            return Some(self.result.clone());
+        }
+        None
+    }
+}
+
+// Serialize discovery and renewal as well as the list request so simultaneous
+// callers do not create competing refreshes for the same credential.
+static MODEL_LIST_REFRESH: tokio::sync::Mutex<Option<ModelListResult>> = tokio::sync::Mutex::const_new(None);
+
 /// Asks ant-queen which models this person may use. Its refusal (no policy for their groups) is the
 /// message they see.
 pub async fn refresh_models(home: &Path) -> Result<Vec<String>, String> {
+    let started = Instant::now();
+    let mut previous = MODEL_LIST_REFRESH.lock().await;
     discover().await?;
     let c = Config::load()?;
     let token = access_token(home).await?;
+    if let Some(result) = previous.as_ref().and_then(|recent| recent.for_request(&c.gateway, &token, started)) {
+        return result;
+    }
+    let mut rejected = false;
+    let result = fetch_models(&c, &token, &mut rejected).await;
+    *previous = Some(ModelListResult {
+        gateway: c.gateway,
+        token,
+        finished: Instant::now(),
+        rejected,
+        result: result.clone(),
+    });
+    result
+}
+
+async fn fetch_models(c: &Config, token: &str, rejected: &mut bool) -> Result<Vec<String>, String> {
     let resp = http()?
         .get(format!("{}/models", c.gateway))
-        .bearer_auth(&token)
+        .bearer_auth(token)
         .send()
         .await
         .map_err(|e| unreachable("ant-queen", &e))?;
     let status = resp.status();
+    *rejected = matches!(status, reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN);
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
         let said = body.pointer("/error/message").and_then(Value::as_str).unwrap_or("no reason given");
@@ -601,7 +645,7 @@ pub async fn refresh_models(home: &Path) -> Result<Vec<String>, String> {
     *lock(&MODEL_INFO) = info;
     *lock(&MODELS) = list.clone();
     // The company's settings for the app. A failure keeps the last ones; an older ant-queen has none.
-    if let Ok(resp) = http()?.get(format!("{}/client-config", c.gateway)).bearer_auth(&token).send().await
+    if let Ok(resp) = http()?.get(format!("{}/client-config", c.gateway)).bearer_auth(token).send().await
         && resp.status().is_success()
         && let Ok(cfg) = resp.json::<ClientConfig>().await
     {
@@ -773,6 +817,7 @@ pub async fn finish_sign_in(home: &Path) -> Result<Value, String> {
         broker,
     };
     save(home, &saved)?;
+    *MODEL_LIST_REFRESH.lock().await = None;
     with_models_error(home, refresh_models(home).await)
 }
 
@@ -953,6 +998,28 @@ pub async fn refresh_status(home: &Path) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn model_list_reuses_overlapping_results_and_backs_off_auth_rejections() {
+        let finished = Instant::now();
+        let after = finished + Duration::from_millis(1);
+        let mut recent = ModelListResult {
+            gateway: "https://gateway.example/v1".into(),
+            token: "current".into(),
+            finished,
+            rejected: false,
+            result: Ok(vec!["model".into()]),
+        };
+        let request = |recent: &ModelListResult, token, at| recent.for_request("https://gateway.example/v1", token, at);
+        assert_eq!(request(&recent, "current", finished), Some(Ok(vec!["model".into()])));
+        assert_eq!(request(&recent, "current", after), None);
+        recent.rejected = true;
+        recent.result = Err("HTTP 403".into());
+        assert_eq!(request(&recent, "current", after), Some(Err("HTTP 403".into())));
+        assert_eq!(request(&recent, "new", after), None);
+        recent.finished -= MODEL_AUTH_BACKOFF;
+        assert_eq!(request(&recent, "current", after), None);
+    }
     use super::*;
 
     fn jwt(claims: Value) -> String {
