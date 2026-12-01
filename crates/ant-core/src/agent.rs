@@ -433,8 +433,18 @@ impl Agent {
     /// model, keeping the most recent turn word for word when it is small.
     /// `Ok(None)` when there is nothing worth summarizing.
     pub async fn compact(&mut self, events: &EventSender) -> Result<Option<Compaction>, AgentError> {
+        let system = self.system_prompt();
+        self.compact_with_prompt(events, &system, COMPACT_SYSTEM).await
+    }
+
+    async fn compact_with_prompt(
+        &mut self,
+        events: &EventSender,
+        turn_system: &str,
+        summary_system: &str,
+    ) -> Result<Option<Compaction>, AgentError> {
         let specs = self.request_specs();
-        let tokens_before = self.usage_with(&[], &specs).tokens;
+        let tokens_before = self.usage_with(&[], &specs, turn_system).tokens;
         let max_tail = self.config.context.tokens_at(COMPACT_KEEP_FRACTION);
         let cut = compaction_split(&self.history, max_tail);
         if cut < 2 {
@@ -453,7 +463,7 @@ impl Agent {
                 model: &self.config.model,
                 // The configured limit, not more: some providers refuse a larger one.
                 max_tokens: self.config.max_tokens.min(SUMMARY_MAX_TOKENS),
-                system: COMPACT_SYSTEM,
+                system: summary_system,
                 messages: &messages,
                 tools: &specs,
                 thinking_budget: None,
@@ -517,7 +527,7 @@ impl Agent {
         self.checkpoints().history_compacted(cut, prefix);
         self.save_replaced_history(events);
 
-        let tokens_after = self.usage_with(&[], &specs).tokens;
+        let tokens_after = self.usage_with(&[], &specs, turn_system).tokens;
         info!(tokens_before, tokens_after, "conversation compacted");
         emit(events, AgentEvent::ContextCompacted { messages: cut, tokens_before, tokens_after });
         Ok(Some(Compaction { messages: cut, tokens_before, tokens_after, usage }))
@@ -617,7 +627,7 @@ impl Agent {
         if let Some(lib) = &self.skills {
             prompt.push_str(&render_skills(&lib.snapshot()));
         }
-        // Read each time: a lesson saved this turn applies from the next step.
+        // A turn takes one snapshot so saved lessons apply from the next turn.
         if let Some(lessons) = &self.lessons {
             prompt.push_str(&lessons.render(true));
         }
@@ -635,7 +645,8 @@ impl Agent {
 
     /// Estimated size of the next request.
     pub fn context_usage(&self) -> ContextUsage {
-        self.usage_with(&[], &self.request_specs())
+        let specs = self.request_specs();
+        self.usage_with(&[], &specs, &self.system_prompt())
     }
 
     /// The tool definitions the next request carries: every tool, except that large MCP tool sets are
@@ -645,8 +656,8 @@ impl Agent {
     }
 
     /// Uncalibrated estimate of system prompt, tools, history and `pending`.
-    fn raw_estimate(&self, pending: &[Message], specs: &[ToolSpec]) -> u64 {
-        estimate_text(&self.system_prompt())
+    fn raw_estimate(&self, pending: &[Message], specs: &[ToolSpec], system: &str) -> u64 {
+        estimate_text(system)
             + specs
                 .iter()
                 .map(|s| estimate_text(&s.description) + estimate_text(&s.input_schema.to_string()))
@@ -656,9 +667,9 @@ impl Agent {
     }
 
     /// Estimate calibrated against the last real token count from the API.
-    fn usage_with(&self, pending: &[Message], specs: &[ToolSpec]) -> ContextUsage {
+    fn usage_with(&self, pending: &[Message], specs: &[ToolSpec], system: &str) -> ContextUsage {
         ContextUsage {
-            tokens: self.tracker.current(self.raw_estimate(pending, specs)),
+            tokens: self.tracker.current(self.raw_estimate(pending, specs, system)),
             window: self.config.context.window,
         }
     }
@@ -719,6 +730,7 @@ impl Agent {
             self.deferred.load(&name);
         }
         let mut specs;
+        let system = self.system_prompt();
         let first = Message { role: Role::User, content: input };
         let title = first.text();
         self.checkpoints().begin_turn(self.history.len(), title.lines().next().unwrap_or(""));
@@ -739,11 +751,10 @@ impl Agent {
         for step in 1..=self.config.max_steps {
             // Rebuilt each step: a tool loaded with tool_search in the last step is sent from now on.
             specs = self.request_specs();
-            let spent = self.fit_context(&pending, &specs, events).await;
+            let spent = self.fit_context(&pending, &specs, &system, events).await;
             usage.add(&spent);
 
             let messages = self.request_messages(&pending);
-            let system = self.system_prompt();
             let request = ModelRequest {
                 model: &self.config.model,
                 max_tokens: self.config.max_tokens,
@@ -811,7 +822,7 @@ impl Agent {
                     content: response.content,
                 });
             }
-            let raw = self.raw_estimate(&pending, &specs);
+            let raw = self.raw_estimate(&pending, &specs, &system);
             self.tracker.record(&response.usage, raw);
             debug!(step, context_tokens = self.tracker.current(raw), "context after response");
 
@@ -830,7 +841,7 @@ impl Agent {
                     continue;
                 }
                 self.commit(pending, events);
-                let context = self.usage_with(&[], &specs);
+                let context = self.usage_with(&[], &specs, &system);
                 info!(step, stop_reason = ?response.stop_reason, context_tokens = context.tokens, "turn finished");
                 return Ok(TurnOutcome {
                     stop_reason: response.stop_reason,
@@ -956,7 +967,7 @@ impl Agent {
     /// Keeps the next request within the context window: prunes old tool
     /// results first, then summarizes the older conversation if that was
     /// not enough. Returns tokens spent on a summary, if one was made.
-    async fn fit_context(&mut self, pending: &[Message], specs: &[ToolSpec], events: &EventSender) -> Usage {
+    async fn fit_context(&mut self, pending: &[Message], specs: &[ToolSpec], system: &str, events: &EventSender) -> Usage {
         let mut spent = Usage::default();
         let limits = self.config.context;
         // Always: file contents already written to disk don't need resending.
@@ -964,7 +975,7 @@ impl Agent {
         if calls > 0 {
             debug!(calls, freed, "compacted old file-writing tool inputs");
         }
-        let before = self.usage_with(pending, specs).tokens;
+        let before = self.usage_with(pending, specs, system).tokens;
         if before > limits.tokens_at(limits.prune_at) {
             let to_free = before.saturating_sub(limits.tokens_at(limits.prune_to));
             let (results, freed) =
@@ -982,8 +993,8 @@ impl Agent {
                 );
             }
         }
-        if limits.auto_compact && self.usage_with(pending, specs).tokens > limits.tokens_at(limits.prune_at) {
-            match self.compact(events).await {
+        if limits.auto_compact && self.usage_with(pending, specs, system).tokens > limits.tokens_at(limits.prune_at) {
+            match self.compact_with_prompt(events, system, system).await {
                 Ok(Some(c)) => spent = c.usage,
                 Ok(None) => {}
                 Err(err) => {
@@ -995,7 +1006,7 @@ impl Agent {
                 }
             }
         }
-        let now = self.usage_with(pending, specs);
+        let now = self.usage_with(pending, specs, system);
         if now.tokens > limits.tokens_at(limits.warn_at) {
             warn!(tokens = now.tokens, window = now.window, "context nearly full");
             emit(
@@ -1585,6 +1596,29 @@ mod tests {
             .filter(|b| matches!(b, ContentBlock::ToolResult { content, .. } if content == PRUNED_PLACEHOLDER))
             .count();
         assert!(pruned >= 1);
+    }
+
+    #[tokio::test]
+    async fn a_saved_lesson_changes_the_system_prompt_on_the_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let lesson = "Prefer literal paths when a name contains brackets.";
+        let client = Arc::new(ScriptedClient::new([
+            tool_response("t1", "remember_lesson", json!({"lesson": lesson})),
+            text_response("saved"),
+            text_response("done"),
+        ]));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        agent.set_lessons(crate::lessons::Lessons::new(None, Some(dir.path())));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        agent.run_turn("save a lesson", &tx, &cancel).await.unwrap();
+        agent.run_turn("use the lesson", &tx, &cancel).await.unwrap();
+
+        let prompts = client.systems();
+        assert_eq!(prompts[0], prompts[1]);
+        assert!(!prompts[0].contains(lesson));
+        assert!(prompts[2].contains(lesson));
     }
 
     #[tokio::test]
