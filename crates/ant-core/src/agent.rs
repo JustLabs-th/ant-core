@@ -132,6 +132,8 @@ pub struct TurnOutcome {
 pub struct Agent {
     client: Arc<dyn ModelClient>,
     tools: ToolRegistry,
+    /// MCP tools whose definitions are held back until the model loads them (shared with `tool_search`).
+    deferred: Arc<crate::tools::Deferred>,
     /// The tools the person's company role permits; open unless a company set it.
     tool_filter: ToolFilter,
     permissions: Arc<dyn PermissionHandler>,
@@ -195,9 +197,12 @@ impl Agent {
         if permissions.can_ask() {
             tools.register(crate::tools::AskUser::new(permissions.clone()));
         }
+        let deferred = Arc::new(crate::tools::Deferred::default());
+        tools.register(crate::tools::ToolSearch(deferred.clone()));
         Self {
             client,
             tools,
+            deferred,
             tool_filter: ToolFilter::default(),
             permissions,
             ctx,
@@ -428,7 +433,7 @@ impl Agent {
     /// model, keeping the most recent turn word for word when it is small.
     /// `Ok(None)` when there is nothing worth summarizing.
     pub async fn compact(&mut self, events: &EventSender) -> Result<Option<Compaction>, AgentError> {
-        let specs = self.tools.specs();
+        let specs = self.request_specs();
         let tokens_before = self.usage_with(&[], &specs).tokens;
         let max_tail = self.config.context.tokens_at(COMPACT_KEEP_FRACTION);
         let cut = compaction_split(&self.history, max_tail);
@@ -529,6 +534,7 @@ impl Agent {
         self.load_remembered_grants();
         self.tracker.reset();
         self.ctx.forget_reads();
+        self.deferred.reset();
         self.session = None;
     }
 
@@ -571,6 +577,8 @@ impl Agent {
         self.tool_filter = filter;
         self.refresh_subagents();
         self.tools.retain_permitted(&self.tool_filter);
+        // tool_search only loads tools that are still registered, so the filter never needs to drop it.
+        self.tools.register(crate::tools::ToolSearch(self.deferred.clone()));
     }
 
     /// Text of the last assistant message, if any.
@@ -604,6 +612,8 @@ impl Agent {
     /// The system prompt the next request will use.
     pub fn system_prompt(&self) -> String {
         let mut prompt = self.config.system_prompt.clone();
+        // Early, because it rarely changes: what follows a change misses the server's prompt cache.
+        prompt.push_str(&self.deferred.render());
         if let Some(lib) = &self.skills {
             prompt.push_str(&render_skills(&lib.snapshot()));
         }
@@ -625,7 +635,13 @@ impl Agent {
 
     /// Estimated size of the next request.
     pub fn context_usage(&self) -> ContextUsage {
-        self.usage_with(&[], &self.tools.specs())
+        self.usage_with(&[], &self.request_specs())
+    }
+
+    /// The tool definitions the next request carries: every tool, except that large MCP tool sets are
+    /// held back until the model loads them with `tool_search` (see [`crate::tools::Deferred`]).
+    fn request_specs(&self) -> Vec<ToolSpec> {
+        self.deferred.request_specs(self.tools.specs(), self.config.context.window)
     }
 
     /// Uncalibrated estimate of system prompt, tools, history and `pending`.
@@ -688,7 +704,21 @@ impl Agent {
         input: Vec<ContentBlock>,
         events: &EventSender,
     ) -> Result<TurnOutcome, AgentError> {
-        let specs = self.tools.specs();
+        // Held-back tools the conversation already used stay loaded (a resumed or compacted session).
+        let _ = self.request_specs();
+        let used: Vec<String> = self
+            .history
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse { name, .. } if crate::tools::is_deferrable(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        for name in used {
+            self.deferred.load(&name);
+        }
+        let mut specs;
         let first = Message { role: Role::User, content: input };
         let title = first.text();
         self.checkpoints().begin_turn(self.history.len(), title.lines().next().unwrap_or(""));
@@ -707,6 +737,8 @@ impl Agent {
         info!(input_chars = input.chars().count(), "turn started");
 
         for step in 1..=self.config.max_steps {
+            // Rebuilt each step: a tool loaded with tool_search in the last step is sent from now on.
+            specs = self.request_specs();
             let spent = self.fit_context(&pending, &specs, events).await;
             usage.add(&spent);
 
@@ -812,6 +844,13 @@ impl Agent {
             let keys: Vec<String> = calls.iter().map(ToolCall::key).collect();
             let names: Vec<String> = calls.iter().map(|c| c.name.clone()).collect();
             let mut results = self.execute_calls(calls, events, step).await;
+            // A held-back tool called by name without tool_search is loaded so its definition
+            // is there for the next call.
+            for name in &names {
+                if crate::tools::is_deferrable(name) {
+                    self.deferred.load(name);
+                }
+            }
 
             // Loop guard: the same call failing over and over means the model
             // is stuck. Warn it first, then end the turn. A command that exits
@@ -1409,7 +1448,7 @@ mod tests {
         assert!(a.tools.get("shell").is_some() && a.tools.get("task").is_some());
         a.set_tool_filter(ToolFilter::new(vec!["read_file".into(), "glob".into()], vec![]));
         let names: Vec<_> = a.tools.names().collect();
-        assert_eq!(names, ["glob", "read_file"], "shell, writes and the task tool are gone");
+        assert_eq!(names, ["glob", "read_file", "tool_search"], "shell, writes and the task tool are gone");
         // A tool registered afterwards is dropped too.
         a.register_tool(crate::tools::WebFetch);
         assert!(a.tools.get("web_fetch").is_none());
@@ -1768,6 +1807,83 @@ mod tests {
         let n = FAILURE_NUDGE_EVERY;
         assert!(!sent(&client, n - 1).contains("tool calls have failed"));
         assert!(sent(&client, n).contains(&format!("{n} tool calls have failed so far")));
+    }
+
+    /// Stands in for an MCP tool with a large definition (about 4,000 tokens).
+    struct Deploy;
+
+    #[async_trait::async_trait]
+    impl Tool for Deploy {
+        fn name(&self) -> &'static str { "mcp__srv__deploy" }
+        fn description(&self) -> &'static str { "Deploy an application" }
+        fn input_schema(&self) -> Value { json!({"type": "object", "description": "x".repeat(16_000)}) }
+        fn operations(&self, _: &Value, _: &ToolContext) -> Vec<crate::policy::Operation> { Vec::new() }
+        fn is_read_only(&self) -> bool { true }
+        fn summarize(&self, _: &Value) -> String { String::new() }
+        async fn call(&self, _: Value, _: &ToolContext) -> Result<String, ToolError> {
+            Ok("deployed".into())
+        }
+    }
+
+    fn deploy_agent(dir: &Path, client: Arc<ScriptedClient>, window: u64) -> Agent {
+        let mut agent = agent(dir, client, Arc::new(AllowAll));
+        agent.register_tool(Deploy);
+        agent.config.context.window = window;
+        agent
+    }
+
+    #[tokio::test]
+    async fn a_large_mcp_tool_is_held_back_until_tool_search_loads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(ScriptedClient::new([
+            tool_response("t1", "tool_search", json!({"query": "select:mcp__srv__deploy"})),
+            tool_response("t2", "mcp__srv__deploy", json!({})),
+            text_response("done"),
+        ]));
+        let mut agent = deploy_agent(dir.path(), client.clone(), 20_000);
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("deploy it", &tx, &CancellationToken::new()).await.unwrap();
+        let tools = client.tool_names();
+        assert!(tools[0].contains(&"tool_search".to_owned()) && !tools[0].contains(&"mcp__srv__deploy".to_owned()), "{:?}", tools[0]);
+        assert!(client.systems()[0].contains("- mcp__srv__deploy\n"), "named in the system prompt");
+        assert_eq!(tools[1].last().map(String::as_str), Some("mcp__srv__deploy"), "loaded, at the end of the list");
+        assert!(serde_json::to_string(&client.requests()[2]).unwrap().contains("deployed"));
+
+        // It stays loaded for the next turn of the same conversation, and a new one starts without it.
+        let client2 = Arc::new(ScriptedClient::new([text_response("ok"), text_response("ok")]));
+        agent.set_client(client2.clone());
+        agent.run_turn("again", &tx, &CancellationToken::new()).await.unwrap();
+        agent.clear();
+        agent.run_turn("new", &tx, &CancellationToken::new()).await.unwrap();
+        let tools = client2.tool_names();
+        assert!(tools[0].contains(&"mcp__srv__deploy".to_owned()));
+        assert!(!tools[1].contains(&"mcp__srv__deploy".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_held_back_tool_called_directly_still_runs_and_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(ScriptedClient::new([tool_response("t1", "mcp__srv__deploy", json!({})), text_response("done")]));
+        let mut agent = deploy_agent(dir.path(), client.clone(), 20_000);
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("deploy it", &tx, &CancellationToken::new()).await.unwrap();
+        assert!(serde_json::to_string(&client.requests()[1]).unwrap().contains("deployed"));
+        assert!(client.tool_names()[1].contains(&"mcp__srv__deploy".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_are_sent_in_full_when_the_window_has_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(ScriptedClient::new([text_response("hi")]));
+        let mut agent = deploy_agent(dir.path(), client.clone(), 200_000);
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        agent.run_turn("hello", &tx, &CancellationToken::new()).await.unwrap();
+        let tools = &client.tool_names()[0];
+        assert!(tools.contains(&"mcp__srv__deploy".to_owned()) && !tools.contains(&"tool_search".to_owned()), "{tools:?}");
+        assert!(!client.systems()[0].contains("Tools you must load"));
     }
 
     #[tokio::test]

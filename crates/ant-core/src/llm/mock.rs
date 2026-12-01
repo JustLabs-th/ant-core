@@ -15,6 +15,8 @@ use crate::types::{ContentBlock, Message, ModelResponse, StopReason, Usage};
 pub struct ScriptedClient {
     responses: Mutex<VecDeque<ModelResponse>>,
     requests: Mutex<Vec<Vec<Message>>>,
+    /// The system prompt and tool names of every request, in the same order as `requests`.
+    sent: Mutex<Vec<(String, Vec<String>)>>,
 }
 
 impl ScriptedClient {
@@ -22,7 +24,18 @@ impl ScriptedClient {
         Self {
             responses: Mutex::new(responses.into_iter().collect()),
             requests: Mutex::default(),
+            sent: Mutex::default(),
         }
+    }
+
+    /// The names of the tools every request carried.
+    pub fn tool_names(&self) -> Vec<Vec<String>> {
+        self.sent.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(_, t)| t.clone()).collect()
+    }
+
+    /// The system prompt of every request.
+    pub fn systems(&self) -> Vec<String> {
+        self.sent.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(s, _)| s.clone()).collect()
     }
 
     /// The `messages` of every request received so far.
@@ -45,6 +58,10 @@ impl ModelClient for ScriptedClient {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(request.messages.to_vec());
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((request.system.to_owned(), request.tools.iter().map(|t| t.name.clone()).collect()));
         let response = self
             .responses
             .lock()
