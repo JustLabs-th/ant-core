@@ -453,14 +453,21 @@ impl Agent {
         let mut summary = String::new();
         let mut usage = Usage::default();
         let mut cut_short = false;
-        for round in 0..=SUMMARY_CONTINUATIONS {
+        let mut round = 0;
+        // The turn's own prompt and tools keep the server's prompt cache, but with tools on offer
+        // the model may call one instead of summarizing. Then ask once more with the summary-only
+        // prompt and no tools, rather than giving up and trying again every step.
+        let mut without_tools = false;
+        loop {
+            let (system, tools): (&str, &[ToolSpec]) =
+                if without_tools { (COMPACT_SYSTEM, &[]) } else { (summary_system, &specs) };
             let request = ModelRequest {
                 model: &self.config.model,
                 // The configured limit, not more: some providers refuse a larger one.
                 max_tokens: self.config.max_tokens.min(SUMMARY_MAX_TOKENS),
-                system: summary_system,
+                system,
                 messages: &messages,
-                tools: &specs,
+                tools,
                 thinking_budget: None,
             };
             let response = self.client.send(&request, &|_| {}).await?;
@@ -469,7 +476,12 @@ impl Agent {
             if response.stop_reason == StopReason::ToolUse
                 || response.content.iter().any(|block| matches!(block, ContentBlock::ToolUse { .. }))
             {
-                return Err(AgentError::CompactionToolCall);
+                if without_tools {
+                    return Err(AgentError::CompactionToolCall);
+                }
+                warn!("the summary request called a tool; asking again without tools");
+                without_tools = true;
+                continue;
             }
             let part: String = response
                 .content
@@ -484,6 +496,7 @@ impl Agent {
             if !cut_short || round == SUMMARY_CONTINUATIONS {
                 break;
             }
+            round += 1;
             info!(round, "summary hit max_tokens; asking for the rest");
             messages.push(Message {
                 role: Role::Assistant,
@@ -1712,8 +1725,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut bad_summary = tool_response("unexpected", "write_file", json!({"path": "unexpected.txt", "content": "no"}));
         bad_summary.content.insert(0, ContentBlock::Text { text: "Partial summary".to_owned() });
-        let client = Arc::new(ScriptedClient::new([text_response("Original answer"), bad_summary]));
-        let mut agent = agent(dir.path(), client, Arc::new(AllowAll));
+        // Even the retry without tools calls one: give up and leave the history alone.
+        let client = Arc::new(ScriptedClient::new([text_response("Original answer"), bad_summary.clone(), bad_summary]));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
         let (tx, _rx) = mpsc::unbounded_channel();
         agent.run_turn("remember the original", &tx, &CancellationToken::new()).await.unwrap();
         let before = serde_json::to_value(agent.history()).unwrap();
@@ -1721,6 +1735,33 @@ mod tests {
         assert!(matches!(agent.compact(&tx).await, Err(AgentError::CompactionToolCall)));
         assert_eq!(serde_json::to_value(agent.history()).unwrap(), before);
         assert!(!dir.path().join("unexpected.txt").exists());
+        assert_eq!(client.requests().len(), 3, "one retry, not more");
+    }
+
+    #[tokio::test]
+    async fn a_summary_that_calls_a_tool_is_asked_again_without_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_summary = tool_response("unexpected", "write_file", json!({"path": "unexpected.txt", "content": "no"}));
+        let client = Arc::new(ScriptedClient::new([
+            text_response("Original answer"),
+            text_response("Second answer"),
+            bad_summary,
+            text_response("The user asked twice; nothing is left to do."),
+        ]));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        agent.run_turn("first", &tx, &CancellationToken::new()).await.unwrap();
+        agent.run_turn("second", &tx, &CancellationToken::new()).await.unwrap();
+
+        // The automatic path passes the turn's prompt and tools first.
+        let system = agent.system_prompt();
+        let done = agent.compact_with_prompt(&tx, &system, &system).await.unwrap();
+        assert!(done.is_some(), "the retry's summary was used");
+        assert!(serde_json::to_string(agent.history()).unwrap().contains("nothing is left to do"));
+        assert!(!dir.path().join("unexpected.txt").exists());
+        let (systems, tools) = (client.systems(), client.tool_names());
+        assert!(!tools[2].is_empty() && systems[2] == system, "first try: the turn's prompt and tools");
+        assert!(tools[3].is_empty() && systems[3] == COMPACT_SYSTEM, "retry: summary prompt, no tools");
     }
 
     #[tokio::test]
