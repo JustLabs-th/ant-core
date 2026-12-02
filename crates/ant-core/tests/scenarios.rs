@@ -706,7 +706,7 @@ async fn session_log_records_how_long_each_step_took() {
 async fn long_investigation_without_changes_gets_a_nudge() {
     let dir = project();
     let root = root(&dir);
-    let mut script: Vec<ModelResponse> = (0..30)
+    let mut script: Vec<ModelResponse> = (0..20)
         .map(|i| calls(vec![tool(&format!("g{i}"), "glob", json!({"pattern": format!("*{i}")}))]))
         .collect();
     script.push(text_response("done"));
@@ -715,10 +715,11 @@ async fn long_investigation_without_changes_gets_a_nudge() {
     run(&mut agent, "look around").await.result.unwrap();
     let requests = model.requests();
     let at = |n: usize| serde_json::to_string(&requests[n]).unwrap();
-    assert!(!at(29).contains("steps in a row without changing"), "no nudge before 30 steps");
-    let nudge = at(30);
-    assert!(nudge.contains("30 steps in a row without changing a file"), "nudged after 30");
+    assert!(!at(19).contains("steps in a row without changing"), "no nudge before 20 steps");
+    let nudge = at(20);
+    assert!(nudge.contains("20 steps in a row without changing a file"), "nudged after 20");
     assert!(nudge.contains("report your findings"));
+    assert!(nudge.contains("suggests a fix, apply it"));
     assert!(!nudge.contains("make the change now"));
 }
 

@@ -295,8 +295,8 @@ struct OutputInput {
     /// or the command ends.
     #[serde(default)]
     wait_seconds: Option<u64>,
-    /// With wait_seconds: keep waiting until this text appears in the output, e.g. "Ready"
-    /// or "Local:" for a dev server.
+    /// With wait_seconds: wait for this exact, case-sensitive substring in the output.
+    /// Use a literal such as "Ready" or "Route (app)"; regex and alternation are not supported.
     #[serde(default)]
     until: Option<String>,
 }

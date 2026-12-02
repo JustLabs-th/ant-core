@@ -165,6 +165,9 @@ pub enum AgentError {
     #[error("the turn was cancelled")]
     Cancelled,
 
+    #[error("stopped after {attempts} shell failures without a successful edit or user answer")]
+    ShellFailureBudget { attempts: usize },
+
     #[error("stopped because `{tool}` failed {attempts} times this turn with the same input")]
     RepeatedToolFailure { tool: String, attempts: usize },
 }
@@ -179,6 +182,7 @@ impl AgentError {
             Self::RepeatedToolFailure { .. } => {
                 Some("the model got stuck; rephrase the request or give it more specific guidance")
             }
+            Self::ShellFailureBudget { .. } => Some("switch to a different debugging method or use dedicated file tools"),
             Self::Cancelled | Self::CompactionToolCall => None,
         }
     }
@@ -186,7 +190,7 @@ impl AgentError {
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::Llm(e) => e.request_id(),
-            Self::MaxStepsExceeded { .. } | Self::Cancelled | Self::CompactionToolCall | Self::RepeatedToolFailure { .. } => None,
+            Self::MaxStepsExceeded { .. } | Self::Cancelled | Self::CompactionToolCall | Self::RepeatedToolFailure { .. } | Self::ShellFailureBudget { .. } => None,
         }
     }
 }

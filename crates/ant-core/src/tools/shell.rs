@@ -87,10 +87,15 @@ fn track_directory(script: &str, path: &Path) -> String {
     if cfg!(windows) {
         let path = path.replace('\'', "''");
         format!(
+            // `exit` in a `-Command` script drops output the formatter still holds (tables from
+            // Get-Location, Select-Object, ...) and everything printed after it, so the script's
+            // output goes through Out-Default first (dot-sourced: `cd` and variables still apply)
+            // and the exit comes last, outside the try.
+            //
             // PowerShell 5.1 turns a native program's stderr into an error record when it is
             // redirected (`2>$null`, `2>&1`), so `$?` is false even though the program exited 0.
             // When that record is the last error and the exit code is 0, the command succeeded.
-            "$global:LASTEXITCODE = 0\n$Error.Clear()\ntry {{\n{script}\n            if ($?) {{ exit 0 }}\n            if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n            if ($Error.Count -gt 0 -and \"$($Error[0].FullyQualifiedErrorId)\" -like 'NativeCommandError*') {{ exit 0 }}\nexit 1\n            }} finally {{\n            [IO.File]::WriteAllText('{path}', (Get-Location).ProviderPath)\n}}"
+            "$global:LASTEXITCODE = 0\n$Error.Clear()\n$antExit = 1\ntry {{\n. {{\n{script}\n            $antOk = $?\n}} | Out-Default\n            $antExit = if ($antOk) {{ 0 }} elseif ($LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} elseif ($Error.Count -gt 0 -and \"$($Error[0].FullyQualifiedErrorId)\" -like 'NativeCommandError*') {{ 0 }} else {{ 1 }}\n            }} finally {{\n            [IO.File]::WriteAllText('{path}', (Get-Location).ProviderPath)\n}}\nexit $antExit"
         )
     } else {
         let path = path.replace('\'', "'\\''");
@@ -374,22 +379,22 @@ pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(pipe: &mut Opti
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 capture.push(&chunk[..n]);
-                if shown >= LIVE_BYTES {
-                    if !told {
-                        told = true;
-                        live("\n[... a lot of output: the rest is not shown live; the result keeps its start and end ...]\n");
-                    }
-                    continue;
-                }
-                shown += n;
-                incomplete.extend_from_slice(&chunk[..n]);
+                let allowed = n.min(LIVE_BYTES - shown);
+                shown += allowed;
+                incomplete.extend_from_slice(&chunk[..allowed]);
                 let valid = match std::str::from_utf8(&incomplete) {
                     Ok(_) => incomplete.len(),
                     Err(e) if e.error_len().is_none() => e.valid_up_to(),
                     Err(_) => incomplete.len(),
                 };
-                live(&String::from_utf8_lossy(&incomplete[..valid]));
-                incomplete.drain(..valid);
+                if valid > 0 {
+                    live(&String::from_utf8_lossy(&incomplete[..valid]));
+                    incomplete.drain(..valid);
+                }
+                if allowed < n && !told {
+                    told = true;
+                    live("\n[... a lot of output: the rest is not shown live; the result keeps its start and end ...]\n");
+                }
             }
         }
     }
@@ -480,6 +485,26 @@ mod tests {
         // A real non-zero exit is kept.
         let out = shell.call(json!({"command": "cmd /c \"echo err 1>&2 & exit 3\" 2>$null"}), &ctx).await.unwrap();
         assert!(out.starts_with("exit code: 3"), "{out}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn formatted_output_and_what_follows_it_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let shell = Shell::default();
+        // Tables are buffered by the formatter; an early `exit` used to drop them and the
+        // lines after them, leaving "(no output)".
+        let out = shell
+            .call(json!({"command": "Get-ChildItem -Directory | Select-Object Name; echo after-table"}), &ctx)
+            .await
+            .unwrap();
+        assert!(out.starts_with("exit code: 0"), "{out}");
+        assert!(out.contains("sub") && out.contains("after-table"), "{out}");
+        // Variables and directory changes still apply in the command's own scope.
+        let out = shell.call(json!({"command": "$v = 5; cd sub; \"v=$v\"; Get-Location"}), &ctx).await.unwrap();
+        assert!(out.contains("v=5") && out.contains("sub"), "{out}");
     }
 
     #[test]

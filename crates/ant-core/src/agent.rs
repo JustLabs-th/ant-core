@@ -801,6 +801,7 @@ impl Agent {
         let mut lesson_reminded = false;
         // Failed calls this turn, and the count at which the model is next nudged.
         let mut failed_calls = 0usize;
+        let mut shell_failures = 0usize;
         let mut next_failure_nudge = FAILURE_NUDGE_EVERY;
         // Steps since the task list was last updated, counted while it has open items.
         let mut since_plan_update = 0usize;
@@ -937,10 +938,23 @@ impl Agent {
             for ((key, name), block) in keys.iter().zip(&names).zip(results.iter_mut()) {
                 let ContentBlock::ToolResult { content, is_error, .. } = block else { continue };
                 if !failed_call(content, *is_error) {
+                    if advances_task(name, content) {
+                        shell_failures = 0;
+                    }
                     failures.remove(key);
                     continue;
                 }
                 failed_calls += 1;
+                if name == "shell" {
+                    shell_failures += 1;
+                    if matches!(shell_failures, SHELL_FAILURE_WARN_AT | SHELL_FAILURE_STOP_AT) {
+                        content.push_str(&format!(
+                            "\n\n[ant] {shell_failures} shell calls have failed without a successful edit or user answer. \
+                             For file lookups, switch to the dedicated glob, grep, or read_file tools if available. \
+                             For other commands, check the error and change approach before using shell again."
+                        ));
+                    }
+                }
                 let n = failures.entry(key.clone()).or_insert(0);
                 *n += 1;
                 if *n >= REPEAT_WARN_AT {
@@ -986,9 +1000,8 @@ impl Agent {
             // Investigations can be read-only. Nudge away from repeated checks
             // without assuming the task needs an edit.
             if names.iter().zip(&results).any(|(name, result)| {
-                ACTING_TOOLS.contains(&name.as_str())
-                    && matches!(result, ContentBlock::ToolResult { content, is_error: false, .. }
-                        if name != "ask_user" || content.starts_with("The user answered:"))
+                matches!(result, ContentBlock::ToolResult { content, is_error: false, .. }
+                    if advances_task(name, content))
             }) {
                 looking = 0;
             } else {
@@ -1000,7 +1013,9 @@ impl Agent {
                     content.push_str(&format!(
                         "\n\n[ant] {looking} steps in a row without changing a file or asking the user. \
                          Avoid repeating checks. If the task only asks for review or investigation and you have enough evidence, \
-                         report your findings. Otherwise take the next authorized step or explain the blocker."
+                         report your findings. If an error message or what you have read already suggests a fix, \
+                         apply it and check the result instead of reading further. Otherwise take the next \
+                         authorized step or explain the blocker."
                     ));
                 }
             }
@@ -1049,6 +1064,9 @@ impl Agent {
             self.commit(std::mem::take(&mut pending), events);
             if let Some((tool, attempts)) = stuck {
                 return Err(AgentError::RepeatedToolFailure { tool, attempts });
+            }
+            if shell_failures >= SHELL_FAILURE_STOP_AT {
+                return Err(AgentError::ShellFailureBudget { attempts: shell_failures });
             }
         }
 
@@ -1469,7 +1487,7 @@ const MAX_CONTINUATIONS: usize = 3;
 const ACTING_TOOLS: &[&str] = &["write_file", "edit_file", "multi_edit", "notebook_edit", "xlsx_edit", "docx_edit", "create_skill", "ask_user"];
 /// Steps of only looking around before the model is nudged (and again every
 /// this many after).
-const LOOKING_NUDGE_EVERY: usize = 30;
+const LOOKING_NUDGE_EVERY: usize = 20;
 
 /// Added to the first result that works after a failure, when lessons are on.
 const LESSON_REMINDER: &str = "\n\n[ant] That worked after an earlier failure. If what fixed it is \
@@ -1480,6 +1498,12 @@ const LESSON_REMINDER: &str = "\n\n[ant] That worked after an earlier failure. I
 fn failed_call(content: &str, is_error: bool) -> bool {
     is_error || content.strip_prefix("exit code: ").is_some_and(|rest| !rest.starts_with("0\n") && !rest.starts_with("0\r"))
 }
+fn advances_task(name: &str, content: &str) -> bool {
+    ACTING_TOOLS.contains(&name) && (name != "ask_user" || content.starts_with("The user answered:"))
+}
+
+const SHELL_FAILURE_WARN_AT: usize = 3;
+const SHELL_FAILURE_STOP_AT: usize = 8;
 const REPEAT_WARN_AT: usize = 3;
 const REPEAT_STOP_AT: usize = 5;
 /// Failed calls in one turn (any tool, any input) before the model is told to
@@ -2103,18 +2127,18 @@ mod tests {
 
     /// Answers like the shell tool, `exit code: N` first. N is the input's `exit`,
     /// else the next of the queued codes (so one unchanged call can fail, then work).
-    struct Command(std::sync::Mutex<std::collections::VecDeque<i64>>);
+    struct Command(&'static str, std::sync::Mutex<std::collections::VecDeque<i64>>);
 
     #[async_trait::async_trait]
     impl Tool for Command {
-        fn name(&self) -> &'static str { "command" }
+        fn name(&self) -> &'static str { self.0 }
         fn description(&self) -> &'static str { "runs a pretend command" }
         fn input_schema(&self) -> Value { json!({"type": "object"}) }
         fn operations(&self, _: &Value, _: &ToolContext) -> Vec<crate::policy::Operation> { Vec::new() }
         fn is_read_only(&self) -> bool { true }
         fn summarize(&self, _: &Value) -> String { String::new() }
         async fn call(&self, input: Value, _: &ToolContext) -> Result<String, ToolError> {
-            let queued = self.0.lock().unwrap().pop_front();
+            let queued = self.1.lock().unwrap().pop_front();
             let exit = input["exit"].as_i64().or(queued).unwrap_or(0);
             Ok(format!("exit code: {exit}\n--- stdout ---\nran {}\n", input["n"]))
         }
@@ -2126,7 +2150,7 @@ mod tests {
 
     fn command_agent_with_exits(dir: &Path, client: Arc<ScriptedClient>, exits: &[i64]) -> Agent {
         let mut tools = ToolRegistry::new();
-        tools.register(Command(std::sync::Mutex::new(exits.iter().copied().collect())));
+        tools.register(Command("command", std::sync::Mutex::new(exits.iter().copied().collect())));
         Agent::new(client, tools, Arc::new(AllowAll), ToolContext::new(dir), AgentConfig::new("m", dir))
     }
 
@@ -2175,6 +2199,28 @@ mod tests {
         let n = FAILURE_NUDGE_EVERY;
         assert!(!sent(&client, n - 1).contains("tool calls have failed"));
         assert!(sent(&client, n).contains(&format!("{n} tool calls have failed so far")));
+    }
+
+    #[tokio::test]
+    async fn shell_failure_budget_catches_different_inputs_even_with_successful_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = Vec::new();
+        for i in 0..SHELL_FAILURE_STOP_AT {
+            script.push(tool_response(&format!("bad{i}"), "shell", json!({"exit": 1, "n": i})));
+            if i + 1 < SHELL_FAILURE_STOP_AT {
+                script.push(tool_response(&format!("ok{i}"), "shell", json!({"exit": 0, "n": i})));
+            }
+        }
+        let client = Arc::new(ScriptedClient::new(script));
+        let mut agent = agent(dir.path(), client.clone(), Arc::new(AllowAll));
+        agent.register_tool(Command("shell", std::sync::Mutex::default()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let err = agent.run_turn("debug the page", &tx, &CancellationToken::new()).await.unwrap_err();
+        assert!(matches!(err, AgentError::ShellFailureBudget { attempts: SHELL_FAILURE_STOP_AT }));
+        assert!(sent(&client, 2 * SHELL_FAILURE_WARN_AT - 1).contains("dedicated glob, grep, or read_file"));
+        assert_eq!(client.requests().len(), 2 * SHELL_FAILURE_STOP_AT - 1);
+        assert_eq!(agent.history().last().unwrap().role, Role::User);
     }
 
     /// Stands in for an MCP tool with a large definition (about 4,000 tokens).
