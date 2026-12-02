@@ -82,10 +82,12 @@ impl Shell {
 }
 
 /// Capture the final directory separately so it never enters streamed output.
-fn track_directory(script: &str, path: &Path) -> String {
-    let path = path.to_string_lossy();
+fn track_directory(script: &str, path: Option<&Path>) -> String {
     if cfg!(windows) {
-        let path = path.replace('\'', "''");
+        // Without a path (inside a sandbox, which cannot write there) the directory is not carried over.
+        let record = path.map_or_else(String::new, |p| {
+            format!("[IO.File]::WriteAllText('{}', (Get-Location).ProviderPath)", p.to_string_lossy().replace('\'', "''"))
+        });
         format!(
             // `exit` in a `-Command` script drops output the formatter still holds (tables from
             // Get-Location, Select-Object, ...) and everything printed after it, so the script's
@@ -95,11 +97,13 @@ fn track_directory(script: &str, path: &Path) -> String {
             // PowerShell 5.1 turns a native program's stderr into an error record when it is
             // redirected (`2>$null`, `2>&1`), so `$?` is false even though the program exited 0.
             // When that record is the last error and the exit code is 0, the command succeeded.
-            "$global:LASTEXITCODE = 0\n$Error.Clear()\n$antExit = 1\ntry {{\n. {{\n{script}\n            $antOk = $?\n}} | Out-Default\n            $antExit = if ($antOk) {{ 0 }} elseif ($LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} elseif ($Error.Count -gt 0 -and \"$($Error[0].FullyQualifiedErrorId)\" -like 'NativeCommandError*') {{ 0 }} else {{ 1 }}\n            }} finally {{\n            [IO.File]::WriteAllText('{path}', (Get-Location).ProviderPath)\n}}\nexit $antExit"
+            "$global:LASTEXITCODE = 0\n$Error.Clear()\n$antExit = 1\ntry {{\n. {{\n{script}\n            $antOk = $?\n}} | Out-Default\n            $antExit = if ($antOk) {{ 0 }} elseif ($LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} elseif ($Error.Count -gt 0 -and \"$($Error[0].FullyQualifiedErrorId)\" -like 'NativeCommandError*') {{ 0 }} else {{ 1 }}\n            }} finally {{\n            {record}\n}}\nexit $antExit"
         )
-    } else {
-        let path = path.replace('\'', "'\\''");
+    } else if let Some(path) = path {
+        let path = path.to_string_lossy().replace('\'', "'\\''");
         format!("trap 'pwd -P > \"$ANT_SHELL_CWD_FILE\"' EXIT\nANT_SHELL_CWD_FILE='{path}'\n{script}")
+    } else {
+        script.to_owned()
     }
 }
 
@@ -120,6 +124,24 @@ pub(crate) fn command_for(script: &str) -> Command {
         c.env_remove(key);
     }
     c
+}
+
+/// The command that runs `script` for the shell tool: an ordinary one, or one inside the sandbox when the
+/// person's settings or the company ask for it. If the sandbox cannot be used there is no command at all:
+/// running without it would defeat the setting.
+fn shell_command(script: &str, cwd: &Path, ctx: &ToolContext) -> Result<Command, ToolError> {
+    if !ctx.sandbox.is_on() {
+        return Ok(command_for(script));
+    }
+    let args = ["-NoProfile", "-NonInteractive", "-Command", script].map(str::to_owned);
+    let launcher = crate::sandbox::launcher_command(&ctx.sandbox, cwd, "powershell.exe", &args)
+        .map_err(|e| ToolError::Failed(format!("the shell is off: {e}")))?;
+    let mut command = Command::from(launcher);
+    for key in HIDDEN_ENV {
+        command.env_remove(key);
+    }
+    no_window(&mut command);
+    Ok(command)
 }
 
 /// Runs a child without a console window. From the desktop app (which has no
@@ -232,7 +254,7 @@ impl Tool for Shell {
             }
         };
         if input.run_in_background {
-            let mut command = command_for(&input.command);
+            let mut command = shell_command(&input.command, &cwd, ctx)?;
             command
                 .current_dir(&cwd)
                 .stdin(Stdio::null())
@@ -253,10 +275,15 @@ impl Tool for Shell {
             return Ok(out);
 
         }
-        let location_dir = tempfile::tempdir()
-            .map_err(|e| ToolError::io("create a shell location directory in", &std::env::temp_dir(), e))?;
-        let location = location_dir.path().join("cwd");
-        let mut command = command_for(&track_directory(&input.command, &location));
+        // Where the command writes the directory it ended in. A sandboxed command cannot write there, so a
+        // directory change does not carry over to the next call.
+        let location_dir = if ctx.sandbox.is_on() {
+            None
+        } else {
+            Some(tempfile::tempdir().map_err(|e| ToolError::io("create a shell location directory in", &std::env::temp_dir(), e))?)
+        };
+        let location = location_dir.as_ref().map(|dir| dir.path().join("cwd"));
+        let mut command = shell_command(&track_directory(&input.command, location.as_deref()), &cwd, ctx)?;
         command
             .current_dir(&cwd)
             .stdin(Stdio::null())
@@ -305,7 +332,7 @@ impl Tool for Shell {
         if stdout.trim().is_empty() && stderr.trim().is_empty() {
             out.push_str("(no output)\n");
         }
-        let end_dir = std::fs::read_to_string(&location).ok()
+        let end_dir = location.as_deref().and_then(|file| std::fs::read_to_string(file).ok())
             .map(|path| PathBuf::from(path.trim_end_matches(['\r', '\n'])))
             .filter(|path| path.is_absolute() && path.is_dir());
         if let Some(path) = &end_dir {

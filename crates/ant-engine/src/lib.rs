@@ -29,6 +29,7 @@ use ant_core::{
     PermissionRequest, PolicyConfig, Question, Role, SessionStore, SkillLibrary, TodoStatus, ToolContext, ToolRegistry, Usage,
     error_chain, load_context_files, load_custom, load_settings_files, skill_prompt,
 };
+use ant_core::sandbox::{SandboxConfig, SandboxMode};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -607,7 +608,7 @@ async fn build_agent(
             Err(e) => eprintln!("company deny rule skipped: {e}"),
         }
     }
-    let company_instructions = rules.instructions;
+    let company_instructions = rules.instructions.clone();
     let files = load_context_files(cwd, Some(&c.home.join(PROJECT_FILE)));
     let mut config = AgentConfig::new(model, cwd).with_project_context(&files);
     if let Some(extra) = extra_instructions.filter(|t| !t.trim().is_empty()) {
@@ -634,6 +635,9 @@ async fn build_agent(
     let (images, pdf) = s.media.map_or((true, true), MediaSettings::flags);
     // Never send what ant-queen says the model cannot read.
     let (images, pdf) = (images && company_model.images != Some(false), pdf && company_model.pdf != Some(false));
+    // Folders beyond the project: the person's own list plus the tool set's.
+    let extra_dirs: Vec<PathBuf> = s.additional_directories.iter().chain(&rules.paths).map(PathBuf::from).collect();
+    let sandbox = sandbox_for(&rules, cwd, &extra_dirs, &c.home).await?;
     let permissions: Arc<dyn PermissionHandler> = Arc::new(UiPermissions {
         sink: c.sink.clone(),
         connection: c.id,
@@ -646,18 +650,14 @@ async fn build_agent(
         client,
         ToolRegistry::with_defaults(),
         permissions,
-        ToolContext::new(cwd).with_media(MediaSupport { images, pdf }),
+        ToolContext::new(cwd).with_media(MediaSupport { images, pdf }).with_sandbox(sandbox),
         config,
     );
     // Read before `s.permissions` moves out of `s`.
     let remember_approvals = s.remembers_approvals();
-    // What the settings and the company's tool set say about permissions. Folders beyond the project are the
-    // person's own list plus the tool set's; the tool set's hosts are the only ones web requests may reach.
-    agent.set_policy_config(PolicyConfig {
-        rules: s.permissions,
-        extra_dirs: s.additional_directories.iter().chain(&rules.paths).map(PathBuf::from).collect(),
-        fetch_hosts: rules.network_hosts.clone(),
-    });
+    // What the settings and the company's tool set say about permissions. The tool set's hosts are the only
+    // ones web requests may reach.
+    agent.set_policy_config(PolicyConfig { rules: s.permissions, extra_dirs, fetch_hosts: rules.network_hosts.clone() });
     if let Some(mode) = s.mode {
         agent.set_mode(mode);
     }
@@ -699,6 +699,32 @@ async fn build_agent(
     // What the person's company tool set permits comes last, so it covers the connectors and subagents too.
     agent.set_tool_filter(ant_core::ToolFilter::new(rules.tools.allow, rules.tools.deny));
     Ok(agent)
+}
+
+/// The boundary shell commands run inside, as the company requires it (the person has no setting of their own).
+/// The folders it lets them use are prepared here, once. If that fails the agent is not built: a command must
+/// never run without the boundary the company asks for.
+async fn sandbox_for(
+    rules: &ant_core::company::ClientConfig,
+    cwd: &Path,
+    extra_dirs: &[PathBuf],
+    home: &Path,
+) -> Result<SandboxConfig, String> {
+    // An older queen says nothing (no boundary). A value this build does not know comes from a newer queen:
+    // take the strictest boundary, not none.
+    let mode = SandboxMode::parse(&rules.sandbox).unwrap_or(SandboxMode::AppContainer);
+    let mut config = SandboxConfig { mode, ..SandboxConfig::default() };
+    if !config.is_on() {
+        return Ok(config);
+    }
+    config.writable = std::iter::once(cwd.to_path_buf()).chain(extra_dirs.iter().cloned()).collect();
+    config.readable = rules.sandbox_readable.iter().map(PathBuf::from).collect();
+    config.temp = Some(home.join("sandbox-temp"));
+    let (prepared, home) = (config.clone(), home.to_owned());
+    tokio::task::spawn_blocking(move || ant_core::sandbox::prepare(&prepared, &home))
+        .await
+        .map_err(|e| format!("preparing the sandbox stopped: {e}"))??;
+    Ok(config)
 }
 
 /// A project's hooks and MCP servers, and whether each set was approved.
@@ -1387,6 +1413,18 @@ mod protocol_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_sandbox_is_whatever_the_company_says_and_off_when_it_says_nothing() {
+        let company = |mode: &str| ant_core::company::ClientConfig { sandbox: mode.to_owned(), ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        for said in ["", "off", "OFF"] {
+            let config = sandbox_for(&company(said), dir.path(), &[], dir.path()).await.unwrap();
+            assert!(!config.is_on(), "{said:?}: an older queen, or one that asks for none, leaves the shell as it is");
+        }
+        // Nothing was prepared or written for "off".
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn saved_history_becomes_turns_with_items() {

@@ -14,6 +14,7 @@ office = ["dep:zip", "dep:quick-xml", "dep:calamine"]
 os-keychain = ["dep:keyring"]
 
 [dependencies]
+ant-sandbox.workspace = true
 base64 = "0.22"
 chrono.workspace = true
 url = "2"

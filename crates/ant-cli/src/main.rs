@@ -78,6 +78,8 @@ pub struct Args {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Started to run one sandboxed command for the shell tool? Do that and exit, before anything else.
+    ant_core::sandbox::run_launcher_if_asked();
     let args = Args::parse();
     auth::setup();
 

@@ -360,6 +360,15 @@ mod tests {
     }
 
     #[test]
+    fn the_person_cannot_set_a_sandbox_only_the_company_does() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in [r#"{"sandbox":{"mode":"off"}}"#, r#"{"sandbox":"off"}"#] {
+            let file = write(dir.path(), "user.json", text);
+            assert!(load_settings(Some(&file), None).is_err(), "a settings file has no sandbox setting: {text}");
+        }
+    }
+
+    #[test]
     fn only_the_users_file_can_add_folders() {
         let dir = tempfile::tempdir().unwrap();
         let user = write(dir.path(), "user.json", r#"{"additional_directories":["E:/Projects/services"]}"#);

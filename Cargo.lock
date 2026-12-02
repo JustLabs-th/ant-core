@@ -134,6 +134,7 @@ dependencies = [
 name = "ant-core"
 version = "0.3.27"
 dependencies = [
+ "ant-sandbox",
  "async-trait",
  "base64 0.22.1",
  "calamine",
@@ -171,6 +172,16 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "ant-sandbox"
+version = "0.3.27"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -293,6 +293,10 @@ pub struct ClientConfig {
     pub paths: Vec<String>,
     /// The only hosts web requests may reach, when the tool set names any.
     pub network_hosts: Vec<String>,
+    /// The boundary the company requires shell commands to run inside: `off`, `low` or `appcontainer`.
+    pub sandbox: String,
+    /// Folders outside the project that commands may read in an AppContainer (a toolchain).
+    pub sandbox_readable: Vec<String>,
 }
 
 /// Tool name patterns from the person's tool set.

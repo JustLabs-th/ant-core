@@ -33,6 +33,8 @@ pub mod trust;
 pub mod types;
 pub mod workspace;
 
+/// Running commands inside an operating-system boundary (see the crate's docs).
+pub use ant_sandbox as sandbox;
 pub use agent::{Agent, AgentConfig, Compaction, TurnOutcome, default_system_prompt};
 pub use context::{ContextLimits, ContextUsage};
 pub use error::{AgentError, LlmError, ToolError, error_chain};

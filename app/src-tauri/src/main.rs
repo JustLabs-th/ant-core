@@ -13,6 +13,8 @@ mod updater;
 use tauri::Manager;
 
 fn main() {
+    // Started to run one sandboxed command for the shell tool? Do that and exit, before anything else.
+    ant_core::sandbox::run_launcher_if_asked();
     let home = engine::ant_home().unwrap_or_else(|e| {
         eprintln!("Ant Code cannot start: {e}");
         std::process::exit(1);

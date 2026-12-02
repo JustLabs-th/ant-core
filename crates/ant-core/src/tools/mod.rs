@@ -117,6 +117,8 @@ pub struct ToolContext {
     progress: Option<Progress>,
     /// What `read_file` has shown in this conversation, shared by clones.
     reads: ReadLog,
+    /// The boundary shell commands run inside, when the person or the company asks for one.
+    pub sandbox: crate::sandbox::SandboxConfig,
 }
 
 /// Files `read_file` returned, with how they looked then, so reading the same
@@ -156,7 +158,7 @@ impl Default for MediaSupport {
 
 impl ToolContext {
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
-        Self { cwd: cwd.into(), media: MediaSupport::default(), progress: None, reads: ReadLog::default() }
+        Self { cwd: cwd.into(), media: MediaSupport::default(), progress: None, reads: ReadLog::default(), sandbox: crate::sandbox::SandboxConfig::default() }
     }
 
     /// A copy with its own read log, for a subagent: it has not seen what this
@@ -218,6 +220,12 @@ impl ToolContext {
 
     pub fn with_media(mut self, media: MediaSupport) -> Self {
         self.media = media;
+        self
+    }
+
+    /// Runs shell commands inside `sandbox` (see [`crate::sandbox`]). Subagents get the same one.
+    pub fn with_sandbox(mut self, sandbox: crate::sandbox::SandboxConfig) -> Self {
+        self.sandbox = sandbox;
         self
     }
 
