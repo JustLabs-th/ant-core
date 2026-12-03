@@ -59,8 +59,14 @@ fn entry(profile: &Value, name: &str, info: &ModelInfo) -> Value {
         entry["context_window"] = json!(window);
         entry["max_context_window"] = json!(window);
     }
+    // Codex's own instructions are written for GPT (about 5k tokens, with a persona that names GPT-5); these keep
+    // what an open model needs to work in the project, in about a quarter of that.
+    entry["base_instructions"] = json!(INSTRUCTIONS);
+    entry["model_messages"]["instructions_template"] = json!(INSTRUCTIONS);
     entry
 }
+
+const INSTRUCTIONS: &str = include_str!("codex_instructions.md");
 
 #[cfg(test)]
 mod tests {
@@ -88,7 +94,10 @@ mod tests {
         assert_eq!(entry["use_responses_lite"], false);
         assert_eq!(entry["apply_patch_tool_type"], "freeform");
         assert_eq!(entry["shell_type"], "shell_command");
-        assert_eq!(entry["model_messages"]["instructions_template"], "You are Codex.", "Codex's own instructions stay");
+        let instructions = entry["model_messages"]["instructions_template"].as_str().unwrap();
+        assert!(instructions.starts_with("You are Ant") && !instructions.contains("GPT"), "our own instructions: {instructions}");
+        assert_eq!(entry["base_instructions"], instructions);
+        assert!(instructions.len() < 6000, "short: {} chars", instructions.len());
         assert_eq!(entry["service_tiers"], json!([]));
         assert_eq!(entry["supports_search_tool"], true, "connector tools load through tool search");
         assert!(entry["multi_agent_version"].is_null());

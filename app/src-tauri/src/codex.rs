@@ -143,6 +143,9 @@ impl Codex {
             let launch = [
                 ("model".to_owned(), json!(model)),
                 ("model_catalog_json".to_owned(), json!(catalog)),
+                // Codex's bundled skills (image generation, OpenAI docs, installing skills) need OpenAI's service;
+                // listing them costs every request about 2k tokens. The person's own skills stay.
+                ("skills.bundled.enabled".to_owned(), json!(false)),
             ];
             for (key, value) in launch.into_iter().chain(gateway.codex_overrides()) {
                 command.arg("-c").arg(format!("{key}={value}"));
