@@ -638,6 +638,7 @@ async fn build_agent(
     // Folders beyond the project: the person's own list plus the tool set's.
     let extra_dirs: Vec<PathBuf> = s.additional_directories.iter().chain(&rules.paths).map(PathBuf::from).collect();
     let sandbox = sandbox_for(&rules, cwd, &extra_dirs, &c.home).await?;
+    let sandboxed = sandbox.is_on();
     let permissions: Arc<dyn PermissionHandler> = Arc::new(UiPermissions {
         sink: c.sink.clone(),
         connection: c.id,
@@ -656,12 +657,14 @@ async fn build_agent(
     // Read before `s.permissions` moves out of `s`.
     let remember_approvals = s.remembers_approvals();
     // What the settings and the company's tool set say about permissions. The tool set's hosts are the only
-    // ones web requests may reach, and the company decides whether a command may leave its sandbox.
+    // ones web requests may reach, and the company decides whether a command may leave its sandbox. Inside a
+    // sandbox, auto mode asks nobody.
     agent.set_policy_config(PolicyConfig {
         rules: s.permissions,
         extra_dirs,
         fetch_hosts: rules.network_hosts.clone(),
         may_run_outside_sandbox: rules.may_run_outside_sandbox(),
+        sandboxed,
     });
     if let Some(mode) = s.mode {
         agent.set_mode(mode);

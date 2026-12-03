@@ -17,6 +17,7 @@ use regex::{Regex, RegexBuilder};
 use thiserror::Error;
 
 mod command_paths;
+mod unattended;
 
 use crate::workspace::{
     ANT_CREDENTIAL_FILES, PROC_SECRET_FILES, Workspace, ant_home, display_path, is_protected_for_write, is_secret_path,
@@ -228,6 +229,9 @@ pub struct PolicyConfig {
     /// Whether the company lets the person approve a command that runs outside its sandbox. When it does not,
     /// such a command is refused.
     pub may_run_outside_sandbox: bool,
+    /// Whether shell commands run inside the company's sandbox. Auto mode then asks nothing: what it would ask
+    /// is allowed or refused on the spot (see `unattended`).
+    pub sandboxed: bool,
 }
 
 // ---- policy ----------------------------------------------------------------
@@ -349,6 +353,8 @@ pub struct Policy {
     fetch_hosts: Vec<String>,
     /// See [`PolicyConfig::may_run_outside_sandbox`].
     may_run_outside_sandbox: bool,
+    /// See [`PolicyConfig::sandboxed`].
+    sandboxed: bool,
     /// Where programs are installed (`Program Files`). A command naming a place there is not asked about: running
     /// or reading an installed program is ordinary work, and changing anything there needs administrator rights.
     program_dirs: Vec<PathBuf>,
@@ -386,6 +392,7 @@ impl Policy {
             extra_dirs: Vec::new(),
             fetch_hosts: Vec::new(),
             may_run_outside_sandbox: false,
+            sandboxed: false,
             program_dirs: program_dirs(),
         }
     }
@@ -396,6 +403,7 @@ impl Policy {
         self.set_extra_dirs(&config.extra_dirs);
         self.set_fetch_hosts(&config.fetch_hosts);
         self.may_run_outside_sandbox = config.may_run_outside_sandbox;
+        self.sandboxed = config.sandboxed;
     }
 
     /// The configuration in force, to give to another policy (a subagent's).
@@ -405,6 +413,7 @@ impl Policy {
             extra_dirs: self.extra_dirs.clone(),
             fetch_hosts: self.fetch_hosts.clone(),
             may_run_outside_sandbox: self.may_run_outside_sandbox,
+            sandboxed: self.sandboxed,
         }
     }
 
@@ -517,6 +526,14 @@ impl Policy {
     }
 
     pub fn check(&self, op: &Operation) -> Verdict {
+        let verdict = self.decide(op);
+        if self.sandboxed && self.mode == PermissionMode::Auto {
+            return unattended::settle(self, op, verdict);
+        }
+        verdict
+    }
+
+    fn decide(&self, op: &Operation) -> Verdict {
         if self.mode == PermissionMode::Plan
             && matches!(op, Operation::Write(_) | Operation::Execute(_) | Operation::OutsideSandbox(_) | Operation::Mcp(_))
         {
@@ -1437,10 +1454,12 @@ mod tests {
             extra_dirs: vec![extra.clone()],
             fetch_hosts: vec!["docs.internal.example".into()],
             may_run_outside_sandbox: true,
+            sandboxed: true,
         });
         // What a subagent does: a fresh policy for the same workspace, given the parent's config.
         let mut child = Policy::new(Workspace::new(&root));
         child.apply(parent.config());
+        assert!(child.config().sandboxed, "a subagent runs in the same sandbox, so it asks as little");
         for policy in [&parent, &child] {
             assert!(is_ask(&policy.check(&Operation::OutsideSandbox("winget".into())), false), "the escape carries over");
             assert!(matches!(policy.check(&Operation::Fetch("evil.example".into())), Verdict::Deny(_)));
