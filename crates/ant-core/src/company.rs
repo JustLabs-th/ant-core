@@ -398,6 +398,7 @@ pub async fn discover() -> Result<(), String> {
 
 /// The access token in memory and when it stops working.
 static ACCESS: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The model aliases ant-queen allows this person, from the last `/v1/models`.
 static MODELS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// A device sign-in waiting for the person.
@@ -461,6 +462,7 @@ pub fn sign_out(home: &Path) {
 /// Signs out here and, when the sign-in was made through ant-queen, ends it there too, so the token
 /// stops working at once. A failure to reach ant-queen does not stop signing out here.
 pub async fn sign_out_remote(home: &Path) {
+    let _refresh = REFRESH.lock().await;
     let revoke = load(home).filter(|s| s.broker).and_then(|_| lock(&FOUND).as_ref().and_then(|f| f.broker.as_ref()).and_then(|b| b.revoke.clone()));
     let refresh = crate::token_store::current().load();
     if let (Some(url), Some(token), Ok(c)) = (revoke, refresh, http()) {
@@ -548,6 +550,12 @@ fn refresh_expiry(tokens: &Value) -> Option<String> {
 /// A working access token: the one in memory, else a fresh one from the refresh token. A refused refresh
 /// (signed out elsewhere, session ended, account disabled) signs out here too.
 pub async fn access_token(home: &Path) -> Result<String, String> {
+    if let Some((token, until)) = lock(&ACCESS).clone()
+        && until > Instant::now() + EARLY
+    {
+        return Ok(token);
+    }
+    let _refresh = REFRESH.lock().await;
     if let Some((token, until)) = lock(&ACCESS).clone()
         && until > Instant::now() + EARLY
     {
