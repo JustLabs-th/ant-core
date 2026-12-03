@@ -1,4 +1,5 @@
 import type { Segment, StepKind, WorkStep } from '@/components/chat/work-log';
+import { commandText } from '@/lib/command-text';
 
 /** The parts of an engine item that say what the agent did. */
 export interface StepItem {
@@ -9,6 +10,7 @@ export interface StepItem {
   /** Reasoning items: what the model thought. */
   summary?: string[];
   command?: string;
+  commandActions?: { command?: string }[];
   aggregatedOutput?: string;
   exitCode?: number | null;
   changes?: { path: string; diff: string }[];
@@ -54,7 +56,7 @@ export function toStep(item: StepItem, turnActive: boolean): (WorkStep & { live:
   const error = item.error?.message;
   switch (item.type) {
     case 'commandExecution': {
-      const cmd = short(item.command || 'a command');
+      const cmd = short(commandText(item) || 'a command');
       return { ...base, kind: 'run', label: `Ran ${cmd}`, live: `Running ${cmd}`, detail: item.aggregatedOutput || error };
     }
     case 'fileChange': {

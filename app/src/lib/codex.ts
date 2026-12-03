@@ -5,6 +5,7 @@ import type { Message } from '@/components/chat/chat-view';
 import type { ConfirmationRequest } from '@/components/chat/confirmation';
 import type { PlanData } from '@/components/chat/plan';
 import { segments } from '@/lib/steps';
+import { commandText, turnOf } from '@/lib/command-text';
 import type { ModelInfo, Effort } from '@/lib/models';
 
 export interface EngineInfo { connectionId: number; engine?: 'codex'; binary: string; cwd: string; server: { userAgent?: string } }
@@ -43,7 +44,7 @@ export interface RewindResult { prompt: string; restored: string[]; deleted: str
 interface Input { type: string; text?: string; url?: string; path?: string }
 interface Item {
   id: string; type: string; text?: string; content?: Input[]; summary?: string[];
-  command?: string; aggregatedOutput?: string; status?: string; exitCode?: number | null;
+  command?: string; commandActions?: { command?: string }[]; aggregatedOutput?: string; status?: string; exitCode?: number | null;
   changes?: { path: string; diff: string }[];
   server?: string; tool?: string; error?: { message: string }; result?: unknown;
   action?: { type: string; url?: string; query?: string; queries?: string[] };
@@ -176,8 +177,8 @@ function renderTurns(turns: Turn[]): Message[] {
     const reasoning = turn.items.filter(item => item.type === 'reasoning');
     const runs = turn.items.filter(item => item.type === 'commandExecution' || item.type === 'fileChange').map(item => ({
       id: item.id,
-      title: item.type === 'commandExecution' ? item.command || 'Command' : `File changes: ${(item.changes || []).map(change => change.path).join(', ')}`,
-      code: item.type === 'commandExecution' ? item.command : (item.changes || []).map(change => `--- ${change.path}\n${change.diff}`).join('\n\n'),
+      title: item.type === 'commandExecution' ? commandText(item) || 'Command' : `File changes: ${(item.changes || []).map(change => change.path).join(', ')}`,
+      code: item.type === 'commandExecution' ? commandText(item) : (item.changes || []).map(change => `--- ${change.path}\n${change.diff}`).join('\n\n'),
       output: item.aggregatedOutput || (item.exitCode != null ? `Exit code: ${item.exitCode}` : undefined),
       state: isActive(item.status || '') && isActive(turn.status) ? 'running' as const : failed(item.status) || (item.exitCode != null && item.exitCode !== 0) ? 'error' as const : 'completed' as const,
       collapsed: true,
@@ -327,7 +328,7 @@ class CodexClient {
     if (!threadId) return;
     const buffer = this.buffered.get(threadId);
     if (buffer) { buffer.push(message); return; }
-    const turnId = p.turnId || p.turn?.id || this.snapshot.running[threadId];
+    const turnId = turnOf(p, this.snapshot.running[threadId]);
     if (!turnId) return;
     const turn = this.turn(threadId, turnId);
     switch (message.method) {
