@@ -303,9 +303,9 @@ impl ToolFilter {
         Self { allow, deny }
     }
 
-    /// True when it permits everything.
+    /// True when it permits everything: nothing is denied, and the allow list is empty or holds `*`.
     pub fn is_open(&self) -> bool {
-        self.allow.is_empty() && self.deny.is_empty()
+        self.deny.is_empty() && (self.allow.is_empty() || self.allow.iter().any(|p| p == "*"))
     }
 
     pub fn permits(&self, tool: &str) -> bool {
@@ -481,6 +481,8 @@ mod tests {
     #[test]
     fn a_tool_filter_follows_the_tool_set() {
         assert!(ToolFilter::default().is_open() && ToolFilter::default().permits("anything"));
+        assert!(filter(&["*"], &[]).is_open(), "allowing `*` with no deny is everything");
+        assert!(!filter(&["*"], &["shell"]).is_open() && !filter(&["read_file"], &[]).is_open());
         let reader = filter(&["read_file", "grep"], &["shell"]);
         assert!(reader.permits("read_file") && reader.permits("grep"));
         assert!(!reader.permits("shell"), "not in the allow list");

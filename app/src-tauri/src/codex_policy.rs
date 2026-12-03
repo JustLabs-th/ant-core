@@ -2,7 +2,7 @@
 //! approvals, so the settings become Codex config overrides given at launch. A setting Codex cannot enforce refuses
 //! the session instead of running without it. This reads values only: no process, no window.
 
-use ant_core::PermissionMode;
+use ant_core::{PermissionMode, ToolFilter};
 use ant_core::company::ClientConfig;
 use serde_json::{Value, json};
 
@@ -20,7 +20,8 @@ pub struct CodexPolicy {
 
 impl CodexPolicy {
     pub fn from_company(company: &ClientConfig) -> Result<Self, String> {
-        if !company.deny_rules.is_empty() || !company.tools.allow.is_empty() || !company.tools.deny.is_empty() {
+        let tools = ToolFilter::new(company.tools.allow.clone(), company.tools.deny.clone());
+        if !company.deny_rules.is_empty() || !tools.is_open() {
             return Err(format!(
                 "Your company limits which tools and commands may be used, and Codex sessions cannot enforce those limits yet. {USE_ANT}"
             ));
@@ -152,6 +153,13 @@ mod tests {
         let mut tools = ClientConfig::default();
         tools.tools.deny = vec!["fetch".into()];
         assert!(CodexPolicy::from_company(&tools).is_err());
+        let mut only_some = ClientConfig::default();
+        only_some.tools.allow = vec!["read_file".into()];
+        assert!(CodexPolicy::from_company(&only_some).is_err());
+        // The default member tool set allows `*`: that limits nothing.
+        let mut everything = ClientConfig::default();
+        everything.tools.allow = vec!["*".into()];
+        assert!(CodexPolicy::from_company(&everything).is_ok());
         let appcontainer = ClientConfig { sandbox: " AppContainer ".into(), ..ClientConfig::default() };
         assert!(CodexPolicy::from_company(&appcontainer).unwrap_err().contains("AppContainer"));
     }
