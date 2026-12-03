@@ -140,35 +140,11 @@ impl Codex {
             let catalog = company_model_catalog(&app, &home).await?;
             command.env(LOCAL_KEY, &gateway.key);
             command.args(policy.args());
-            for (key, value) in [
+            let launch = [
                 ("model".to_owned(), json!(model)),
                 ("model_catalog_json".to_owned(), json!(catalog)),
-                ("model_provider".to_owned(), json!(PROVIDER)),
-                (
-                    "shell_environment_policy.exclude".to_owned(),
-                    json!([LOCAL_KEY]),
-                ),
-                (
-                    format!("model_providers.{PROVIDER}.name"),
-                    json!("Ant Queen"),
-                ),
-                (
-                    format!("model_providers.{PROVIDER}.base_url"),
-                    json!(gateway.url),
-                ),
-                (
-                    format!("model_providers.{PROVIDER}.env_key"),
-                    json!(LOCAL_KEY),
-                ),
-                (
-                    format!("model_providers.{PROVIDER}.wire_api"),
-                    json!("responses"),
-                ),
-                (
-                    format!("model_providers.{PROVIDER}.supports_websockets"),
-                    json!(false),
-                ),
-            ] {
+            ];
+            for (key, value) in launch.into_iter().chain(gateway.codex_overrides()) {
                 command.arg("-c").arg(format!("{key}={value}"));
             }
         }

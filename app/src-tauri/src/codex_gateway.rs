@@ -12,15 +12,33 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderName, Method, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
 
 pub const PROVIDER: &str = "ant-queen";
 pub const LOCAL_KEY: &str = "ANT_CODEX_BRIDGE_KEY";
+
+/// Headers a request carries to queen besides the bridge's own authorization: the body's type, and what the MCP
+/// streamable HTTP transport needs to keep a session (`Mcp-Session-Id`) and resume a stream (`Last-Event-ID`).
+const REQUEST_HEADERS: [HeaderName; 5] = [
+    header::CONTENT_TYPE,
+    header::ACCEPT,
+    HeaderName::from_static("mcp-session-id"),
+    HeaderName::from_static("mcp-protocol-version"),
+    HeaderName::from_static("last-event-id"),
+];
+
+/// Headers queen's answer brings back to Codex.
+const RESPONSE_HEADERS: [HeaderName; 4] = [
+    header::CONTENT_TYPE,
+    header::RETRY_AFTER,
+    HeaderName::from_static("x-request-id"),
+    HeaderName::from_static("mcp-session-id"),
+];
 
 pub struct CompanyGateway {
     pub url: String,
@@ -71,6 +89,8 @@ impl CompanyGateway {
             .route("/v1/models", get(models))
             .route("/v1/responses", post(responses))
             .route("/v1/responses/compact", post(compact))
+            // The company's connectors, as ant-queen offers them to this person (MCP streamable HTTP).
+            .route("/v1/mcp", any(mcp))
             .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
             .with_state(state);
         let task = tokio::spawn(async move {
@@ -83,24 +103,45 @@ impl CompanyGateway {
             active,
         })
     }
+
+    /// The Codex settings that send its model requests and its company connectors through this bridge. Codex sends
+    /// the bridge key from `LOCAL_KEY`; the bridge swaps it for a fresh company token on each request, so a session
+    /// outlives the token it started with.
+    pub fn codex_overrides(&self) -> Vec<(String, Value)> {
+        let provider = |key: &str| format!("model_providers.{PROVIDER}.{key}");
+        let connectors = |key: &str| format!("mcp_servers.{}.{key}", company::MCP_SERVER);
+        vec![
+            ("model_provider".to_owned(), json!(PROVIDER)),
+            ("shell_environment_policy.exclude".to_owned(), json!([LOCAL_KEY])),
+            (provider("name"), json!("Ant Queen")),
+            (provider("base_url"), json!(self.url)),
+            (provider("env_key"), json!(LOCAL_KEY)),
+            (provider("wire_api"), json!("responses")),
+            (provider("supports_websockets"), json!(false)),
+            (connectors("url"), json!(format!("{}/mcp", self.url))),
+            (connectors("bearer_token_env_var"), json!(LOCAL_KEY)),
+        ]
+    }
 }
 
 async fn models(State(state): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
-    state.forward(&headers, "models", None).await
+    state.forward(Method::GET, &headers, "models", Bytes::new()).await
 }
 
 async fn responses(State(state): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -> Response {
-    state.forward(&headers, "responses", Some(body)).await
+    state.forward(Method::POST, &headers, "responses", body).await
 }
 
 async fn compact(State(state): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -> Response {
-    state
-        .forward(&headers, "responses/compact", Some(body))
-        .await
+    state.forward(Method::POST, &headers, "responses/compact", body).await
+}
+
+async fn mcp(State(state): State<Arc<Gateway>>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    state.forward(method, &headers, "mcp", body).await
 }
 
 impl Gateway {
-    async fn forward(&self, headers: &HeaderMap, route: &str, body: Option<Bytes>) -> Response {
+    async fn forward(&self, method: Method, headers: &HeaderMap, route: &str, body: Bytes) -> Response {
         if !self.active.load(Ordering::Acquire)
             || headers.contains_key(header::ORIGIN)
             || headers
@@ -124,33 +165,21 @@ impl Gateway {
             Err(message) => return failure(StatusCode::UNAUTHORIZED, &message),
         };
         let url = format!("{}/{route}", self.config.gateway.trim_end_matches('/'));
-        let request = match body {
-            Some(body) => self
-                .client
-                .post(url)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body),
-            None => self.client.get(url),
-        };
-        let upstream = match request.bearer_auth(token).send().await {
+        let mut request = self.client.request(method, url).bearer_auth(token).body(body);
+        for name in REQUEST_HEADERS {
+            if let Some(value) = headers.get(&name) {
+                request = request.header(name, value);
+            }
+        }
+        let upstream = match request.send().await {
             Ok(response) => response,
             Err(_) => return failure(StatusCode::BAD_GATEWAY, "Could not reach Ant Queen."),
         };
         let status = upstream.status();
-        let forwarded = [
-            header::CONTENT_TYPE,
-            header::RETRY_AFTER,
-            header::HeaderName::from_static("x-request-id"),
-        ]
-        .into_iter()
-        .filter_map(|name| {
-            upstream
-                .headers()
-                .get(&name)
-                .cloned()
-                .map(|value| (name, value))
-        })
-        .collect::<HeaderMap>();
+        let forwarded = RESPONSE_HEADERS
+            .into_iter()
+            .filter_map(|name| upstream.headers().get(&name).cloned().map(|value| (name, value)))
+            .collect::<HeaderMap>();
         let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
         *response.status_mut() = status;
         *response.headers_mut() = forwarded;
@@ -205,6 +234,15 @@ mod tests {
                 }
             }))
             .route("/auth/revoke", post(|| async { StatusCode::OK }))
+            // Answers with what reached it, and a session id as an MCP server does.
+            .route("/v1/mcp", any(|method: Method, headers: HeaderMap, body: Bytes| async move {
+                let said = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+                let seen = json!({
+                    "method": method.as_str(), "auth": said("authorization"), "session": said("mcp-session-id"),
+                    "accept": said("accept"), "body": String::from_utf8_lossy(&body),
+                });
+                ([(header::CONTENT_TYPE, "application/json"), (HeaderName::from_static("mcp-session-id"), "fixture-session")], seen.to_string())
+            }))
             .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"fixture-model"}]})) }))
             .route("/v1/responses", post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
                 if body["model"] == "blocked" {
@@ -256,6 +294,32 @@ mod tests {
         let limited = ask("limited").send().await.unwrap();
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(limited.headers()[header::RETRY_AFTER], "7");
+        // The company's connectors: MCP requests reach queen with the person's token and keep their session.
+        let mcp = format!("{}/mcp", bridge.url);
+        let call = client
+            .post(&mcp)
+            .bearer_auth(&bridge.key)
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("mcp-session-id", "fixture-session")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(call.headers()["mcp-session-id"], "fixture-session");
+        let seen: Value = call.json().await.unwrap();
+        assert_eq!(seen["method"], "POST");
+        assert_eq!(seen["auth"], "Bearer fixture-new", "the company token, never the bridge key");
+        assert_eq!(seen["session"], "fixture-session");
+        assert_eq!(seen["accept"], "application/json, text/event-stream");
+        assert_eq!(seen["body"], r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        for method in [Method::GET, Method::DELETE] {
+            let seen: Value = client.request(method.clone(), &mcp).bearer_auth(&bridge.key).send().await.unwrap().json().await.unwrap();
+            assert_eq!(seen["method"], method.as_str());
+        }
+        let config = bridge.codex_overrides();
+        let set = |key: &str| config.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        assert_eq!(set("mcp_servers.ant-queen.url"), Some(json!(mcp)));
+        assert_eq!(set("mcp_servers.ant-queen.bearer_token_env_var"), Some(json!(LOCAL_KEY)));
         company::sign_out_remote(home.path()).await;
         assert_eq!(
             ask("fixture-model").send().await.unwrap().status(),
