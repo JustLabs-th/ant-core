@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/ant-core", "crates/ant-engine", "crates/ant-cli", "crates/ant-sandbox", "crates/ant-worker", "app/src-tauri"]
 
 [workspace.package]
-version = "0.3.37"
+version = "0.3.38"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
