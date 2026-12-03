@@ -1,10 +1,9 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { BrainIcon, CheckIcon, GraduationCapIcon, PlusIcon, SparklesIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
+import { useEffect, useState, type ReactNode } from 'react';
+import { CheckIcon, GraduationCapIcon, PlusIcon, SparklesIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
 import type { SandboxRunData } from '@/components/chat/sandbox-run';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { formatTokens } from '@/components/chat/turn-activity';
 import { useChanges } from '@/lib/changes';
-import { Markdown } from '@/components/chat/markdown';
 import { codex, useCodex, type SlashCommand, type ThreadUsage } from '@/lib/codex';
 import { SaveSkillDialog } from '@/components/dialogs/save-skill-dialog';
 import { EditTextDialog } from '@/components/dialogs/edit-text-dialog';
@@ -106,42 +105,6 @@ export function ContextView({ usage, running, compacting, onCompact }: { usage?:
   );
 }
 
-
-/** What the model has been thinking in the latest turn, streamed as it comes in. */
-function ThoughtsBox({ threadId }: { threadId: string | null }) {
-  const engine = useCodex();
-  const messages = threadId ? (engine.messages[threadId] ?? []) : [];
-  const last = [...messages].reverse().find(message => message.role === 'assistant');
-  const thoughts = (last?.segments ?? []).flatMap(s => (s.kind === 'thinking' && (s.text || s.running) ? [s] : []));
-  const thinking = !!last?.running && thoughts.some(t => t.running);
-  const viewport = useRef<HTMLDivElement>(null);
-  const latest = thoughts.at(-1)?.text.length ?? 0;
-  useEffect(() => {
-    // Follow the newest thought, inside this box only.
-    const el = viewport.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [thoughts.length, latest]);
-  return (
-    <Section title={thinking ? 'Thinking…' : `Thoughts${thoughts.length ? ` · ${thoughts.length}` : ''}`}>
-      {thoughts.length === 0 ? (
-        <p className="flex items-center gap-2 text-sm text-muted-foreground">
-          <BrainIcon className="size-4 shrink-0" aria-hidden="true" />
-          No thoughts in this turn yet
-        </p>
-      ) : (
-        <ScrollArea viewportRef={viewport} viewportProps={{ className: 'max-h-96' }}>
-          <div className="flex flex-col gap-2 pr-2.5 text-xs text-muted-foreground">
-            {thoughts.map(t => (
-              <div key={t.id} className="border-l pl-2">
-                {t.text ? <Markdown>{t.text}</Markdown> : <span className="animate-pulse">…</span>}
-              </div>
-            ))}
-          </div>
-        </ScrollArea>
-      )}
-    </Section>
-  );
-}
 
 interface SkillText { name: string; path: string; content: string; editable: boolean }
 interface LessonFile { path: string; items: string[] }
@@ -375,8 +338,6 @@ export function SessionOverview({
       </Section>
 
       <ContextBox threadId={threadId} running={chatRunning} />
-
-      <ThoughtsBox threadId={threadId} />
 
       <Section title="Changes">
         <span className="text-sm">
