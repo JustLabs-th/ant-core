@@ -7,3 +7,7 @@
 
 # MinGit for the installer (scripts/fetch-mingit.ps1)
 /app/src-tauri/git/
+
+# Codex package staged by scripts/fetch-codex.ps1
+/app/src-tauri/codex/
+/app/src-tauri/codex-stage-*/

@@ -336,6 +336,7 @@ export function App() {
   const modeRef = useRef<Mode>(mode);
   modeRef.current = mode;
   function chooseMode(next: Mode) {
+    if (engine.info?.engine === 'codex') return;
     if (activeSessionId) codex.setMode(activeSessionId, next);
     else setDraftMode(next);
   }
@@ -436,7 +437,7 @@ export function App() {
                     onResolveConfirmation={resolveConfirmation}
                     commands={slashCommands}
                     notice={trustNotice}
-                    onRewind={messageId => void rewindTo(messageId)}
+                    onRewind={engine.info?.engine === 'codex' ? undefined : messageId => void rewindTo(messageId)}
                     onShiftTab={() => chooseMode(nextMode(mode))}
                     draft={draft}
                     running={sessionRunning}
@@ -447,13 +448,13 @@ export function App() {
                     connection={{
                       status: needsSignIn ? 'signed-out' : engine.status,
                       error: engine.error,
-                      label: connectionLabel(engine.status),
+                      label: engine.status === 'ready' && engine.info?.engine === 'codex' ? 'Codex connected' : connectionLabel(engine.status),
                       onReconnect: reconnect,
                       onDismiss: codex.clearError,
                     }}
                     controls={
                       <div className="flex items-center gap-1">
-                      <ModeSelector mode={mode} onChange={chooseMode} disabled={engine.status !== 'ready'} />
+                      {engine.info?.engine !== 'codex' && <ModeSelector mode={mode} onChange={chooseMode} disabled={engine.status !== 'ready'} />}
                       <ModelSelector
                         models={needsSignIn ? [] : engine.models}
                         disabled={needsSignIn || engine.status !== 'ready' || sessionRunning}

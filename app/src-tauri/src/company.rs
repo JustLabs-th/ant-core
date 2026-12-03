@@ -5,6 +5,9 @@ use serde_json::Value;
 
 #[tauri::command]
 pub async fn company_status() -> Result<Value, String> {
+    if crate::codex::enabled() && !crate::codex::company_sso() {
+        return Ok(serde_json::json!({"externalEngine": "codex"}));
+    }
     refresh_status(&crate::engine::ant_home()?).await
 }
 
@@ -30,7 +33,10 @@ pub fn company_sign_in_cancel() {
 }
 
 #[tauri::command]
-pub async fn company_sign_out() -> Result<Value, String> {
+pub async fn company_sign_out(codex: tauri::State<'_, crate::codex::Codex>) -> Result<Value, String> {
+    if crate::codex::company_sso() {
+        codex.disconnect().await;
+    }
     let home = crate::engine::ant_home()?;
     sign_out_remote(&home).await;
     Ok(status(&home))

@@ -86,3 +86,34 @@ Existing versions that skip update checks need a one-time manual installation of
 a build containing this updater change; subsequent releases can be installed from the app.
 Public installers contain their compiled gateway/SSO configuration. User tokens
 are obtained at sign-in and are not part of release artifacts.
+
+
+## Experimental Codex engine
+
+Start Ant Drones with `ANT_CODEX_COMPANY_SSO=1` to try bundled Codex using the
+desktop company sign-in. Use the usual SSO button. Ant Drones stores these
+sessions in `codex-company` under its Ant home and obtains a fresh Queen access
+token for requests without putting SSO credentials in Codex's environment.
+The company's settings from Queen become Codex's sandbox and approval policy at
+launch (`codex_policy.rs`): commands stay in the sandbox and ask nobody unless the
+company lets them leave it, the most permissive mode it allows sets the approvals,
+commands get no network, and its instructions come first. A setting Codex cannot
+enforce (tool limits, deny rules, the AppContainer sandbox) refuses the session
+with a message pointing to the Ant engine.
+
+For a separately configured provider, start Ant Drones with `ANT_CODEX_HOME` set to an absolute, dedicated Codex directory
+containing `config.toml`. The Windows installer bundles Codex 0.173.0 with its
+runtime helpers and license notices. The desktop prefers that package and uses
+`PATH` in development when the bundle is absent. Set `ANT_CODEX_BIN` to override
+either choice. The desktop launches `codex app-server --stdio` and uses the sessions in
+that directory. Remove `ANT_CODEX_HOME` before launch to use the built-in Ant engine.
+
+Configure the Codex home with a Queen Responses provider and the model catalog.
+For SRT-Think, the catalog entry needs `apply_patch_tool_type = "freeform"`;
+Queen must support `additional_tools` when the entry uses Responses Lite. Supply
+the provider credential through its configured `env_key` and exclude that variable
+from the environment of shell tools. Codex uses the approval and sandbox policy
+configured for that engine. The separate-provider mode uses only the credential configured in its Codex home.
+
+The Changes panel summarizes native patch events in Codex sessions. Rewind and
+Ant's chat permission modes are unavailable for those sessions.

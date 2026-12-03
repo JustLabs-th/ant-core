@@ -23,7 +23,7 @@ export function CompanyGate({ children }: { children: ReactNode }) {
   }, [status.expiresAt]);
 
   if (loading) return null;
-  if (status.signedIn) return <>{children}</>;
+  if (status.signedIn || status.externalEngine === 'codex') return <>{children}</>;
   return (
     <div className="flex h-svh items-center justify-center bg-background p-6">
       <div className="flex w-full max-w-sm flex-col items-center gap-5 text-center">
@@ -75,6 +75,9 @@ function Row({ label, value }: { label: string; value?: string | null }) {
 /** Settings › Account. */
 export function CompanyAccountPanel() {
   const { status } = useCompany();
+  if (status.externalEngine === 'codex') {
+    return <p className="text-sm text-muted-foreground">This preview uses the account configured in the Codex home.</p>;
+  }
   const p: CompanyProfile = status.profile ?? {};
   const expires = status.expiresAt ? new Date(status.expiresAt).toLocaleString() : null;
   return (

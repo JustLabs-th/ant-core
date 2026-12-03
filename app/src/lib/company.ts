@@ -15,6 +15,7 @@ export interface CompanyProfile {
 }
 
 export interface CompanyStatus {
+  externalEngine?: 'codex';
   configError?: string | null;
   signedIn?: boolean;
   profile?: CompanyProfile | null;

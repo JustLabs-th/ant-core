@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use ant_engine::{Engine, EventSink};
+use crate::codex::{self, Codex};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, State};
 
@@ -30,23 +31,36 @@ impl EventSink for WindowSink {
 }
 
 #[tauri::command]
-pub async fn codex_connect(app: AppHandle, engine: State<'_, Engine>) -> Result<Value, String> {
+pub async fn codex_connect(app: AppHandle, engine: State<'_, Engine>, codex: State<'_, Codex>) -> Result<Value, String> {
+    if codex::enabled() {
+        return codex.connect(app).await;
+    }
     engine.connect(Arc::new(WindowSink { app })).await
 }
 
 #[tauri::command]
-pub async fn codex_disconnect(engine: State<'_, Engine>) -> Result<(), String> {
+pub async fn codex_disconnect(engine: State<'_, Engine>, codex: State<'_, Codex>) -> Result<(), String> {
+    if codex::enabled() {
+        codex.disconnect().await;
+        return Ok(());
+    }
     engine.disconnect().await;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn codex_pending(engine: State<'_, Engine>) -> Result<Value, String> {
+pub async fn codex_pending(engine: State<'_, Engine>, codex: State<'_, Codex>) -> Result<Value, String> {
+    if codex::enabled() {
+        return codex.pending().await;
+    }
     engine.pending()
 }
 
 #[tauri::command]
-pub async fn codex_respond(engine: State<'_, Engine>, id: Value, decision: String, answer: Option<String>) -> Result<(), String> {
+pub async fn codex_respond(engine: State<'_, Engine>, codex: State<'_, Codex>, id: Value, decision: String, answer: Option<String>) -> Result<(), String> {
+    if codex::enabled() {
+        return codex.respond(id, &decision).await;
+    }
     engine.respond(id, &decision, answer).await
 }
 
@@ -56,7 +70,10 @@ pub async fn engine_version() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn codex_request(engine: State<'_, Engine>, method: String, params: Value) -> Result<Value, String> {
+pub async fn codex_request(engine: State<'_, Engine>, codex: State<'_, Codex>, method: String, params: Value) -> Result<Value, String> {
+    if codex::enabled() && !matches!(method.split('/').next(), Some("settings" | "rules" | "grants" | "lessons" | "skill" | "schedule" | "project")) {
+        return codex.request(&method, params).await;
+    }
     engine.request(&method, params).await
 }
 

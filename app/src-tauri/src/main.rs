@@ -3,6 +3,10 @@
 
 mod backend;
 mod changes;
+mod codex;
+mod codex_changes;
+mod codex_gateway;
+mod codex_policy;
 mod company;
 mod engine;
 mod files;
@@ -24,6 +28,7 @@ fn main() {
     job::kill_children_on_exit();
     git_tool::add_bundled_to_path();
     tauri::Builder::default()
+        .manage(codex::Codex::default())
         .manage(ant_engine::Engine::new(home, std::sync::Arc::new(backend::CompanyBackend)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -71,9 +76,13 @@ fn main() {
                 // Stop running turns, but never let that keep the app alive: a turn
                 // stuck holding a lock used to leave ant-app.exe running with no window.
                 let bridge = app.state::<ant_engine::Engine>();
+                let codex = app.state::<codex::Codex>();
                 // The timer has to be made inside the runtime, so in the async block.
                 let done = tauri::async_runtime::block_on(async {
-                    tokio::time::timeout(std::time::Duration::from_secs(3), bridge.disconnect()).await
+                    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                        codex.disconnect().await;
+                        bridge.disconnect().await;
+                    }).await
                 });
                 if done.is_err() {
                     eprintln!("ant: shutting down took too long; exiting anyway");

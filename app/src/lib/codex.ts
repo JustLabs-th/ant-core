@@ -7,7 +7,7 @@ import type { PlanData } from '@/components/chat/plan';
 import { segments } from '@/lib/steps';
 import type { ModelInfo, Effort } from '@/lib/models';
 
-export interface EngineInfo { connectionId: number; binary: string; cwd: string; server: { userAgent?: string } }
+export interface EngineInfo { connectionId: number; engine?: 'codex'; binary: string; cwd: string; server: { userAgent?: string } }
 export interface McpServer {
   name: string;
   /** notStarted, starting, connected, authenticationRequired, failed, cancelled or disabled. */
