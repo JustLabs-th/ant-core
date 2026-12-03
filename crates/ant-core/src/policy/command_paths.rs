@@ -18,15 +18,41 @@ pub(super) struct NamedPath {
 pub(super) fn named_by(cmd: &str, root: &Path) -> Vec<NamedPath> {
     let mut out = Vec::new();
     for piece in split_command(cmd) {
-        for word in piece.split_whitespace().skip(1) {
+        for word in words(&piece).iter().skip(1) {
             // `--file=/etc/hosts` names `/etc/hosts`; the word itself is checked too.
-            for part in std::iter::once(word).chain(word.split_once('=').map(|(_, value)| value)) {
+            for part in std::iter::once(word.as_str()).chain(word.split_once('=').map(|(_, value)| value)) {
                 let token = part.trim_matches(['"', '\'', '(', ')', ';', ',', '`']);
                 if let Some(path) = word_path(token, root) {
                     out.push(NamedPath { token: token.to_owned(), path });
                 }
             }
         }
+    }
+    out
+}
+
+/// The words of one piece of a command, with quotes removed: `"C:\Program Files\x"` is one word, not two. A quote
+/// left open runs to the end of the piece; that happens when the command was split on an operator inside quotes
+/// (`$env:Path = "C:\x;" + $env:Path` splits at the `;`).
+fn words(piece: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for c in piece.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.push(c),
+            (None, '"' | '\'') => quote = Some(c),
+            (None, c) if c.is_whitespace() => {
+                if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+            }
+            (None, c) => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
     }
     out
 }
@@ -104,6 +130,18 @@ mod tests {
     fn looks_at_each_piece_of_a_chain() {
         assert_eq!(tokens("cargo build && cat /etc/hosts | head"), ["/etc/hosts"]);
         assert_eq!(tokens("/usr/bin/git status; /bin/ls /tmp/x"), ["/tmp/x"], "each piece's program is skipped, its arguments are not");
+    }
+
+    #[test]
+    fn a_quoted_path_with_spaces_is_one_place() {
+        let program_files = r"C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js";
+        assert_eq!(
+            tokens(&format!(r#"& "C:\Program Files\nodejs\node.exe" "{program_files}" --version"#)),
+            [program_files],
+            "the program PowerShell's `&` calls is not an argument; the quoted path is whole"
+        );
+        assert_eq!(tokens(r#"$env:PATH = "C:\Program Files\nodejs;" + $env:PATH"#), [r"C:\Program Files\nodejs"]);
+        assert_eq!(tokens(r"cat 'D:\My Data\x.txt'"), [r"D:\My Data\x.txt"]);
     }
 
     #[test]

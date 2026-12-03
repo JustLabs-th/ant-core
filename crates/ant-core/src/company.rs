@@ -297,6 +297,16 @@ pub struct ClientConfig {
     pub sandbox: String,
     /// Folders outside the project that commands may read in an AppContainer (a toolchain).
     pub sandbox_readable: Vec<String>,
+    /// Whether a command may leave the sandbox: `ask` lets the person approve each one; anything else (`never`,
+    /// or nothing from an older queen) does not.
+    pub sandbox_outside: String,
+}
+
+impl ClientConfig {
+    /// Whether the person may approve a command that runs outside the company's sandbox.
+    pub fn may_run_outside_sandbox(&self) -> bool {
+        self.sandbox_outside.trim().eq_ignore_ascii_case("ask")
+    }
 }
 
 /// Tool name patterns from the person's tool set.
@@ -1145,5 +1155,17 @@ mod tests {
         assert_eq!(allowed_mode(PermissionMode::Default), PermissionMode::Plan);
         assert_eq!(notice().as_deref(), Some("Read the policy."));
         *lock(&CLIENT) = None;
+    }
+
+    #[test]
+    fn only_ask_lets_a_command_leave_the_sandbox() {
+        let said = |text: &str| serde_json::from_value::<ClientConfig>(json!({"sandbox_outside": text})).unwrap();
+        assert!(said("ask").may_run_outside_sandbox());
+        assert!(said(" Ask ").may_run_outside_sandbox());
+        for text in ["never", "", "always", "yes"] {
+            assert!(!said(text).may_run_outside_sandbox(), "{text:?} keeps commands inside");
+        }
+        let older_queen: ClientConfig = serde_json::from_value(json!({"sandbox": "low"})).unwrap();
+        assert!(!older_queen.may_run_outside_sandbox(), "a queen that says nothing keeps commands inside");
     }
 }

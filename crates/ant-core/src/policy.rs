@@ -29,6 +29,9 @@ pub enum Operation {
     Read(PathBuf),
     Write(PathBuf),
     Execute(String),
+    /// This command runs without the sandbox the company set (see `ant_sandbox`). Declared beside its
+    /// `Execute`, which still decides on the command itself.
+    OutsideSandbox(String),
     /// A network request to this host (lowercase, no port).
     Fetch(String),
     /// A call to an MCP server's tool, by its full name
@@ -222,6 +225,9 @@ pub struct PolicyConfig {
     pub extra_dirs: Vec<PathBuf>,
     /// When not empty, the only hosts web requests may reach (and their subdomains).
     pub fetch_hosts: Vec<String>,
+    /// Whether the company lets the person approve a command that runs outside its sandbox. When it does not,
+    /// such a command is refused.
+    pub may_run_outside_sandbox: bool,
 }
 
 // ---- policy ----------------------------------------------------------------
@@ -341,6 +347,20 @@ pub struct Policy {
     extra_dirs: Vec<PathBuf>,
     /// The only hosts web requests may reach (the company's tool set `network.hosts`). Empty says nothing.
     fetch_hosts: Vec<String>,
+    /// See [`PolicyConfig::may_run_outside_sandbox`].
+    may_run_outside_sandbox: bool,
+    /// Where programs are installed (`Program Files`). A command naming a place there is not asked about: running
+    /// or reading an installed program is ordinary work, and changing anything there needs administrator rights.
+    program_dirs: Vec<PathBuf>,
+}
+
+/// The folders Windows installs programs into, from the environment. Empty elsewhere.
+fn program_dirs() -> Vec<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|dir| real_path(Path::new(&dir)))
+        .collect()
 }
 
 impl Policy {
@@ -365,6 +385,8 @@ impl Policy {
             scratch: None,
             extra_dirs: Vec::new(),
             fetch_hosts: Vec::new(),
+            may_run_outside_sandbox: false,
+            program_dirs: program_dirs(),
         }
     }
 
@@ -373,11 +395,17 @@ impl Policy {
         self.rules = config.rules;
         self.set_extra_dirs(&config.extra_dirs);
         self.set_fetch_hosts(&config.fetch_hosts);
+        self.may_run_outside_sandbox = config.may_run_outside_sandbox;
     }
 
     /// The configuration in force, to give to another policy (a subagent's).
     pub fn config(&self) -> PolicyConfig {
-        PolicyConfig { rules: self.rules.clone(), extra_dirs: self.extra_dirs.clone(), fetch_hosts: self.fetch_hosts.clone() }
+        PolicyConfig {
+            rules: self.rules.clone(),
+            extra_dirs: self.extra_dirs.clone(),
+            fetch_hosts: self.fetch_hosts.clone(),
+            may_run_outside_sandbox: self.may_run_outside_sandbox,
+        }
     }
 
     /// A host outside the list is refused, not asked about: nobody on the machine can widen what the company
@@ -490,7 +518,7 @@ impl Policy {
 
     pub fn check(&self, op: &Operation) -> Verdict {
         if self.mode == PermissionMode::Plan
-            && matches!(op, Operation::Write(_) | Operation::Execute(_) | Operation::Mcp(_))
+            && matches!(op, Operation::Write(_) | Operation::Execute(_) | Operation::OutsideSandbox(_) | Operation::Mcp(_))
         {
             return Verdict::Deny(
                 "plan mode is on: files can't be changed, and commands and external tools can't be run. Finish \
@@ -502,9 +530,23 @@ impl Policy {
             Operation::Read(p) => self.check_read(self.resolve(p)),
             Operation::Write(p) => self.check_write(self.resolve(p)),
             Operation::Execute(cmd) => self.check_command(&normalize_command(cmd)),
+            Operation::OutsideSandbox(_) => self.check_outside_sandbox(),
             Operation::Fetch(host) => self.check_fetch(&host.to_ascii_lowercase()),
             Operation::Mcp(tool) => self.check_mcp(tool),
         }
+    }
+
+    /// Leaving the sandbox gives the command the person's full power (installers, administrator rights), so the
+    /// person approves each one; no mode, `--yes` or rule skips that. The company may not allow it at all.
+    fn check_outside_sandbox(&self) -> Verdict {
+        if !self.may_run_outside_sandbox {
+            return Verdict::Deny(
+                "your company does not allow commands outside its sandbox. Tell the user the exact command and ask \
+                 them to run it themselves in their own terminal"
+                    .to_owned(),
+            );
+        }
+        ask("runs outside the sandbox, with your full rights".to_owned(), None)
     }
 
     /// What an MCP tool does is decided by its server, so each tool is
@@ -547,12 +589,16 @@ impl Policy {
         ask(format!("connects to {host}"), Some(Grant::Domain(host.to_owned())))
     }
 
-    /// The first place the command names that lies outside the workspace, the scratch folder and the extra
-    /// folders (see `command_paths`).
+    /// The first place the command names that lies outside the workspace, the scratch folder, the extra folders
+    /// and the folders programs are installed in (see `command_paths`).
     fn command_path_outside(&self, cmd: &str) -> Option<String> {
         command_paths::named_by(cmd, self.workspace.root()).into_iter().find_map(|named| {
             let resolved = self.resolve(&named.path);
-            let outside = resolved.rel.is_none() && !self.in_scratch(&resolved) && !self.in_extra_dirs(&resolved);
+            let in_program_dirs = self.program_dirs.iter().any(|d| resolved.real.starts_with(d));
+            let outside = resolved.rel.is_none()
+                && !self.in_scratch(&resolved)
+                && !self.in_extra_dirs(&resolved)
+                && !in_program_dirs;
             outside.then(|| format!("`{}`", named.token))
         })
     }
@@ -1317,6 +1363,20 @@ mod tests {
         assert!(ask_for(&policy, "cat --file=/etc/hosts"));
         assert!(ask_for(&policy, &format!("cargo build && cat {}", outside.display())), "in a chain");
 
+        // Where programs are installed counts as inside for commands, in a quoted path too; a write there by a
+        // file tool still asks.
+        let programs = dir.path().join("Program Files");
+        let node = programs.join("nodejs").join("node.exe");
+        std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+        assert!(ask_for(&policy, &format!(r#"$env:PATH = "{};" + $env:PATH"#, programs.display())), "before it is known");
+        policy.program_dirs = vec![real_path(&programs)];
+        assert_eq!(policy.check(&Operation::Execute(format!(r#"$env:PATH = "{};" + $env:PATH"#, programs.display()))), Verdict::Allow);
+        assert_eq!(
+            policy.check(&Operation::Execute(format!(r#"& "{}" "{}""#, node.display(), programs.join("nodejs").join("npm-cli.js").display()))),
+            Verdict::Allow
+        );
+        assert!(matches!(policy.check(&Operation::Write(programs.join("x.txt"))), Verdict::Ask(_)));
+
         // The extra folders count as inside; a rule the person wrote lifts the question.
         policy.set_extra_dirs(&[dir.path().join("other")]);
         assert_eq!(policy.check(&Operation::Execute(format!("cat {}", outside.display()))), Verdict::Allow);
@@ -1343,6 +1403,31 @@ mod tests {
     }
 
     #[test]
+    fn a_command_outside_the_sandbox_is_refused_unless_the_company_allows_it_and_then_always_asks() {
+        let (_dir, _root, mut policy) = setup();
+        let outside = Operation::OutsideSandbox("winget install OpenJS.NodeJS.LTS".into());
+        assert!(matches!(policy.check(&outside), Verdict::Deny(r) if r.contains("run it themselves")), "off by default");
+
+        policy.apply(PolicyConfig { may_run_outside_sandbox: true, ..PolicyConfig::default() });
+        for mode in [PermissionMode::Default, PermissionMode::AcceptEdits, PermissionMode::Auto] {
+            policy.set_mode(mode);
+            assert!(is_ask(&policy.check(&outside), false), "asked every time in {mode:?}, never remembered");
+        }
+        policy.set_auto_approve(true);
+        assert!(is_ask(&policy.check(&outside), false), "--yes does not skip it");
+        policy.set_rules(PermissionRules { allow: vec![Rule::parse("shell(winget *)").unwrap()], deny: vec![] });
+        assert!(is_ask(&policy.check(&outside), false), "nor does an allow rule for the command");
+
+        // The command itself is still judged: a deny rule wins over the approval.
+        policy.set_rules(PermissionRules { allow: vec![], deny: vec![Rule::parse("shell(winget *)").unwrap()] });
+        let ops = [Operation::Execute("winget install x".into()), outside.clone()];
+        assert!(matches!(policy.check_all(&ops), Verdict::Deny(_)));
+
+        policy.set_mode(PermissionMode::Plan);
+        assert!(matches!(policy.check(&outside), Verdict::Deny(r) if r.contains("plan mode")));
+    }
+
+    #[test]
     fn a_policy_given_the_parents_config_is_restricted_the_same_way() {
         let (dir, root, mut parent) = setup();
         let extra = dir.path().join("services");
@@ -1351,11 +1436,13 @@ mod tests {
             rules: PermissionRules { allow: vec![], deny: vec![Rule::parse("shell(git push *)").unwrap()] },
             extra_dirs: vec![extra.clone()],
             fetch_hosts: vec!["docs.internal.example".into()],
+            may_run_outside_sandbox: true,
         });
         // What a subagent does: a fresh policy for the same workspace, given the parent's config.
         let mut child = Policy::new(Workspace::new(&root));
         child.apply(parent.config());
         for policy in [&parent, &child] {
+            assert!(is_ask(&policy.check(&Operation::OutsideSandbox("winget".into())), false), "the escape carries over");
             assert!(matches!(policy.check(&Operation::Fetch("evil.example".into())), Verdict::Deny(_)));
             assert!(matches!(policy.check(&Operation::Execute("git push origin".into())), Verdict::Deny(_)));
             assert!(is_ask(&policy.check(&Operation::Write(extra.join("env.py"))), true), "inside the extra folder");

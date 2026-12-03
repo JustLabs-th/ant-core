@@ -86,7 +86,8 @@ pub struct SandboxConfig {
     /// them; `Low` can read anyway.
     pub readable: Vec<PathBuf>,
     /// A folder for the command's temporary files, which it may always change. Programs such as a linker write
-    /// there, and the person's own temporary folder is outside the boundary. `TEMP` and `TMP` point to it.
+    /// there, and the person's own temporary folder is outside the boundary. `TEMP` and `TMP` point to it, and
+    /// npm's cache lives in it.
     pub temp: Option<PathBuf>,
 }
 
@@ -108,6 +109,8 @@ pub fn launcher_command(config: &SandboxConfig, cwd: &Path, program: &str, args:
     command.arg(LAUNCHER_FLAG).arg(config.mode.as_str()).arg("--cwd").arg(cwd).arg("--").arg(program).args(args);
     if let Some(temp) = &config.temp {
         command.env("TEMP", temp).env("TMP", temp);
+        // npm keeps its cache under the person's AppData, which the sandbox cannot write (EPERM).
+        command.env("npm_config_cache", temp.join("npm-cache"));
     }
     Ok(command)
 }
@@ -361,6 +364,18 @@ mod tests {
         let config = SandboxConfig { writable: vec![dir.path().to_path_buf()], ..SandboxConfig::default() };
         prepare(&config, &dir.path().join("state")).unwrap();
         assert!(!dir.path().join("state").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_sandboxed_command_keeps_its_temporary_files_and_npm_cache_where_it_may_write() {
+        let temp = PathBuf::from(r"C:\ant\sandbox-temp");
+        let config = SandboxConfig { mode: SandboxMode::Low, temp: Some(temp.clone()), ..SandboxConfig::default() };
+        let command = launcher_command(&config, Path::new(r"C:\work"), "powershell.exe", &[]).unwrap();
+        let env: Vec<_> = command.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(PathBuf::from))).collect();
+        for (key, want) in [("TEMP", temp.clone()), ("TMP", temp.clone()), ("npm_config_cache", temp.join("npm-cache"))] {
+            assert!(env.contains(&(key.to_owned(), Some(want.clone()))), "{key}: {env:?}");
+        }
     }
 
     #[cfg(not(windows))]

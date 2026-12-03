@@ -60,6 +60,32 @@ struct Input {
     /// shell_output and stop it with shell_kill. No timeout applies.
     #[serde(default)]
     run_in_background: bool,
+    /// Run this command without the company's sandbox, with the user's full rights. Only for what the sandbox
+    /// blocks: installing programs (winget, msiexec), Store apps, administrator rights, writing outside the
+    /// project. The user approves every such command, and the company may not allow it. Ignored when no
+    /// sandbox is on.
+    #[serde(default)]
+    outside_sandbox: bool,
+}
+
+impl Input {
+    /// The sandbox this command runs in, if any: the company's, unless the command asks to leave it.
+    fn sandbox<'a>(&self, ctx: &'a ToolContext) -> Option<&'a crate::sandbox::SandboxConfig> {
+        Some(&ctx.sandbox).filter(|s| s.is_on() && !self.outside_sandbox)
+    }
+}
+
+/// Added to a failed command's result inside the sandbox, so the model can tell a sandbox refusal from an
+/// ordinary failure instead of retrying blind.
+fn sandbox_failure_note(mode: crate::sandbox::SandboxMode) -> String {
+    let network = if mode == crate::sandbox::SandboxMode::AppContainer { ", use the network" } else { "" };
+    format!(
+        "\n[ant] This command ran inside the company's sandbox ({}). There it cannot write outside the project's \
+         folders, start Store apps (WindowsApps aliases such as winget), install programs or get administrator \
+         rights{network}. If that is why it failed, run the same command again with outside_sandbox: true; the user \
+         is asked to approve it.\n",
+        mode.as_str()
+    )
 }
 
 #[derive(Debug, Default, Clone)]
@@ -126,15 +152,27 @@ pub(crate) fn command_for(script: &str) -> Command {
     c
 }
 
-/// The command that runs `script` for the shell tool: an ordinary one, or one inside the sandbox when the
-/// person's settings or the company ask for it. If the sandbox cannot be used there is no command at all:
-/// running without it would defeat the setting.
-fn shell_command(script: &str, cwd: &Path, ctx: &ToolContext) -> Result<Command, ToolError> {
-    if !ctx.sandbox.is_on() {
+/// Starts a PowerShell script with the PATH Windows keeps in the registry (the machine's, then the person's),
+/// followed by the one ant was started with, without repeats. A program installed while ant is open (Node,
+/// Python) is then found, as in a new terminal. If the registry cannot be read (an AppContainer may not), the
+/// PATH stays as it was.
+fn with_registry_path(script: &str) -> String {
+    format!(
+        "try {{ $env:Path = ((@([Environment]::GetEnvironmentVariable('Path', 'Machine'), \
+         [Environment]::GetEnvironmentVariable('Path', 'User'), $env:Path) -join ';') -split ';' | \
+         Where-Object {{ $_ }} | Select-Object -Unique) -join ';' }} catch {{ }}\n{script}"
+    )
+}
+
+/// The command that runs `script` for the shell tool: an ordinary one, or one inside `sandbox`. If the sandbox
+/// cannot be used there is no command at all: running without it would defeat the company's setting.
+fn shell_command(script: &str, cwd: &Path, sandbox: Option<&crate::sandbox::SandboxConfig>) -> Result<Command, ToolError> {
+    let script = &if cfg!(windows) { with_registry_path(script) } else { script.to_owned() };
+    let Some(sandbox) = sandbox else {
         return Ok(command_for(script));
-    }
+    };
     let args = ["-NoProfile", "-NonInteractive", "-Command", script].map(str::to_owned);
-    let launcher = crate::sandbox::launcher_command(&ctx.sandbox, cwd, "powershell.exe", &args)
+    let launcher = crate::sandbox::launcher_command(sandbox, cwd, "powershell.exe", &args)
         .map_err(|e| ToolError::Failed(format!("the shell is off: {e}")))?;
     let mut command = Command::from(launcher);
     for key in HIDDEN_ENV {
@@ -193,6 +231,9 @@ impl Tool for Shell {
         let command = str_field(input, "command");
         let cwd = self.working_dir(ctx);
         let mut operations = vec![Operation::Execute(command.to_owned())];
+        if ctx.sandbox.is_on() && input.get("outside_sandbox").and_then(Value::as_bool) == Some(true) {
+            operations.push(Operation::OutsideSandbox(command.to_owned()));
+        }
         let Some(words) = WORDS.as_ref() else { return operations };
         for word in words.captures_iter(command) {
             let Some(word) = word.get(1).or_else(|| word.get(2)).or_else(|| word.get(0)) else { continue };
@@ -227,6 +268,9 @@ impl Tool for Shell {
         if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
             s.push_str(" (background)");
         }
+        if input.get("outside_sandbox").and_then(Value::as_bool) == Some(true) {
+            s.push_str(" (outside the sandbox)");
+        }
         s
     }
 
@@ -253,8 +297,9 @@ impl Tool for Shell {
                 let _ = writeln!(out, "(working directory: {})", path.display());
             }
         };
+        let sandbox = input.sandbox(ctx);
         if input.run_in_background {
-            let mut command = shell_command(&input.command, &cwd, ctx)?;
+            let mut command = shell_command(&input.command, &cwd, sandbox)?;
             command
                 .current_dir(&cwd)
                 .stdin(Stdio::null())
@@ -277,13 +322,13 @@ impl Tool for Shell {
         }
         // Where the command writes the directory it ended in. A sandboxed command cannot write there, so a
         // directory change does not carry over to the next call.
-        let location_dir = if ctx.sandbox.is_on() {
+        let location_dir = if sandbox.is_some() {
             None
         } else {
             Some(tempfile::tempdir().map_err(|e| ToolError::io("create a shell location directory in", &std::env::temp_dir(), e))?)
         };
         let location = location_dir.as_ref().map(|dir| dir.path().join("cwd"));
-        let mut command = shell_command(&track_directory(&input.command, location.as_deref()), &cwd, ctx)?;
+        let mut command = shell_command(&track_directory(&input.command, location.as_deref()), &cwd, sandbox)?;
         command
             .current_dir(&cwd)
             .stdin(Stdio::null())
@@ -339,6 +384,11 @@ impl Tool for Shell {
             *self.cwd.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.clone());
         }
         working_dir_note(&mut out, end_dir.as_deref().unwrap_or(&cwd));
+        if let Some(sandbox) = sandbox
+            && status.code() != Some(0)
+        {
+            out.push_str(&sandbox_failure_note(sandbox.mode));
+        }
         Ok(out)
     }
 }
@@ -489,6 +539,69 @@ mod tests {
             .unwrap();
         assert!(out.starts_with("exit code: 0"), "{out}");
         assert!(out.contains("hello"), "{out}");
+    }
+
+    fn sandboxed(dir: &Path, mode: crate::sandbox::SandboxMode) -> ToolContext {
+        ToolContext::new(dir).with_sandbox(crate::sandbox::SandboxConfig { mode, ..Default::default() })
+    }
+
+    #[test]
+    fn leaving_the_sandbox_is_declared_only_when_there_is_one_to_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let leave = json!({"command": "winget install x", "outside_sandbox": true});
+        let outside = |ctx: &ToolContext, input: &Value| {
+            Shell::default().operations(input, ctx).contains(&Operation::OutsideSandbox("winget install x".into()))
+        };
+        let low = sandboxed(dir.path(), crate::sandbox::SandboxMode::Low);
+        assert!(outside(&low, &leave));
+        assert!(!outside(&low, &json!({"command": "winget install x"})), "only when asked");
+        assert!(!outside(&ToolContext::new(dir.path()), &leave), "no sandbox, nothing to leave");
+        assert!(Shell::default().summarize(&leave).ends_with("(outside the sandbox)"));
+    }
+
+    #[test]
+    fn a_failure_in_the_sandbox_says_what_the_sandbox_blocks_and_how_to_leave_it() {
+        let low = sandbox_failure_note(crate::sandbox::SandboxMode::Low);
+        assert!(low.contains("sandbox (low)") && low.contains("winget") && low.contains("outside_sandbox: true"), "{low}");
+        assert!(!low.contains("network"), "low keeps the network: {low}");
+        assert!(sandbox_failure_note(crate::sandbox::SandboxMode::AppContainer).contains("use the network"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_program_installed_after_ant_started_is_on_the_path() {
+        // Stands in for ant started before an install: its PATH lacks what the registry has now.
+        let registry = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "[Environment]::GetEnvironmentVariable('Path', 'Machine')"])
+            .output()
+            .unwrap();
+        let first = String::from_utf8_lossy(&registry.stdout).split(';').next().unwrap_or("").trim().to_owned();
+        assert!(!first.is_empty(), "the machine PATH has entries");
+        let system = std::env::var("SystemRoot").unwrap();
+        let out = Command::new(format!(r"{system}\System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", &with_registry_path("$env:Path")])
+            .env("Path", r"C:\ant-only-on-its-own-path")
+            .output()
+            .await
+            .unwrap();
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        assert!(path.split(';').any(|p| p.eq_ignore_ascii_case(&first)), "the registry's entries: {path}");
+        assert!(path.ends_with(r"C:\ant-only-on-its-own-path"), "ant's own come after: {path}");
+        assert_eq!(path.split(';').count(), path.split(';').collect::<std::collections::HashSet<_>>().len(), "no repeats");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_command_that_leaves_the_sandbox_runs_as_an_ordinary_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // Inside the sandbox this would go through the launcher (`ant --ant-sandbox`), which a test binary is not.
+        let ctx = sandboxed(dir.path(), crate::sandbox::SandboxMode::Low);
+        let out = Shell::default()
+            .call(json!({"command": "echo outside; exit 3", "outside_sandbox": true}), &ctx)
+            .await
+            .unwrap();
+        assert!(out.starts_with("exit code: 3") && out.contains("outside"), "{out}");
+        assert!(!out.contains("inside the company's sandbox"), "the note is for sandboxed commands only: {out}");
     }
 
     #[cfg(windows)]
