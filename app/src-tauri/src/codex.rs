@@ -45,12 +45,39 @@ struct Connection {
 
 static CONNECTIONS: AtomicU64 = AtomicU64::new(1000);
 
+/// The engine behind the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineChoice {
+    /// The built-in Ant engine.
+    Ant,
+    /// Bundled Codex through the company sign-in: the default.
+    CompanyCodex,
+    /// Codex with its own provider, from a Codex home the person configured.
+    CodexHome,
+}
+
+/// `ANT_CODEX_COMPANY_SSO=0` chooses the Ant engine and `=1` the company's Codex even when `ANT_CODEX_HOME` is set;
+/// otherwise a non-empty `ANT_CODEX_HOME` chooses that Codex home, and nothing set chooses the company's Codex.
+fn engine_choice(company_sso: Option<&str>, codex_home: Option<&std::ffi::OsStr>) -> EngineChoice {
+    match company_sso.map(str::trim) {
+        Some("0") => EngineChoice::Ant,
+        Some("1") => EngineChoice::CompanyCodex,
+        _ if codex_home.is_some_and(|path| !path.is_empty()) => EngineChoice::CodexHome,
+        _ => EngineChoice::CompanyCodex,
+    }
+}
+
+fn current_engine() -> EngineChoice {
+    let company_sso = std::env::var("ANT_CODEX_COMPANY_SSO").ok();
+    engine_choice(company_sso.as_deref(), std::env::var_os("ANT_CODEX_HOME").as_deref())
+}
+
 pub fn company_sso() -> bool {
-    std::env::var("ANT_CODEX_COMPANY_SSO").is_ok_and(|value| value == "1")
+    current_engine() == EngineChoice::CompanyCodex
 }
 
 pub fn enabled() -> bool {
-    company_sso() || std::env::var_os("ANT_CODEX_HOME").is_some_and(|path| !path.is_empty())
+    current_engine() != EngineChoice::Ant
 }
 
 impl Codex {
@@ -422,3 +449,19 @@ impl Connection {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn codex_with_the_company_sign_in_is_the_default_engine() {
+        let home = Some(OsStr::new(r"C:\codex-home"));
+        assert_eq!(engine_choice(None, None), EngineChoice::CompanyCodex);
+        assert_eq!(engine_choice(Some(""), Some(OsStr::new(""))), EngineChoice::CompanyCodex);
+        assert_eq!(engine_choice(Some("0"), None), EngineChoice::Ant, "0 keeps the Ant engine");
+        assert_eq!(engine_choice(Some(" 0 "), home), EngineChoice::Ant);
+        assert_eq!(engine_choice(None, home), EngineChoice::CodexHome);
+        assert_eq!(engine_choice(Some("1"), home), EngineChoice::CompanyCodex, "1 wins over a Codex home");
+    }
+}

@@ -7,7 +7,7 @@ use ant_core::company::ClientConfig;
 use serde_json::{Value, json};
 
 /// Where to go when Codex cannot honour the company's settings.
-const USE_ANT: &str = "Start Ant Drones without ANT_CODEX_COMPANY_SSO to use the Ant engine, which applies them.";
+const USE_ANT: &str = "Start Ant Drones with ANT_CODEX_COMPANY_SSO=0 to use the Ant engine, which applies them.";
 
 /// The company's settings as Codex sees them.
 #[derive(Debug, Clone, PartialEq)]
