@@ -37,8 +37,10 @@ fn entry(profile: &Value, name: &str, info: &ModelInfo) -> Value {
         "description": "A model offered by your company's gateway.",
         "input_modalities": if images { json!(["text", "image"]) } else { json!(["text"]) },
         "supports_image_detail_original": false,
+        // The company's connectors bring about a hundred tools. Codex holds them back and offers tool_search, which it
+        // runs itself, so the model loads only the tools it looks for. Needs a Queen whose /v1/responses translates it.
+        "supports_search_tool": true,
         // Hosted tools and service tiers belong to OpenAI's service; Queen offers neither.
-        "supports_search_tool": false,
         "experimental_supported_tools": [],
         "service_tiers": [],
         "additional_speed_tiers": [],
@@ -88,6 +90,7 @@ mod tests {
         assert_eq!(entry["shell_type"], "shell_command");
         assert_eq!(entry["model_messages"]["instructions_template"], "You are Codex.", "Codex's own instructions stay");
         assert_eq!(entry["service_tiers"], json!([]));
+        assert_eq!(entry["supports_search_tool"], true, "connector tools load through tool search");
         assert!(entry["multi_agent_version"].is_null());
         assert_eq!(entry["input_modalities"], json!(["text"]), "queen says it reads no images");
         assert_eq!((entry["context_window"].as_u64(), entry["max_context_window"].as_u64()), (Some(100_000), Some(100_000)));
