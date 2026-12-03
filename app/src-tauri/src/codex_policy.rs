@@ -16,6 +16,9 @@ pub struct CodexPolicy {
     pub overrides: Vec<(String, Value)>,
     /// The company's instructions to the model, placed before a project's own.
     pub instructions: String,
+    /// Codex's sandbox mode and approval policy, given to each thread as well as at launch (see [`Self::apply`]).
+    sandbox: &'static str,
+    approval: &'static str,
 }
 
 impl CodexPolicy {
@@ -46,7 +49,7 @@ impl CodexPolicy {
         if !instructions.is_empty() {
             overrides.push(("developer_instructions".to_owned(), json!(company_instructions(&instructions))));
         }
-        Ok(Self { overrides, instructions })
+        Ok(Self { overrides, instructions, sandbox, approval })
     }
 
     /// The overrides as `codex` arguments.
@@ -54,13 +57,21 @@ impl CodexPolicy {
         self.overrides.iter().flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]).collect()
     }
 
-    /// Keeps the company's instructions when a new chat brings the project's own: a thread's `developerInstructions`
-    /// would otherwise replace the launch-time ones.
-    pub fn add_instructions(&self, method: &str, params: &mut Value) {
-        if self.instructions.is_empty() || !matches!(method, "thread/start" | "thread/fork") {
+    /// Puts the company's settings on a request that opens a thread. Codex does not take the launch-time approval
+    /// policy for every thread (a resumed one keeps the policy it was made with), so each thread is told it.
+    /// A new chat that brings the project's instructions keeps the company's before them: the thread's
+    /// `developerInstructions` would otherwise replace the launch-time ones.
+    pub fn apply(&self, method: &str, params: &mut Value) {
+        if !matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
             return;
         }
         let Some(params) = params.as_object_mut() else { return };
+        params.insert("sandbox".to_owned(), json!(self.sandbox));
+        params.insert("approvalPolicy".to_owned(), json!(self.approval));
+        params.insert("approvalsReviewer".to_owned(), json!("user"));
+        if self.instructions.is_empty() || method == "thread/resume" {
+            return;
+        }
         let company = company_instructions(&self.instructions);
         let combined = match params.get("developerInstructions").and_then(Value::as_str).map(str::trim) {
             Some(project) if !project.is_empty() => format!("{company}\n\n{project}"),
@@ -77,9 +88,10 @@ fn company_instructions(text: &str) -> String {
 /// Codex's sandbox and approval policy for the most the company lets a person choose in Ant (its `max_mode`, or
 /// auto when it sets none). Codex has no mode selector, so that is the session's mode.
 ///
-/// A command leaves Codex's sandbox only through an approval: `on-request` lets the model ask for it, and
-/// `untrusted` offers it after a command fails inside. So both need the company to allow leaving the sandbox;
-/// `never` keeps every command inside and asks nobody, like Ant's auto mode in a sandbox.
+/// A command leaves Codex's sandbox only through an approval: `on-request` lets the model ask for it, so it needs the
+/// company to allow leaving the sandbox; `never` keeps every command inside and asks nobody, like Ant's auto mode in
+/// a sandbox. Codex has no policy that asks before each edit or command (it refuses to start with `untrusted`), so a
+/// company that caps people below auto cannot use it.
 fn sandbox_and_approval(company: &ClientConfig) -> Result<(&'static str, &'static str), String> {
     let mode = PermissionMode::parse(&company.max_mode).unwrap_or(PermissionMode::Auto);
     let may_leave = company.may_run_outside_sandbox();
@@ -87,11 +99,8 @@ fn sandbox_and_approval(company: &ClientConfig) -> Result<(&'static str, &'stati
         PermissionMode::Plan => Ok(("read-only", "never")),
         PermissionMode::Auto if may_leave => Ok(("workspace-write", "on-request")),
         PermissionMode::Auto => Ok(("workspace-write", "never")),
-        // `untrusted` asks before every edit and every command that is not known to be harmless.
-        PermissionMode::Default | PermissionMode::AcceptEdits if may_leave => Ok(("workspace-write", "untrusted")),
         PermissionMode::Default | PermissionMode::AcceptEdits => Err(format!(
-            "Your company wants each command approved but never run outside the sandbox. Codex asks before a command \
-             only in a mode that can also offer to run it outside, so it cannot follow both. {USE_ANT}"
+            "Your company has each edit or command approved first, and Codex cannot ask before each one. {USE_ANT}"
         )),
     }
 }
@@ -140,14 +149,16 @@ mod tests {
     #[test]
     fn the_companys_most_permissive_mode_caps_the_session() {
         assert_eq!(mode_of(&company("plan", "ask")), ("read-only".into(), "never".into()));
-        assert_eq!(mode_of(&company("default", "ask")), ("workspace-write".into(), "untrusted".into()));
-        assert_eq!(mode_of(&company("accept-edits", "ask")), ("workspace-write".into(), "untrusted".into()));
+        assert_eq!(mode_of(&company("plan", "never")), ("read-only".into(), "never".into()));
     }
 
     #[test]
     fn what_codex_cannot_enforce_refuses_the_session() {
-        let ask_each_but_stay_inside = CodexPolicy::from_company(&company("default", "never")).unwrap_err();
-        assert!(ask_each_but_stay_inside.contains("Ant engine"), "{ask_each_but_stay_inside}");
+        // Codex cannot ask before each edit or command, whatever the company says about leaving the sandbox.
+        for (mode, outside) in [("default", "never"), ("default", "ask"), ("accept-edits", "ask")] {
+            let refused = CodexPolicy::from_company(&company(mode, outside)).unwrap_err();
+            assert!(refused.contains("ANT_CODEX_COMPANY_SSO=0"), "{mode}/{outside}: {refused}");
+        }
         let rules = ClientConfig { deny_rules: vec!["shell(git push:*)".into()], ..ClientConfig::default() };
         assert!(CodexPolicy::from_company(&rules).is_err());
         let mut tools = ClientConfig::default();
@@ -181,14 +192,33 @@ mod tests {
         let p = CodexPolicy::from_company(&c).unwrap();
         assert_eq!(setting(&p, "developer_instructions"), &json!("# Company instructions\nAnswer in Thai."));
         let mut start = json!({"cwd": "C:/work", "developerInstructions": "Use tabs."});
-        p.add_instructions("thread/start", &mut start);
+        p.apply("thread/start", &mut start);
         assert_eq!(start["developerInstructions"], "# Company instructions\nAnswer in Thai.\n\nUse tabs.");
         let mut bare = json!({"cwd": "C:/work"});
-        p.add_instructions("thread/fork", &mut bare);
+        p.apply("thread/fork", &mut bare);
         assert_eq!(bare["developerInstructions"], "# Company instructions\nAnswer in Thai.");
+        let mut resume = json!({"threadId": "t"});
+        p.apply("thread/resume", &mut resume);
+        assert!(resume.get("developerInstructions").is_none(), "a resumed thread keeps the instructions it has");
         let mut turn = json!({"threadId": "t"});
-        p.add_instructions("turn/start", &mut turn);
-        assert!(turn.get("developerInstructions").is_none());
+        p.apply("turn/start", &mut turn);
+        assert_eq!(turn, json!({"threadId": "t"}));
+    }
+
+    #[test]
+    fn every_thread_is_told_the_companys_sandbox_and_approvals() {
+        let p = CodexPolicy::from_company(&company("auto", "never")).unwrap();
+        // A thread made earlier under `on-request` would keep it on resume unless told otherwise.
+        for method in ["thread/start", "thread/resume", "thread/fork"] {
+            let mut params = json!({"threadId": "t"});
+            without_overrides(method, &mut params);
+            p.apply(method, &mut params);
+            assert_eq!(
+                (&params["sandbox"], &params["approvalPolicy"], &params["approvalsReviewer"]),
+                (&json!("workspace-write"), &json!("never"), &json!("user")),
+                "{method}"
+            );
+        }
     }
 
     #[test]

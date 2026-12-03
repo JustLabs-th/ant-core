@@ -6,6 +6,7 @@ mod changes;
 mod codex;
 mod codex_changes;
 mod codex_gateway;
+mod codex_models;
 mod codex_policy;
 mod company;
 mod engine;

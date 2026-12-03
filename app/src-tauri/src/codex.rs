@@ -300,7 +300,7 @@ impl Codex {
         let connection = self.active().await?;
         codex_policy::without_overrides(method, &mut params);
         if let Some(policy) = connection.policy.as_ref() {
-            policy.add_instructions(method, &mut params);
+            policy.apply(method, &mut params);
         }
         connection.request(method, params).await
     }
@@ -325,30 +325,17 @@ async fn company_model_catalog(app: &AppHandle, home: &Path) -> Result<PathBuf, 
         .await
         .map_err(|error| format!("Could not read the bundled Codex model catalog: {error}"))?;
     let source: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
-    let profile = source["models"]
-        .as_array()
-        .and_then(|models| {
-            models
-                .iter()
-                .find(|entry| entry["apply_patch_tool_type"] == "freeform")
-        })
-        .ok_or("The bundled model catalog has no native patch profile.")?;
-    let (models, _) = company::models();
-    let models: Vec<_> = models
-        .iter()
+    let models: Vec<_> = company::models()
+        .0
+        .into_iter()
         .map(|name| {
-            let mut info = profile.clone();
-            info["slug"] = json!(name);
-            info["display_name"] = json!(name);
-            if let Some(context_window) = company::model_info(name).context_window {
-                info["context_window"] = json!(context_window);
-                info["max_context_window"] = json!(context_window);
-            }
-            info
+            let info = company::model_info(&name);
+            (name, info)
         })
         .collect();
+    let catalog = crate::codex_models::queen_catalog(&source, &models)?;
     let path = home.join("queen-models.json");
-    tokio::fs::write(&path, json!({"models": models}).to_string())
+    tokio::fs::write(&path, catalog.to_string())
         .await
         .map_err(|error| format!("Could not write the Queen model catalog: {error}"))?;
     Ok(path)

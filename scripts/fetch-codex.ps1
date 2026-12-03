@@ -36,8 +36,9 @@ function Stage-ModelCatalog([string]$Directory) {
         curl.exe --fail --location --silent --show-error --output $temporary "https://raw.githubusercontent.com/openai/codex/$tag/codex-rs/models-manager/models.json"
         if ($LASTEXITCODE -ne 0) { throw "Could not download the Codex model catalog." }
         $models = (Get-Content -LiteralPath $temporary -Raw | ConvertFrom-Json).models
-        if (-not ($models | Where-Object { $_.apply_patch_tool_type -eq "freeform" } | Select-Object -First 1)) {
-            throw "Codex model catalog is missing a native patch model."
+        # The company's models are built from an entry with native patches and plain tool calls (codex_models.rs).
+        if (-not ($models | Where-Object { $_.apply_patch_tool_type -eq "freeform" -and $null -eq $_.tool_mode -and -not $_.use_responses_lite } | Select-Object -First 1)) {
+            throw "Codex model catalog has no entry with native patches and plain tool calls."
         }
         Move-Item -LiteralPath $temporary -Destination $catalog
     } finally {
