@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "ant-app"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "ant-core",
  "ant-engine",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "ant-cli"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "ant-core",
  "anyhow",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "ant-core"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "ant-sandbox",
  "async-trait",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "ant-engine"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "ant-core",
  "async-trait",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "ant-sandbox"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "serde",
  "serde_json",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "ant-worker"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "ant-core",
  "ant-engine",
