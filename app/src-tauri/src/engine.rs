@@ -59,7 +59,7 @@ pub async fn codex_pending(engine: State<'_, Engine>, codex: State<'_, Codex>) -
 #[tauri::command]
 pub async fn codex_respond(engine: State<'_, Engine>, codex: State<'_, Codex>, id: Value, decision: String, answer: Option<String>) -> Result<(), String> {
     if codex::enabled() {
-        return codex.respond(id, &decision).await;
+        return codex.respond(id, &decision, answer.as_deref()).await;
     }
     engine.respond(id, &decision, answer).await
 }

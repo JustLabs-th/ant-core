@@ -21,6 +21,8 @@ use ant_core::company;
 
 use crate::codex_gateway::{CompanyGateway, LOCAL_KEY, PROVIDER};
 use crate::codex_policy::{self, CodexPolicy};
+use crate::codex_requests;
+use crate::codex_context;
 
 type Reply = oneshot::Sender<Result<Value, String>>;
 
@@ -146,6 +148,9 @@ impl Codex {
                 // Codex's bundled skills (image generation, OpenAI docs, installing skills) need OpenAI's service;
                 // listing them costs every request about 2k tokens. The person's own skills stay.
                 ("skills.bundled.enabled".to_owned(), json!(false)),
+                // Codex lets the model ask the person a question only in plan mode unless this is on; the window
+                // shows the question as a card in every chat.
+                ("features.default_mode_request_user_input".to_owned(), json!(true)),
             ];
             for (key, value) in launch.into_iter().chain(gateway.codex_overrides()) {
                 command.arg("-c").arg(format!("{key}={value}"));
@@ -225,32 +230,40 @@ impl Codex {
         }
     }
 
+    /// The requests waiting on the person, as the window's cards.
     pub async fn pending(&self) -> Result<Value, String> {
         let connection = self.active().await?;
-        Ok(json!(
-            connection
-                .approvals
-                .lock()
-                .unwrap()
-                .values()
-                .collect::<Vec<_>>()
-        ))
+        let cards: Vec<Value> = connection
+            .approvals
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|message| {
+                let kind = codex_requests::Kind::of(message["method"].as_str()?)?;
+                Some(codex_requests::card(kind, message))
+            })
+            .collect();
+        Ok(json!(cards))
     }
 
-    pub async fn respond(&self, id: Value, decision: &str) -> Result<(), String> {
+    /// The person's answer to a request: `decision` is `accept`, `acceptForSession` or `decline`, and `answer` the
+    /// text given to a question.
+    pub async fn respond(&self, id: Value, decision: &str, answer: Option<&str>) -> Result<(), String> {
         let connection = self.active().await?;
         let key = id.to_string();
-        if !connection.approvals.lock().unwrap().contains_key(&key) {
-            return Err("Codex no longer has that approval request.".into());
-        }
-        let decision = match decision {
-            "accept" => "accept",
-            "decline" => "decline",
-            _ => return Err("Choose approve or deny for this Codex request.".into()),
-        };
-        connection
-            .write(&json!({"id": id, "result": {"decision": decision}}))
-            .await?;
+        let message = connection
+            .approvals
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .ok_or("Codex no longer has that request.")?;
+        let kind = message["method"]
+            .as_str()
+            .and_then(codex_requests::Kind::of)
+            .ok_or("Codex no longer has that request.")?;
+        let result = codex_requests::reply(kind, &message, decision, answer)?;
+        connection.write(&json!({"id": id, "result": result})).await?;
         connection.approvals.lock().unwrap().remove(&key);
         Ok(())
     }
@@ -280,6 +293,10 @@ impl Codex {
         codex_policy::without_overrides(method, &mut params);
         if let Some(policy) = connection.policy.as_ref() {
             policy.apply(method, &mut params);
+        }
+        if let ("thread/start" | "thread/fork", Some(cwd)) = (method, params["cwd"].as_str()) {
+            let context = codex_context::for_project(&ant_engine::ant_home()?, Path::new(cwd));
+            codex_context::add_to_thread(method, &mut params, &context);
         }
         connection.request(method, params).await
     }
@@ -382,22 +399,22 @@ impl Connection {
                     let _ = reply.send(result);
                 }
             }
-            (
-                Some("item/commandExecution/requestApproval" | "item/fileChange/requestApproval"),
-                false,
-            ) => {
-                self.approvals
-                    .lock()
-                    .unwrap()
-                    .insert(id.to_string(), message.clone());
-                let _ = app.emit(
-                    "codex-approval",
-                    json!({"connectionId": self.id, "message": message}),
-                );
-            }
-            (Some(_), false) => {
-                let _ = self.write(&json!({"id": id, "error": {"code": -32601, "message": "Unsupported Ant Drones request"}})).await;
-            }
+            (Some(method), false) => match codex_requests::Kind::of(method) {
+                Some(kind) => {
+                    let card = codex_requests::card(kind, &message);
+                    self.approvals
+                        .lock()
+                        .unwrap()
+                        .insert(id.to_string(), message.clone());
+                    let _ = app.emit(
+                        "codex-approval",
+                        json!({"connectionId": self.id, "message": card}),
+                    );
+                }
+                None => {
+                    let _ = self.write(&json!({"id": id, "error": {"code": -32601, "message": "Unsupported Ant Drones request"}})).await;
+                }
+            },
             (Some(method), true) => {
                 if method == "serverRequest/resolved" {
                     self.approvals
