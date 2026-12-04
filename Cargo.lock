@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "ant-app"
-version = "0.3.39"
+version = "0.3.40"
 dependencies = [
  "ant-codex",
  "axum",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "ant-codex"
-version = "0.3.39"
+version = "0.3.40"
 dependencies = [
  "serde_json",
  "tokio",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "ant-worker"
-version = "0.3.39"
+version = "0.3.40"
 dependencies = [
  "ant-codex",
  "anyhow",
