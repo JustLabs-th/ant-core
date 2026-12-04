@@ -3,7 +3,7 @@
 //! their entries start from a bundled entry with plain tool calls and leave out what only OpenAI's service offers.
 //! Values in, values out.
 
-use ant_core::company::ModelInfo;
+use crate::company::ModelInfo;
 use serde_json::{Value, json};
 
 /// The catalog entry for each of the person's models, from the bundled Codex catalog `source`.
@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn queen_models_call_tools_directly_with_native_patches() {
-        let info = ModelInfo { context_window: Some(100_000), images: Some(false), ..ModelInfo::default() };
+        let info = ModelInfo { context_window: Some(100_000), images: Some(false) };
         let catalog = queen_catalog(&bundled(), &[("SRT-Think".into(), info)]).unwrap();
         let entry = &catalog["models"][0];
         assert_eq!(entry["slug"], "SRT-Think");

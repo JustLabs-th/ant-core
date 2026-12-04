@@ -95,10 +95,11 @@ dependencies = [
 name = "ant-app"
 version = "0.3.39"
 dependencies = [
- "ant-core",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "croner",
+ "keyring",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

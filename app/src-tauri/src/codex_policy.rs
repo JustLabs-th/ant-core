@@ -4,7 +4,7 @@
 //! Settings Codex has no policy for (deny rules, tool limits, the AppContainer sandbox, asking before every
 //! command) are not applied. This reads values only: no process, no window.
 
-use ant_core::company::ClientConfig;
+use crate::company::ClientConfig;
 use serde_json::{Value, json};
 
 /// The company's settings as Codex sees them.
@@ -136,8 +136,11 @@ mod tests {
 
     #[test]
     fn settings_codex_has_no_policy_for_start_a_session_anyway() {
-        let mut c = ClientConfig { deny_rules: vec!["shell(git push:*)".into()], sandbox: "appcontainer".into(), ..ClientConfig::default() };
-        c.tools.deny = vec!["fetch".into()];
+        // As queen sends them: the settings are read past, not refused.
+        let c: ClientConfig = serde_json::from_value(json!({
+            "deny_rules": ["shell(git push:*)"], "sandbox": "appcontainer", "tools": {"deny": ["fetch"]}
+        }))
+        .unwrap();
         assert_eq!(mode_of(&c), ("workspace-write".into(), "never".into()));
     }
 

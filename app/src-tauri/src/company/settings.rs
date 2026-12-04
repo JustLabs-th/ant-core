@@ -1,0 +1,280 @@
+//! Where ant-queen is and how to sign in to it. The one URL fixed when the app is built is the gateway
+//! (`ANT_COMPANY_GATEWAY`, see `scripts/company.env`); the sign-in settings (issuer, client, ant-queen's own sign-in
+//! endpoints) are read from ant-queen's discovery document, so they are set in one place. `ANT_COMPANY_*` variables
+//! at run time still override what the build and ant-queen say.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::lock;
+
+/// What the build fixed: the gateway above all. Environment variables (`ANT_COMPANY_*`) still win at run time.
+#[derive(Debug, Clone, Default)]
+pub struct Defaults {
+    /// `ANT_COMPANY_GATEWAY`: ant-queen, up to and including `/v1`.
+    pub gateway: Option<&'static str>,
+    /// `ANT_COMPANY_ISSUER`: overrides the sign-in server ant-queen names.
+    pub issuer: Option<&'static str>,
+    /// `ANT_COMPANY_CLIENT_ID`: overrides the sign-in client ant-queen names.
+    pub client_id: Option<&'static str>,
+    /// `ANT_COMPANY_MODEL`: the model alias to start with.
+    pub model: Option<&'static str>,
+}
+
+impl Defaults {
+    /// The `ANT_COMPANY_*` variables as they were when the app was built.
+    pub fn from_build() -> Self {
+        Self {
+            gateway: option_env!("ANT_COMPANY_GATEWAY"),
+            issuer: option_env!("ANT_COMPANY_ISSUER"),
+            client_id: option_env!("ANT_COMPANY_CLIENT_ID"),
+            model: option_env!("ANT_COMPANY_MODEL"),
+        }
+    }
+}
+
+static DEFAULTS: Mutex<Defaults> = Mutex::new(Defaults { gateway: None, issuer: None, client_id: None, model: None });
+
+/// Sets what this build knows; call it once at start-up, before anything else here.
+pub fn set_defaults(defaults: Defaults) {
+    *lock(&DEFAULTS) = defaults;
+}
+
+/// The variable `name`, else the built-in value `built` picks from the defaults.
+fn setting(name: &str, built: fn(&Defaults) -> Option<&'static str>) -> Option<String> {
+    let fallback = built(&lock(&DEFAULTS));
+    std::env::var(name).ok().or_else(|| fallback.map(str::to_owned)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub issuer: String,
+    pub client_id: String,
+    /// Where to sign in when ant-queen does it for us (its own device-code endpoints); `None` for a queen that
+    /// publishes none, which is signed in to through the identity provider directly.
+    pub broker: Option<Broker>,
+    /// ant-queen, up to and including `/v1`.
+    pub gateway: String,
+    /// The model alias to start with; else the first one ant-queen allows.
+    pub model: Option<String>,
+}
+
+/// ant-queen's own sign-in endpoints, from its discovery document (docs/login-broker.md in ant-queen).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Broker {
+    pub device: String,
+    pub token: String,
+    pub revoke: Option<String>,
+}
+
+/// Reads the broker endpoints from ant-queen's discovery document. They must be plain HTTPS on the gateway's own
+/// host, so a discovery document cannot send the sign-in elsewhere.
+fn read_broker(body: &Value, gateway: &str) -> Option<Broker> {
+    let host = url::Url::parse(gateway).ok()?.host_str()?.to_owned();
+    let get = |key: &str| {
+        let u = body.get(key).and_then(Value::as_str)?;
+        let parsed = url::Url::parse(u).ok()?;
+        (plain_url("sign-in", u).is_ok() && parsed.host_str() == Some(host.as_str())).then(|| u.to_owned())
+    };
+    Some(Broker { device: get("device_authorization_endpoint")?, token: get("token_endpoint")?, revoke: get("revocation_endpoint") })
+}
+
+/// HTTPS without credentials or a query; plain HTTP only to this machine (development).
+fn plain_url(name: &str, url: &str) -> Result<(), String> {
+    let u = url::Url::parse(url).map_err(|_| format!("the {name} URL is not valid"))?;
+    let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(u.scheme() == "https" || (u.scheme() == "http" && local)) || !u.username().is_empty() || u.password().is_some() || u.query().is_some() {
+        return Err(format!("the {name} URL must be plain HTTPS"));
+    }
+    Ok(())
+}
+
+impl Config {
+    pub fn load() -> Result<Self, String> {
+        let found = lock(&FOUND).clone();
+        let issuer = setting("ANT_COMPANY_ISSUER", |d| d.issuer)
+            .or_else(|| found.as_ref().map(|f| f.issuer.clone()))
+            .ok_or("the company sign-in settings have not been read from ant-queen yet")?;
+        let c = Self {
+            issuer: issuer.trim_end_matches('/').to_owned(),
+            client_id: setting("ANT_COMPANY_CLIENT_ID", |d| d.client_id)
+                .or_else(|| found.as_ref().map(|f| f.client_id.clone()))
+                .unwrap_or_else(|| "ant-code".to_owned()),
+            broker: found.and_then(|f| f.broker),
+            gateway: setting("ANT_COMPANY_GATEWAY", |d| d.gateway)
+                .ok_or("no ANT_COMPANY_GATEWAY: the build that made this program did not set it")?
+                .trim_end_matches('/')
+                .to_owned(),
+            model: setting("ANT_COMPANY_MODEL", |d| d.model),
+        };
+        plain_url("sign-in", &c.issuer)?;
+        plain_url("gateway", &c.gateway)?;
+        Ok(c)
+    }
+
+    /// An OpenID Connect endpoint of the identity provider.
+    pub fn endpoint(&self, route: &str) -> String {
+        format!("{}/protocol/openid-connect/{route}", self.issuer)
+    }
+}
+
+/// What ant-queen says about signing in, from its discovery document.
+#[derive(Clone)]
+struct Found {
+    issuer: String,
+    client_id: String,
+    broker: Option<Broker>,
+    /// When discovery was last asked; a Found without a broker is asked again after [`RECHECK`].
+    checked: Instant,
+}
+/// How long to wait before asking an ant-queen that published no sign-in endpoints again.
+const RECHECK: Duration = Duration::from_secs(60);
+static FOUND: Mutex<Option<Found>> = Mutex::new(None);
+
+/// The broker's revocation endpoint, when ant-queen published one.
+pub(super) fn revoke_endpoint() -> Option<String> {
+    lock(&FOUND).as_ref().and_then(|f| f.broker.as_ref()).and_then(|b| b.revoke.clone())
+}
+
+/// Reads the sign-in settings from ant-queen when the build does not carry them. Cheap once done, so every entry
+/// point calls it first.
+pub async fn discover() -> Result<(), String> {
+    if lock(&FOUND).as_ref().is_some_and(|f| f.broker.is_some() || f.checked.elapsed() < RECHECK) {
+        return Ok(());
+    }
+    // A build that carries the issuer and client still asks ant-queen for its sign-in endpoints, but an answer it
+    // cannot get is not an error: it signs in through the identity provider as before.
+    let baked = setting("ANT_COMPANY_ISSUER", |d| d.issuer).zip(setting("ANT_COMPANY_CLIENT_ID", |d| d.client_id));
+    let gateway = match (setting("ANT_COMPANY_GATEWAY", |d| d.gateway), &baked) {
+        (Some(g), _) => g.trim_end_matches('/').to_owned(),
+        (None, Some(_)) => return Ok(()),
+        (None, None) => return Err("no ANT_COMPANY_GATEWAY: the build that made this program did not set it".to_owned()),
+    };
+    let gateway = gateway.as_str();
+    plain_url("gateway", gateway)?;
+    let base = gateway.strip_suffix("/v1").unwrap_or(gateway);
+    // `<gateway>/discovery` first: proxies in front of ant-queen often forward only /v1/*. Then the well-known
+    // path, which older ant-queen versions serve alone.
+    let http = http()?;
+    let mut last = String::new();
+    let mut found = None;
+    for url in [format!("{gateway}/discovery"), format!("{base}/.well-known/ant-queen")] {
+        match http.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                found = Some(resp);
+                break;
+            }
+            Ok(resp) => last = format!("ant-queen gave no sign-in settings (HTTP {})", resp.status().as_u16()),
+            Err(e) => last = unreachable("ant-queen", &e),
+        }
+    }
+    let Some(resp) = found else {
+        return match baked {
+            Some((issuer, client_id)) => {
+                *lock(&FOUND) = Some(Found { issuer, client_id, broker: None, checked: Instant::now() });
+                Ok(())
+            }
+            None => Err(last),
+        };
+    };
+    let body: Value = resp.json().await.map_err(|_| "ant-queen's sign-in settings are not valid JSON".to_owned())?;
+    let issuer = body.get("issuer").and_then(Value::as_str).ok_or("ant-queen's sign-in settings have no issuer")?.trim_end_matches('/').to_owned();
+    plain_url("sign-in", &issuer)?;
+    let client_id = body.get("client_id").and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or("ant-code").to_owned();
+    let broker = read_broker(&body, gateway);
+    *lock(&FOUND) = Some(Found { issuer, client_id, broker, checked: Instant::now() });
+    Ok(())
+}
+
+/// The HTTP client for ant-queen and the sign-in: no redirects, so nothing is sent where it was not addressed.
+pub(super) fn http() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("ant-code/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Why a request never got an answer, in words a person can act on. reqwest's own text is only "error sending
+/// request for url (...)"; the real cause (DNS, certificate, proxy, refused) sits in its `source()` chain.
+pub(super) fn unreachable(what: &str, e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut chain = vec![e.to_string()];
+    let mut next = e.source();
+    while let Some(s) = next {
+        chain.push(s.to_string());
+        next = s.source();
+    }
+    let detail = chain.join(": ");
+    let low = detail.to_lowercase();
+    let host = e.url().and_then(|u| u.host_str()).unwrap_or("the server");
+    let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    let why = if e.is_timeout() || has(&["timed out", "deadline has elapsed"]) {
+        format!("{host} did not answer in time. Check that you are on the company network or VPN.")
+    } else if has(&["dns error", "failed to lookup", "no such host", "name or service not known", "no address associated", "nodename nor servname", "os error 11001"]) {
+        format!("this computer cannot find {host}. Connect to the company network or VPN, then try again.")
+    } else if has(&["certificate", "unknownissuer", "unknown issuer", "self signed", "self-signed", "invalid peer", "unable to get local issuer", "notvalidforname"]) {
+        format!("this computer does not trust the certificate of {host}. Install the company root certificate (SRT AI Platform Root CA), then restart Ant Code.")
+    } else if has(&["proxy", "tunnel"]) {
+        format!("the proxy could not reach {host}. Check the proxy settings (HTTPS_PROXY / NO_PROXY).")
+    } else if has(&["connection refused", "os error 10061", "actively refused"]) {
+        format!("{host} refused the connection. The service may be down, or a proxy on this computer is not running.")
+    } else if has(&["connection reset", "connection closed", "broken pipe", "os error 10054", "unexpected eof"]) {
+        format!("the connection to {host} was cut off. A firewall or proxy may be blocking it.")
+    } else {
+        format!("could not connect to {host}.")
+    };
+    format!("could not reach {what}: {why} ({detail})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn explains_why_a_request_never_arrived() {
+        // Straight out, so a proxy set on the machine running the tests cannot change the error.
+        let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(20)).build().unwrap();
+        let refused = c.get("http://127.0.0.1:1/").send().await.unwrap_err();
+        let msg = unreachable("ant-queen", &refused);
+        assert!(msg.starts_with("could not reach ant-queen: "), "{msg}");
+        assert!(msg.contains("refused the connection"), "{msg}");
+        let missing = c.get("https://no-such-host.invalid/").send().await.unwrap_err();
+        let msg = unreachable("ant-queen", &missing);
+        assert!(msg.contains("cannot find no-such-host.invalid"), "{msg}");
+    }
+
+    #[test]
+    fn reads_queens_own_sign_in_endpoints_only_on_its_host() {
+        let ok = json!({
+            "device_authorization_endpoint": "https://queen.example/auth/device",
+            "token_endpoint": "https://queen.example/auth/token",
+            "revocation_endpoint": "https://queen.example/auth/revoke",
+        });
+        let b = read_broker(&ok, "https://queen.example/v1").expect("endpoints on the gateway's host");
+        assert_eq!(b.token, "https://queen.example/auth/token");
+        assert_eq!(b.revoke.as_deref(), Some("https://queen.example/auth/revoke"));
+        // Both the device and token endpoints are needed.
+        assert!(read_broker(&json!({"token_endpoint": "https://queen.example/auth/token"}), "https://queen.example/v1").is_none());
+        // Another host, or plain HTTP to a remote host, is ignored, so discovery cannot redirect the sign-in.
+        let other = json!({"device_authorization_endpoint": "https://evil.example/d", "token_endpoint": "https://evil.example/t"});
+        assert!(read_broker(&other, "https://queen.example/v1").is_none());
+        let plain = json!({"device_authorization_endpoint": "http://queen.example/d", "token_endpoint": "http://queen.example/t"});
+        assert!(read_broker(&plain, "https://queen.example/v1").is_none());
+        // An unpublished revocation endpoint is fine.
+        let no_revoke = json!({"device_authorization_endpoint": "https://queen.example/d", "token_endpoint": "https://queen.example/t"});
+        assert!(read_broker(&no_revoke, "https://queen.example/v1").is_some_and(|b| b.revoke.is_none()));
+    }
+
+    #[test]
+    fn only_https_or_a_local_gateway() {
+        assert!(plain_url("g", "https://queen.corp/v1").is_ok());
+        assert!(plain_url("g", "http://localhost:8080/v1").is_ok());
+        assert!(plain_url("g", "http://queen.corp/v1").is_err());
+        assert!(plain_url("g", "https://u:p@queen.corp/v1").is_err());
+    }
+}

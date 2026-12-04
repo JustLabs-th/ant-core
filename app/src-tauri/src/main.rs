@@ -26,8 +26,8 @@ fn main() {
         eprintln!("Ant Code cannot start: {e}");
         std::process::exit(1);
     });
-    ant_core::company::set_defaults(ant_core::company_defaults!());
-    ant_core::use_token_store(std::sync::Arc::new(ant_core::OsTokenStore));
+    company::set_defaults(company::Defaults::from_build());
+    company::use_token_store(std::sync::Arc::new(company::OsTokenStore));
     job::kill_children_on_exit();
     git_tool::add_bundled_to_path();
     let lock = schedule::Lock::default();
@@ -58,14 +58,14 @@ fn main() {
             engine::lesson_update,
             files::open_local_file,
             changes::git_changes,
-            company::company_status,
-            company::company_sign_in_start,
-            company::company_sign_in_finish,
-            company::company_sign_in_cancel,
-            company::company_sign_out,
-            company::company_connectors,
-            company::company_connector_connect,
-            company::company_connector_disconnect,
+            company::commands::company_status,
+            company::commands::company_sign_in_start,
+            company::commands::company_sign_in_finish,
+            company::commands::company_sign_in_cancel,
+            company::commands::company_sign_out,
+            company::commands::company_connectors,
+            company::commands::company_connector_connect,
+            company::commands::company_connector_disconnect,
             schedule::schedules_list,
             schedule::schedule_save,
             schedule::schedule_remove,

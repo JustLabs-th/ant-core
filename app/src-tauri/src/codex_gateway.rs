@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use ant_core::company;
+use crate::company;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -210,7 +210,7 @@ mod tests {
             gateway: Some(Box::leak(gateway.into_boxed_str())),
             ..Default::default()
         });
-        ant_core::use_token_store(Arc::new(ant_core::MemoryTokenStore::new()));
+        company::use_token_store(Arc::new(company::MemoryTokenStore::default()));
         let discovery = json!({
             "issuer": base, "client_id": "ant-code",
             "device_authorization_endpoint": format!("{base}/auth/device"),

@@ -17,7 +17,7 @@ use tokio::{
     sync::{Mutex as AsyncMutex, oneshot},
 };
 
-use ant_core::company;
+use crate::company;
 
 use crate::codex_gateway::{CompanyGateway, LOCAL_KEY, PROVIDER};
 use crate::codex_policy::{self, CodexPolicy};

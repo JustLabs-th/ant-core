@@ -1,7 +1,8 @@
-//! Desktop commands for the shared Ant Queen integration.
+//! The window's commands for the company sign-in and the company's connectors.
 
-pub use ant_core::company::*;
 use serde_json::Value;
+
+use super::{cancel_sign_in, connectors, disconnect_connector, finish_sign_in, refresh_status, sign_out_remote, start_sign_in, status};
 
 #[tauri::command]
 pub async fn company_status() -> Result<Value, String> {

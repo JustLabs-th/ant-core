@@ -1,0 +1,231 @@
+//! What ant-queen offers this person: the model aliases they may use (`/v1/models`), what each one can do, and the
+//! company's settings for the app (`/v1/client-config`), kept in memory from the last answer.
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::lock;
+use super::settings::{Config, discover, http, unreachable};
+use super::token::access_token;
+
+/// What ant-queen says about a model alias. `None` means it did not say, so the app's own default applies.
+#[derive(Debug, Clone, Default)]
+pub struct ModelInfo {
+    pub context_window: Option<u64>,
+    pub images: Option<bool>,
+}
+
+/// The company's settings for the app, set by an ant-queen Owner. Empty values leave the app's defaults. Codex
+/// applies the ones it can (see `codex_policy`); the gateway enforces models, rates, budgets and logging whatever
+/// the app does. Fields ant-queen sends for other clients are ignored.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ClientConfig {
+    pub default_model: String,
+    pub max_mode: String,
+    pub instructions: String,
+    pub notice: String,
+    pub retention_days: u32,
+    pub capture_encryption: bool,
+    /// Folders besides the project the person's tool set lets the agent work in (absolute paths).
+    pub paths: Vec<String>,
+    /// Whether a command may leave the sandbox: `ask` lets the person approve each one; anything else (`never`, or
+    /// nothing from an older queen) does not.
+    pub sandbox_outside: String,
+}
+
+impl ClientConfig {
+    /// Whether the person may approve a command that runs outside the sandbox.
+    pub fn may_run_outside_sandbox(&self) -> bool {
+        self.sandbox_outside.trim().eq_ignore_ascii_case("ask")
+    }
+}
+
+/// The model aliases ant-queen allows this person, from the last `/v1/models`.
+static MODELS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MODEL_INFO: Mutex<Vec<(String, ModelInfo)>> = Mutex::new(Vec::new());
+static CLIENT: Mutex<Option<ClientConfig>> = Mutex::new(None);
+
+/// Forgets what ant-queen said, on signing out.
+pub(super) fn forget() {
+    lock(&MODELS).clear();
+    lock(&MODEL_INFO).clear();
+    *lock(&CLIENT) = None;
+}
+
+/// What ant-queen says about this model alias.
+pub fn model_info(model: &str) -> ModelInfo {
+    lock(&MODEL_INFO).iter().find(|(m, _)| m == model).map(|(_, i)| i.clone()).unwrap_or_default()
+}
+
+fn read_model_info(m: &Value) -> Option<(String, ModelInfo)> {
+    Some((
+        m.get("id")?.as_str()?.to_owned(),
+        ModelInfo { context_window: m.get("context_window").and_then(Value::as_u64), images: m.get("images").and_then(Value::as_bool) },
+    ))
+}
+
+/// The company's settings, from the last successful `/v1/client-config`.
+pub fn client_config() -> Option<ClientConfig> {
+    lock(&CLIENT).clone()
+}
+
+/// What people are told about recording: the company's notice, else one built from how ant-queen keeps
+/// conversations.
+pub fn notice() -> Option<String> {
+    let c = client_config()?;
+    if !c.notice.is_empty() {
+        return Some(c.notice);
+    }
+    Some(format!(
+        "Conversations through the company gateway are recorded{} and kept for {} days.",
+        if c.capture_encryption { ", encrypted," } else { "" },
+        c.retention_days
+    ))
+}
+
+/// The models to offer, and the one to start with.
+pub fn models() -> (Vec<String>, Option<String>) {
+    let list = lock(&MODELS).clone();
+    // An ANT_COMPANY_MODEL override first, then the company's default from ant-queen.
+    let want = Config::load()
+        .ok()
+        .and_then(|c| c.model)
+        .or_else(|| client_config().map(|c| c.default_model).filter(|m| !m.is_empty()));
+    let default = match want {
+        Some(m) if list.is_empty() || list.contains(&m) => Some(m),
+        _ => list.first().cloned(),
+    };
+    (list, default)
+}
+
+const MODEL_AUTH_BACKOFF: Duration = Duration::from_secs(180);
+
+struct ModelListResult {
+    gateway: String,
+    token: String,
+    finished: Instant,
+    rejected: bool,
+    result: Result<Vec<String>, String>,
+}
+
+impl ModelListResult {
+    fn for_request(&self, gateway: &str, token: &str, started: Instant) -> Option<Result<Vec<String>, String>> {
+        if self.gateway == gateway && self.token == token
+            && (started <= self.finished || (self.rejected && self.finished.elapsed() < MODEL_AUTH_BACKOFF))
+        {
+            return Some(self.result.clone());
+        }
+        None
+    }
+}
+
+// Serialize discovery and renewal as well as the list request so simultaneous callers do not create competing
+// refreshes for the same credential.
+static MODEL_LIST_REFRESH: tokio::sync::Mutex<Option<ModelListResult>> = tokio::sync::Mutex::const_new(None);
+
+/// Forgets the last list, so a new sign-in asks again.
+pub(super) async fn forget_recent_list() {
+    *MODEL_LIST_REFRESH.lock().await = None;
+}
+
+/// Asks ant-queen which models this person may use. Its refusal (no policy for their groups) is the message they
+/// see.
+pub async fn refresh_models(home: &Path) -> Result<Vec<String>, String> {
+    let started = Instant::now();
+    let mut previous = MODEL_LIST_REFRESH.lock().await;
+    discover().await?;
+    let c = Config::load()?;
+    let token = access_token(home).await?;
+    if let Some(result) = previous.as_ref().and_then(|recent| recent.for_request(&c.gateway, &token, started)) {
+        return result;
+    }
+    let mut rejected = false;
+    let result = fetch_models(&c, &token, &mut rejected).await;
+    *previous = Some(ModelListResult { gateway: c.gateway, token, finished: Instant::now(), rejected, result: result.clone() });
+    result
+}
+
+async fn fetch_models(c: &Config, token: &str, rejected: &mut bool) -> Result<Vec<String>, String> {
+    let resp = http()?.get(format!("{}/models", c.gateway)).bearer_auth(token).send().await.map_err(|e| unreachable("ant-queen", &e))?;
+    let status = resp.status();
+    *rejected = matches!(status, reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN);
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let said = body.pointer("/error/message").and_then(Value::as_str).unwrap_or("no reason given");
+        return Err(format!("ant-queen refused (HTTP {}): {said}", status.as_u16()));
+    }
+    let data = body.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+    let list: Vec<String> = data.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned)).collect();
+    *lock(&MODEL_INFO) = data.iter().filter_map(read_model_info).collect();
+    *lock(&MODELS) = list.clone();
+    // The company's settings for the app. A failure keeps the last ones; an older ant-queen has none.
+    if let Ok(resp) = http()?.get(format!("{}/client-config", c.gateway)).bearer_auth(token).send().await
+        && resp.status().is_success()
+        && let Ok(cfg) = resp.json::<ClientConfig>().await
+    {
+        *lock(&CLIENT) = Some(cfg);
+    }
+    Ok(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn model_list_reuses_overlapping_results_and_backs_off_auth_rejections() {
+        let finished = Instant::now();
+        let after = finished + Duration::from_millis(1);
+        let mut recent = ModelListResult {
+            gateway: "https://gateway.example/v1".into(),
+            token: "current".into(),
+            finished,
+            rejected: false,
+            result: Ok(vec!["model".into()]),
+        };
+        let request = |recent: &ModelListResult, token, at| recent.for_request("https://gateway.example/v1", token, at);
+        assert_eq!(request(&recent, "current", finished), Some(Ok(vec!["model".into()])));
+        assert_eq!(request(&recent, "current", after), None);
+        recent.rejected = true;
+        recent.result = Err("HTTP 403".into());
+        assert_eq!(request(&recent, "current", after), Some(Err("HTTP 403".into())));
+        assert_eq!(request(&recent, "new", after), None);
+        recent.finished -= MODEL_AUTH_BACKOFF;
+        assert_eq!(request(&recent, "current", after), None);
+    }
+
+    #[test]
+    fn reads_model_info_and_the_companys_notice() {
+        let (id, info) = read_model_info(&json!({"id": "SRT-V1", "context_window": 32768, "images": false, "thinking": true})).unwrap();
+        assert_eq!(id, "SRT-V1");
+        assert_eq!((info.context_window, info.images), (Some(32768), Some(false)));
+
+        // One test, because these read the shared company settings.
+        *lock(&CLIENT) = None;
+        assert_eq!(notice(), None);
+        *lock(&CLIENT) = Some(ClientConfig { retention_days: 30, capture_encryption: true, ..Default::default() });
+        assert_eq!(notice().as_deref(), Some("Conversations through the company gateway are recorded, encrypted, and kept for 30 days."));
+        *lock(&CLIENT) = Some(ClientConfig { notice: "Read the policy.".into(), ..Default::default() });
+        assert_eq!(notice().as_deref(), Some("Read the policy."));
+        *lock(&CLIENT) = None;
+    }
+
+    #[test]
+    fn only_ask_lets_a_command_leave_the_sandbox_and_unknown_settings_are_ignored() {
+        let said = |text: &str| serde_json::from_value::<ClientConfig>(json!({"sandbox_outside": text})).unwrap();
+        assert!(said("ask").may_run_outside_sandbox());
+        assert!(said(" Ask ").may_run_outside_sandbox());
+        for text in ["never", "", "always", "yes"] {
+            assert!(!said(text).may_run_outside_sandbox(), "{text:?} keeps commands inside");
+        }
+        let full: ClientConfig = serde_json::from_value(json!({"sandbox": "low", "deny_rules": ["x"], "tools": {"deny": ["y"]}, "max_mode": "plan"})).unwrap();
+        assert_eq!(full.max_mode, "plan");
+        assert!(!full.may_run_outside_sandbox(), "a queen that says nothing keeps commands inside");
+    }
+}
