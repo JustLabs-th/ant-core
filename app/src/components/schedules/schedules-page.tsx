@@ -6,8 +6,6 @@ import { Input } from '@/components/ui/input';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
 
-type Mode = 'default' | 'accept-edits' | 'plan' | 'auto';
-
 /** A task as stored: its skill (description, prompt) and its schedule. */
 export interface Task {
   id: string;
@@ -19,7 +17,6 @@ export interface Task {
   cron?: string | null;
   /** One run at this moment (RFC 3339). */
   fireAt?: string | null;
-  mode: Mode;
   enabled: boolean;
   lastRun?: number | null;
   nextRun?: number | null;
@@ -32,16 +29,9 @@ export interface ScheduleFire {
   name: string;
   cwd: string;
   prompt: string;
-  mode: Mode;
 }
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const MODES: { id: Mode; label: string; hint: string }[] = [
-  { id: 'plan', label: 'Plan', hint: 'Read-only: looks and reports, changes nothing. Never stops to ask.' },
-  { id: 'accept-edits', label: 'Accept edits', hint: 'May edit files in the project; commands still wait for your approval.' },
-  { id: 'default', label: 'Ask first', hint: 'Waits for your approval before edits and commands.' },
-  { id: 'auto', label: 'Auto', hint: 'Edits and runs commands on its own. Still waits on secrets, files outside the project and destructive commands.' },
-];
 
 /** The schedule as the form shows it. */
 type When =
@@ -276,17 +266,6 @@ function Editor({ initial, projects, onSaved, onCancel }: { initial: Task; proje
           })}
         </div>
       )}
-      <label className="flex flex-col gap-1.5 text-sm">
-        Permission mode
-        <select aria-label="Mode" className={field} value={t.mode} onChange={e => set({ mode: e.target.value as Mode })}>
-          {MODES.map(m => (
-            <option key={m.id} value={m.id} className="bg-popover text-popover-foreground">
-              {m.label}
-            </option>
-          ))}
-        </select>
-        <span className="text-xs text-muted-foreground">{MODES.find(m => m.id === t.mode)?.hint}</span>
-      </label>
       <div className="flex items-center gap-2">
         <Button type="submit" disabled={busy}>
           {busy ? <LoaderCircle className="animate-spin" aria-hidden="true" /> : <CheckIcon aria-hidden="true" />}
@@ -334,7 +313,6 @@ export function SchedulesPage({ projects, defaultCwd }: { projects: Project[]; d
     cwd: defaultCwd || projects[0]?.path || '',
     cron: '0 9 * * 1-5',
     fireAt: null,
-    mode: 'plan',
     enabled: true,
   });
   const projectName = (cwd: string) => projects.find(p => p.path === cwd)?.name ?? cwd;
@@ -392,7 +370,7 @@ export function SchedulesPage({ projects, defaultCwd }: { projects: Project[]; d
                   <div className="text-sm font-medium">{t.title}</div>
                   {t.description && <div className="truncate text-xs text-muted-foreground">{t.description}</div>}
                   <div className="truncate text-xs text-muted-foreground">
-                    {describe(t)} · {projectName(t.cwd)} · {MODES.find(m => m.id === t.mode)?.label}
+                    {describe(t)} · {projectName(t.cwd)}
                   </div>
                   <div className="text-xs text-muted-foreground" title={t.skillPath ?? undefined}>
                     Next: {t.enabled ? when(t.nextRun) : 'off'} · Last: {when(t.lastRun)}

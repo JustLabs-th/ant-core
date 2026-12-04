@@ -1,6 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { Building2, GraduationCap, Info, Monitor, Moon, Palette, Search, ShieldCheck, Sun, Webhook, type LucideIcon } from 'lucide-react';
-import { HooksSettingsPanel, PermissionsSettingsPanel } from '@/components/dialogs/rules-settings';
+import { Building2, GraduationCap, Info, Monitor, Moon, Palette, Search, Sun, type LucideIcon } from 'lucide-react';
 import { LearningSettingsPanel } from '@/components/dialogs/learning-settings';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
@@ -79,22 +78,10 @@ const accountSection: Section = { id: 'account', label: 'Account', icon: Buildin
 
 const otherSections: Section[] = [
   {
-    id: 'permissions',
-    label: 'Permissions',
-    icon: ShieldCheck,
-    render: () => <PermissionsSettingsPanel />,
-  },
-  {
-    id: 'hooks',
-    label: 'Hooks',
-    icon: Webhook,
-    render: () => <HooksSettingsPanel />,
-  },
-  {
     id: 'learning',
     label: 'Learning',
     icon: GraduationCap,
-    render: ({ projectPath, onDraft }) => <LearningSettingsPanel projectPath={projectPath} onDraft={onDraft} />,
+    render: ({ projectPath }) => <LearningSettingsPanel projectPath={projectPath} />,
   },
   {
     id: 'appearance',
@@ -137,7 +124,7 @@ const otherSections: Section[] = [
         <SettingRow label="Updates" description="ตรวจหาเวอร์ชันใหม่ของ Ant Code">
           <UpdateControl />
         </SettingRow>
-        <SettingRow label="ant engine" description="เวอร์ชันของ engine">
+        <SettingRow label="Codex" description="เวอร์ชันของ engine">
           <span className="text-sm text-muted-foreground">{engineVersion || '—'}</span>
         </SettingRow>
       </>

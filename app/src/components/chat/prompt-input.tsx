@@ -8,9 +8,7 @@ interface PromptInputProps {
   placeholder?: string;
   disabled?: boolean;
   controls?: ReactNode;
-  /** Shift+Tab in the box (switches the permission mode). */
-  onShiftTab?: () => void;
-  /** Text to put in the box (e.g. a rewound prompt); applied when it changes. */
+  /** Text to put in the box; applied when it changes. */
   draft?: { text: string; key: number } | null;
   sending?: boolean;
   running?: boolean;
@@ -37,7 +35,6 @@ export function PromptInput({
   placeholder = 'พิมพ์ข้อความ...',
   disabled = false,
   controls,
-  onShiftTab,
   draft,
   sending = false,
   running = false,
@@ -66,7 +63,7 @@ export function PromptInput({
     setHighlight(0);
   };
   const canSend = !disabled && !sending && !running && !submitting && text.trim().length > 0;
-  // A draft handed in from outside (a rewound prompt) replaces the text.
+  // A draft handed in from outside replaces the text.
   useEffect(() => {
     if (draft) setText(draft.text);
   }, [draft]);
@@ -110,11 +107,6 @@ export function PromptInput({
         setMenuClosed(true);
         return;
       }
-    }
-    if (event.key === 'Tab' && event.shiftKey && onShiftTab) {
-      event.preventDefault();
-      onShiftTab();
-      return;
     }
     // Enter sends, Shift+Enter adds a line. Ignore Enter while an IME (e.g. Thai) is composing.
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {

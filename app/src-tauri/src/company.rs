@@ -5,10 +5,10 @@ use serde_json::Value;
 
 #[tauri::command]
 pub async fn company_status() -> Result<Value, String> {
-    if crate::codex::enabled() && !crate::codex::company_sso() {
+    if !crate::codex::company_sso() {
         return Ok(serde_json::json!({"externalEngine": "codex"}));
     }
-    refresh_status(&crate::engine::ant_home()?).await
+    refresh_status(&crate::home::ant_home()?).await
 }
 
 /// Starts the sign-in and opens the company sign-in page.
@@ -24,7 +24,7 @@ pub async fn company_sign_in_start(app: tauri::AppHandle) -> Result<Value, Strin
 
 #[tauri::command]
 pub async fn company_sign_in_finish() -> Result<Value, String> {
-    finish_sign_in(&crate::engine::ant_home()?).await
+    finish_sign_in(&crate::home::ant_home()?).await
 }
 
 #[tauri::command]
@@ -37,7 +37,7 @@ pub async fn company_sign_out(codex: tauri::State<'_, crate::codex::Codex>) -> R
     if crate::codex::company_sso() {
         codex.disconnect().await;
     }
-    let home = crate::engine::ant_home()?;
+    let home = crate::home::ant_home()?;
     sign_out_remote(&home).await;
     Ok(status(&home))
 }
@@ -45,7 +45,7 @@ pub async fn company_sign_out(codex: tauri::State<'_, crate::codex::Codex>) -> R
 /// The company connectors this person may use, and whether their own account is connected.
 #[tauri::command]
 pub async fn company_connectors() -> Result<Value, String> {
-    connectors(&crate::engine::ant_home()?).await
+    connectors(&crate::home::ant_home()?).await
 }
 
 /// Opens the page that connects this person's own account to a company connector. The link is
@@ -53,7 +53,7 @@ pub async fn company_connectors() -> Result<Value, String> {
 #[tauri::command]
 pub async fn company_connector_connect(app: tauri::AppHandle, name: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    let list = connectors(&crate::engine::ant_home()?).await?;
+    let list = connectors(&crate::home::ant_home()?).await?;
     let url = list
         .as_array()
         .and_then(|l| l.iter().find(|c| c.get("name").and_then(Value::as_str) == Some(name.as_str())))
@@ -66,5 +66,5 @@ pub async fn company_connector_connect(app: tauri::AppHandle, name: String) -> R
 
 #[tauri::command]
 pub async fn company_connector_disconnect(name: String) -> Result<(), String> {
-    disconnect_connector(&crate::engine::ant_home()?, &name).await
+    disconnect_connector(&crate::home::ant_home()?, &name).await
 }

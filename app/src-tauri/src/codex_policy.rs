@@ -1,13 +1,11 @@
 //! What the company's settings (`/v1/client-config`) mean for a Codex session. Codex enforces its own sandbox and
-//! approvals, so the settings become Codex config overrides given at launch. A setting Codex cannot enforce refuses
-//! the session instead of running without it. This reads values only: no process, no window.
+//! approvals, so the settings it can express become config overrides given at launch: the sandbox, whether a
+//! command may ask to leave it, the extra folders, no network for commands, and the company's instructions.
+//! Settings Codex has no policy for (deny rules, tool limits, the AppContainer sandbox, asking before every
+//! command) are not applied. This reads values only: no process, no window.
 
-use ant_core::{PermissionMode, ToolFilter};
 use ant_core::company::ClientConfig;
 use serde_json::{Value, json};
-
-/// Where to go when Codex cannot honour the company's settings.
-const USE_ANT: &str = "Start Ant Drones with ANT_CODEX_COMPANY_SSO=0 to use the Ant engine, which applies them.";
 
 /// The company's settings as Codex sees them.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,17 +20,8 @@ pub struct CodexPolicy {
 }
 
 impl CodexPolicy {
-    pub fn from_company(company: &ClientConfig) -> Result<Self, String> {
-        let tools = ToolFilter::new(company.tools.allow.clone(), company.tools.deny.clone());
-        if !company.deny_rules.is_empty() || !tools.is_open() {
-            return Err(format!(
-                "Your company limits which tools and commands may be used, and Codex sessions cannot enforce those limits yet. {USE_ANT}"
-            ));
-        }
-        if company.sandbox.trim().eq_ignore_ascii_case("appcontainer") {
-            return Err(format!("Your company requires the AppContainer sandbox for commands, which Codex does not have. {USE_ANT}"));
-        }
-        let (sandbox, approval) = sandbox_and_approval(company)?;
+    pub fn from_company(company: &ClientConfig) -> Self {
+        let (sandbox, approval) = sandbox_and_approval(company);
         let mut overrides = vec![
             ("sandbox_mode".to_owned(), json!(sandbox)),
             ("approval_policy".to_owned(), json!(approval)),
@@ -40,8 +29,8 @@ impl CodexPolicy {
             ("windows.sandbox".to_owned(), json!("unelevated")),
             // The tool set's folders besides the project.
             ("sandbox_workspace_write.writable_roots".to_owned(), json!(company.paths)),
-            // Ant limits web requests to the tool set's hosts; Codex cannot name hosts, so commands get no network and
-            // the hosted web search is off. Stricter than Ant, never looser.
+            // Codex cannot limit commands to the tool set's hosts, so commands get no network and the hosted web
+            // search is off.
             ("sandbox_workspace_write.network_access".to_owned(), json!(false)),
             ("web_search".to_owned(), json!("disabled")),
         ];
@@ -49,7 +38,7 @@ impl CodexPolicy {
         if !instructions.is_empty() {
             overrides.push(("developer_instructions".to_owned(), json!(company_instructions(&instructions))));
         }
-        Ok(Self { overrides, instructions, sandbox, approval })
+        Self { overrides, instructions, sandbox, approval }
     }
 
     /// The overrides as `codex` arguments.
@@ -85,24 +74,15 @@ fn company_instructions(text: &str) -> String {
     format!("# Company instructions\n{text}")
 }
 
-/// Codex's sandbox and approval policy for the most the company lets a person choose in Ant (its `max_mode`, or
-/// auto when it sets none). Codex has no mode selector, so that is the session's mode.
-///
-/// A command leaves Codex's sandbox only through an approval: `on-request` lets the model ask for it, so it needs the
-/// company to allow leaving the sandbox; `never` keeps every command inside and asks nobody, like Ant's auto mode in
-/// a sandbox. Codex has no policy that asks before each edit or command (it refuses to start with `untrusted`), so a
-/// company that caps people below auto cannot use it.
-fn sandbox_and_approval(company: &ClientConfig) -> Result<(&'static str, &'static str), String> {
-    let mode = PermissionMode::parse(&company.max_mode).unwrap_or(PermissionMode::Auto);
-    let may_leave = company.may_run_outside_sandbox();
-    match mode {
-        PermissionMode::Plan => Ok(("read-only", "never")),
-        PermissionMode::Auto if may_leave => Ok(("workspace-write", "on-request")),
-        PermissionMode::Auto => Ok(("workspace-write", "never")),
-        PermissionMode::Default | PermissionMode::AcceptEdits => Err(format!(
-            "Your company has each edit or command approved first, and Codex cannot ask before each one. {USE_ANT}"
-        )),
+/// Codex's sandbox and approval policy. A company that caps people at plan mode gets a read-only sandbox; any other
+/// gets the workspace. A command leaves Codex's sandbox only through an approval: `on-request` lets the model ask
+/// for it, when the company allows leaving the sandbox; `never` keeps every command inside and asks nobody.
+fn sandbox_and_approval(company: &ClientConfig) -> (&'static str, &'static str) {
+    if company.max_mode.trim().eq_ignore_ascii_case("plan") {
+        return ("read-only", "never");
     }
+    let approval = if company.may_run_outside_sandbox() { "on-request" } else { "never" };
+    ("workspace-write", approval)
 }
 
 /// Removes what a request from the window could use to change the session's sandbox, approvals or provider: those
@@ -135,7 +115,7 @@ mod tests {
     }
 
     fn mode_of(c: &ClientConfig) -> (String, String) {
-        let p = CodexPolicy::from_company(c).unwrap();
+        let p = CodexPolicy::from_company(c);
         (setting(&p, "sandbox_mode").as_str().unwrap().into(), setting(&p, "approval_policy").as_str().unwrap().into())
     }
 
@@ -147,38 +127,24 @@ mod tests {
     }
 
     #[test]
-    fn the_companys_most_permissive_mode_caps_the_session() {
+    fn plan_mode_is_read_only_and_other_modes_get_the_workspace() {
         assert_eq!(mode_of(&company("plan", "ask")), ("read-only".into(), "never".into()));
-        assert_eq!(mode_of(&company("plan", "never")), ("read-only".into(), "never".into()));
+        // Codex cannot ask before every edit or command; those modes get what Codex has.
+        assert_eq!(mode_of(&company("default", "never")), ("workspace-write".into(), "never".into()));
+        assert_eq!(mode_of(&company("accept-edits", "ask")), ("workspace-write".into(), "on-request".into()));
     }
 
     #[test]
-    fn what_codex_cannot_enforce_refuses_the_session() {
-        // Codex cannot ask before each edit or command, whatever the company says about leaving the sandbox.
-        for (mode, outside) in [("default", "never"), ("default", "ask"), ("accept-edits", "ask")] {
-            let refused = CodexPolicy::from_company(&company(mode, outside)).unwrap_err();
-            assert!(refused.contains("ANT_CODEX_COMPANY_SSO=0"), "{mode}/{outside}: {refused}");
-        }
-        let rules = ClientConfig { deny_rules: vec!["shell(git push:*)".into()], ..ClientConfig::default() };
-        assert!(CodexPolicy::from_company(&rules).is_err());
-        let mut tools = ClientConfig::default();
-        tools.tools.deny = vec!["fetch".into()];
-        assert!(CodexPolicy::from_company(&tools).is_err());
-        let mut only_some = ClientConfig::default();
-        only_some.tools.allow = vec!["read_file".into()];
-        assert!(CodexPolicy::from_company(&only_some).is_err());
-        // The default member tool set allows `*`: that limits nothing.
-        let mut everything = ClientConfig::default();
-        everything.tools.allow = vec!["*".into()];
-        assert!(CodexPolicy::from_company(&everything).is_ok());
-        let appcontainer = ClientConfig { sandbox: " AppContainer ".into(), ..ClientConfig::default() };
-        assert!(CodexPolicy::from_company(&appcontainer).unwrap_err().contains("AppContainer"));
+    fn settings_codex_has_no_policy_for_start_a_session_anyway() {
+        let mut c = ClientConfig { deny_rules: vec!["shell(git push:*)".into()], sandbox: "appcontainer".into(), ..ClientConfig::default() };
+        c.tools.deny = vec!["fetch".into()];
+        assert_eq!(mode_of(&c), ("workspace-write".into(), "never".into()));
     }
 
     #[test]
     fn the_tool_sets_folders_are_writable_and_commands_get_no_network() {
         let c = ClientConfig { paths: vec![r"D:\shared\libs".into()], ..ClientConfig::default() };
-        let p = CodexPolicy::from_company(&c).unwrap();
+        let p = CodexPolicy::from_company(&c);
         assert_eq!(setting(&p, "sandbox_workspace_write.writable_roots"), &json!([r"D:\shared\libs"]));
         assert_eq!(setting(&p, "sandbox_workspace_write.network_access"), &json!(false));
         assert_eq!(setting(&p, "web_search"), &json!("disabled"));
@@ -189,7 +155,7 @@ mod tests {
     #[test]
     fn the_companys_instructions_come_before_the_projects() {
         let c = ClientConfig { instructions: " Answer in Thai. ".into(), ..ClientConfig::default() };
-        let p = CodexPolicy::from_company(&c).unwrap();
+        let p = CodexPolicy::from_company(&c);
         assert_eq!(setting(&p, "developer_instructions"), &json!("# Company instructions\nAnswer in Thai."));
         let mut start = json!({"cwd": "C:/work", "developerInstructions": "Use tabs."});
         p.apply("thread/start", &mut start);
@@ -207,7 +173,7 @@ mod tests {
 
     #[test]
     fn every_thread_is_told_the_companys_sandbox_and_approvals() {
-        let p = CodexPolicy::from_company(&company("auto", "never")).unwrap();
+        let p = CodexPolicy::from_company(&company("auto", "never"));
         // A thread made earlier under `on-request` would keep it on resume unless told otherwise.
         for method in ["thread/start", "thread/resume", "thread/fork"] {
             let mut params = json!({"threadId": "t"});

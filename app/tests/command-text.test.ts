@@ -1,7 +1,18 @@
 // Run with `pnpm test` (Node's test runner; Node strips the types).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { commandText, turnOf } from '../src/lib/command-text.ts';
+import { commandText, pickedSkill, turnOf } from '../src/lib/command-text.ts';
+
+test('a message that starts with a skill name sends that skill along', () => {
+  const commands = [
+    { name: 'clear', kind: 'app' },
+    { name: 'release', kind: 'skill', path: 'C:/work/.agents/skills/release/SKILL.md' },
+  ];
+  assert.deepEqual(pickedSkill('/release v2 today', commands), { name: 'release', path: 'C:/work/.agents/skills/release/SKILL.md' });
+  assert.equal(pickedSkill('/clear', commands), undefined, 'an app command is not a skill');
+  assert.equal(pickedSkill('please /release', commands), undefined, 'only at the start');
+  assert.equal(pickedSkill('/releases', commands), undefined, 'the whole name');
+});
 
 test('a Codex command shows as typed, without the shell that runs it', () => {
   const item = {

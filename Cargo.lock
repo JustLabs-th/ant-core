@@ -96,9 +96,9 @@ name = "ant-app"
 version = "0.3.39"
 dependencies = [
  "ant-core",
- "ant-engine",
- "async-trait",
  "axum",
+ "chrono",
+ "croner",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

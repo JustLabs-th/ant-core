@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
-import { codex, samePath, useCodex, type Decision, type Mode, type SlashCommand } from '@/lib/codex';
+import { codex, samePath, useCodex, type Decision, type SlashCommand } from '@/lib/codex';
+import { pickedSkill } from '@/lib/command-text';
 import { AppSidebar, type Session } from '@/components/layout/app-sidebar';
 import { NewProjectDialog, type Project } from '@/components/dialogs/new-project-dialog';
 import { AppBar } from '@/components/layout/app-bar';
@@ -8,14 +9,12 @@ import { NoProject } from '@/components/layout/no-project';
 import { ChatView } from '@/components/chat/chat-view';
 import { ConnectorsPage } from '@/components/connectors/connectors-page';
 import { SchedulesPage, type ScheduleFire } from '@/components/schedules/schedules-page';
-import { ProjectTrustCard, needsTrust, type ProjectTrust } from '@/components/chat/project-trust';
 import { listen } from '@tauri-apps/api/event';
 import { refreshCompany, useCompany } from '@/lib/company';
 import { SaveSkillDialog } from '@/components/dialogs/save-skill-dialog';
 import { ConfirmDeleteDialog, type ItemTarget } from '@/components/dialogs/confirm-delete-dialog';
 import { buildSkillDraft, type SkillDraft } from '@/lib/skills';
 import { ModelSelector } from '@/components/chat/model-selector';
-import { ModeSelector, nextMode } from '@/components/chat/mode-selector';
 import { RenameDialog } from '@/components/dialogs/rename-dialog';
 import { SearchDialog } from '@/components/dialogs/search-dialog';
 import { SettingsDialog } from '@/components/dialogs/settings-dialog';
@@ -83,10 +82,10 @@ function UpdateNotice() {
 }
 
 function connectionLabel(status: string) {
-  if (status === 'ready') return 'ant connected · workspace access · approvals on request';
-  if (status === 'connecting') return 'กำลังเชื่อมต่อ ant…';
-  if (status === 'browser') return 'เปิด Ant Code เพื่อเชื่อมต่อ ant';
-  return 'ant disconnected';
+  if (status === 'ready') return 'Codex connected';
+  if (status === 'connecting') return 'กำลังเชื่อมต่อ Codex…';
+  if (status === 'browser') return 'เปิด Ant Code เพื่อเชื่อมต่อ Codex';
+  return 'Codex disconnected';
 }
 
 
@@ -170,8 +169,6 @@ export function App() {
     startingSession.current = true;
     try {
       const thread = await codex.start(project.path, project.prompt);
-      // A new session keeps the mode shown when it was started (or changed while it was starting).
-      codex.setMode(thread.id, modeRef.current);
       setActiveProjectId(project.id);
       setActiveSessionId(thread.id);
       nav.navigate('home');
@@ -223,7 +220,6 @@ export function App() {
   const appCommands: SlashCommand[] = [
     { name: 'clear', description: 'Start a new session in this project', kind: 'app' },
     { name: 'compact', description: 'Summarize the session so far to free context', kind: 'app' },
-    { name: 'mode', description: 'Switch permission mode', kind: 'app', args: '<ask|edits|plan>' },
   ];
   const [engineCommands, setEngineCommands] = useState<SlashCommand[]>([]);
   const projectPath = activeProject?.path || '';
@@ -235,39 +231,11 @@ export function App() {
       live = false;
     };
   }, [projectPath, engine.status, activeSessionId]);
-  // A project's own hooks and MCP servers wait for the user's approval.
-  const [trust, setTrust] = useState<ProjectTrust | null>(null);
-  const [trustBusy, setTrustBusy] = useState(false);
-  const [trustDismissed, setTrustDismissed] = useState<string[]>([]);
-  useEffect(() => {
-    setTrust(null);
-    if (!projectPath || engine.status !== 'ready') return;
-    let live = true;
-    codex.projectTrust(projectPath).then(t => live && setTrust(t), () => {});
-    return () => {
-      live = false;
-    };
-  }, [projectPath, engine.status]);
-  async function allowProject() {
-    if (!trust || !projectPath) return;
-    setTrustBusy(true);
-    try {
-      setTrust(await codex.trustProject(projectPath, { hooks: !trust.hooksTrusted, mcp: !trust.mcpTrusted }));
-    } catch (error) {
-      codex.report(error);
-    } finally {
-      setTrustBusy(false);
-    }
-  }
-  const trustNotice =
-    needsTrust(trust) && !trustDismissed.includes(projectPath) ? (
-      <ProjectTrustCard trust={trust!} busy={trustBusy} onAllow={() => void allowProject()} onDismiss={() => setTrustDismissed(list => [...list, projectPath])} />
-    ) : null;
   const slashCommands = [...appCommands, ...engineCommands.filter(c => !appCommands.some(a => a.name === c.name))];
 
   /** Runs an app command; false when `text` is not one. */
   function runAppCommand(text: string): boolean {
-    const [, name = '', arg = ''] = /^\/(\S+)\s*(.*)$/s.exec(text.trim()) || [];
+    const [, name = ''] = /^\/(\S+)/.exec(text.trim()) || [];
     switch (name) {
       case 'clear':
         if (activeProject) void startNewSession(activeProject);
@@ -276,13 +244,6 @@ export function App() {
         if (activeSessionId) void codex.compact(activeSessionId).catch(codex.report);
         else codex.report('Nothing to compact yet: start a session first');
         return true;
-      case 'mode': {
-        const wanted = arg.trim().toLowerCase();
-        const next: Mode | undefined = ({ ask: 'default', default: 'default', edits: 'accept-edits', 'accept-edits': 'accept-edits', plan: 'plan', auto: 'auto' } as Record<string, Mode>)[wanted];
-        if (next) chooseMode(next);
-        else codex.report('Use /mode ask, /mode edits or /mode plan');
-        return true;
-      }
       default:
         return false;
     }
@@ -294,7 +255,6 @@ export function App() {
     try {
       const project = projects.find(p => samePath(p.path, s.cwd));
       const thread = await codex.start(s.cwd, project?.prompt || '');
-      codex.setMode(thread.id, s.mode);
       await codex.rename(thread.id, `${s.name} · ${new Date().toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}`).catch(() => {});
       await codex.send(thread.id, s.prompt, [], model.modelId, model.effort);
     } catch (error) {
@@ -317,10 +277,9 @@ export function App() {
       if (!id) {
         const thread = await codex.start(activeProject.path, activeProject.prompt);
         id = thread.id;
-        codex.setMode(id, modeRef.current);
         setActiveSessionId(id);
       }
-      await codex.send(id, text, files, model.modelId, model.effort);
+      await codex.send(id, text, files, model.modelId, model.effort, pickedSkill(text, engineCommands));
       return true;
     } catch (error) {
       codex.report(error);
@@ -330,31 +289,7 @@ export function App() {
   function resolveConfirmation(_messageId: string, confirmationId: string, decision: Decision, answer?: string) {
     void codex.respond(confirmationId, decision, answer).catch(codex.report);
   }
-  // The mode for a chat not started yet; applied to the session once it exists.
-  const [draftMode, setDraftMode] = useState<Mode>('default');
-  const mode: Mode = activeSessionId ? (engine.modes[activeSessionId] ?? 'default') : draftMode;
-  const modeRef = useRef<Mode>(mode);
-  modeRef.current = mode;
-  function chooseMode(next: Mode) {
-    if (engine.info?.engine === 'codex') return;
-    if (activeSessionId) codex.setMode(activeSessionId, next);
-    else setDraftMode(next);
-  }
   const [draft, setDraft] = useState<{ text: string; key: number } | null>(null);
-  async function rewindTo(messageId: string) {
-    if (!activeSessionId) return;
-    const ok = window.confirm('Rewind to here? This request and everything after it are undone: files ant changed go back, and the conversation is cut. Changes made by shell commands are not undone.');
-    if (!ok) return;
-    try {
-      const result = await codex.rewind(activeSessionId, messageId);
-      setDraft({ text: result.prompt, key: Date.now() });
-      if (result.failed.length) {
-        codex.report(`Rewound, but some files could not be put back: ${result.failed.map(f => `${f.path} (${f.reason})`).join('; ')}`);
-      }
-    } catch (error) {
-      codex.report(error);
-    }
-  }
   const reconnect = () => {
     void codex.connect().catch(codex.report);
   };
@@ -436,9 +371,6 @@ export function App() {
                     onSend={sendMessage}
                     onResolveConfirmation={resolveConfirmation}
                     commands={slashCommands}
-                    notice={trustNotice}
-                    onRewind={engine.info?.engine === 'codex' ? undefined : messageId => void rewindTo(messageId)}
-                    onShiftTab={() => chooseMode(nextMode(mode))}
                     draft={draft}
                     running={sessionRunning}
                     loading={!!(activeSessionId && engine.loading[activeSessionId])}
@@ -448,13 +380,12 @@ export function App() {
                     connection={{
                       status: needsSignIn ? 'signed-out' : engine.status,
                       error: engine.error,
-                      label: engine.status === 'ready' && engine.info?.engine === 'codex' ? 'Codex connected' : connectionLabel(engine.status),
+                      label: connectionLabel(engine.status),
                       onReconnect: reconnect,
                       onDismiss: codex.clearError,
                     }}
                     controls={
                       <div className="flex items-center gap-1">
-                      {engine.info?.engine !== 'codex' && <ModeSelector mode={mode} onChange={chooseMode} disabled={engine.status !== 'ready'} />}
                       <ModelSelector
                         models={needsSignIn ? [] : engine.models}
                         disabled={needsSignIn || engine.status !== 'ready' || sessionRunning}

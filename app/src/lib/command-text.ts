@@ -14,6 +14,20 @@ export function commandText(item: CommandItem): string {
   return typed.length ? typed.join(' && ') : (item.command ?? '');
 }
 
+/** A `/` command as the window lists it. */
+export interface Command {
+  name: string;
+  kind: string;
+  path?: string;
+}
+
+/** The skill a message picks by starting with `/name`, with the SKILL.md Codex should load; none otherwise. */
+export function pickedSkill(text: string, commands: Command[]): { name: string; path: string } | undefined {
+  const name = /^\/(\S+)/.exec(text.trim())?.[1];
+  const skill = commands.find(command => command.kind === 'skill' && command.name === name && command.path);
+  return skill ? { name: skill.name, path: skill.path! } : undefined;
+}
+
 /**
  * The turn an engine notification belongs to. One without a turn id belongs to the running turn, unless that turn
  * has not been given an id yet (`starting`): a thread-wide notice then must not make a turn of its own, which would

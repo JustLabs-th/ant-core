@@ -21,8 +21,7 @@ use ant_core::company;
 
 use crate::codex_gateway::{CompanyGateway, LOCAL_KEY, PROVIDER};
 use crate::codex_policy::{self, CodexPolicy};
-use crate::codex_requests;
-use crate::codex_context;
+use crate::{codex_requests, home, skills};
 
 type Reply = oneshot::Sender<Result<Value, String>>;
 
@@ -47,39 +46,23 @@ struct Connection {
 
 static CONNECTIONS: AtomicU64 = AtomicU64::new(1000);
 
-/// The engine behind the window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EngineChoice {
-    /// The built-in Ant engine.
-    Ant,
-    /// Bundled Codex through the company sign-in: the default.
-    CompanyCodex,
-    /// Codex with its own provider, from a Codex home the person configured.
-    CodexHome,
-}
-
-/// `ANT_CODEX_COMPANY_SSO=0` chooses the Ant engine and `=1` the company's Codex even when `ANT_CODEX_HOME` is set;
-/// otherwise a non-empty `ANT_CODEX_HOME` chooses that Codex home, and nothing set chooses the company's Codex.
-fn engine_choice(company_sso: Option<&str>, codex_home: Option<&std::ffi::OsStr>) -> EngineChoice {
-    match company_sso.map(str::trim) {
-        Some("0") => EngineChoice::Ant,
-        Some("1") => EngineChoice::CompanyCodex,
-        _ if codex_home.is_some_and(|path| !path.is_empty()) => EngineChoice::CodexHome,
-        _ => EngineChoice::CompanyCodex,
+/// The folder Codex keeps its sessions and `AGENTS.md` in: the one a developer names in `ANT_CODEX_HOME` (with its
+/// own provider in its `config.toml`), else `codex-company` in Ant's home, used with the company sign-in.
+fn configured_home(ant_home: &Path, codex_home: Option<&std::ffi::OsStr>) -> (PathBuf, bool) {
+    match codex_home.filter(|path| !path.is_empty()) {
+        Some(path) => (PathBuf::from(path), false),
+        None => (ant_home.join("codex-company"), true),
     }
 }
 
-fn current_engine() -> EngineChoice {
-    let company_sso = std::env::var("ANT_CODEX_COMPANY_SSO").ok();
-    engine_choice(company_sso.as_deref(), std::env::var_os("ANT_CODEX_HOME").as_deref())
+/// Codex's home, and whether it runs through the company sign-in.
+pub fn codex_home() -> Result<(PathBuf, bool), String> {
+    Ok(configured_home(&home::ant_home()?, std::env::var_os("ANT_CODEX_HOME").as_deref()))
 }
 
+/// Whether Codex runs through the company sign-in (the usual case) rather than a developer's own Codex home.
 pub fn company_sso() -> bool {
-    current_engine() == EngineChoice::CompanyCodex
-}
-
-pub fn enabled() -> bool {
-    current_engine() != EngineChoice::Ant
+    std::env::var_os("ANT_CODEX_HOME").is_none_or(|path| path.is_empty())
 }
 
 impl Codex {
@@ -91,29 +74,26 @@ impl Codex {
         {
             return Ok(connection.info.lock().unwrap().clone());
         }
-        let ant_home = ant_engine::ant_home()?;
-        let (home, gateway, policy) = if company_sso() {
+        let ant_home = home::ant_home()?;
+        let (home, company) = codex_home()?;
+        let (gateway, policy) = if company {
             let gateway = CompanyGateway::start(ant_home.clone()).await?;
             // Ask queen now for the person's models and the company's settings: the window may not have
             // loaded them yet, and Codex keeps what it is started with.
             company::refresh_models(&ant_home).await?;
-            let policy = CodexPolicy::from_company(&company::client_config().unwrap_or_default())?;
-            let home = ant_home.join("codex-company");
+            let policy = CodexPolicy::from_company(&company::client_config().unwrap_or_default());
             tokio::fs::create_dir_all(&home)
                 .await
                 .map_err(|error| error.to_string())?;
-            (home, Some(gateway), Some(policy))
+            (Some(gateway), Some(policy))
         } else {
-            let home = PathBuf::from(
-                std::env::var_os("ANT_CODEX_HOME").ok_or("ANT_CODEX_HOME is required")?,
-            );
             if !home.is_absolute() || !home.join("config.toml").is_file() {
                 return Err(
                     "ANT_CODEX_HOME must be an absolute directory containing a Codex config.toml."
                         .into(),
                 );
             }
-            (home, None, None)
+            (None, None)
         };
         let binary = std::env::var_os("ANT_CODEX_BIN")
             .map(PathBuf::from)
@@ -192,6 +172,11 @@ impl Codex {
                 "clientInfo": {"name": "ant-drones", "version": env!("CARGO_PKG_VERSION")}
             })).await?;
                 connection.write(&json!({"method": "initialized"})).await?;
+                // Skills made with the Ant engine stay where they are; Codex looks there too.
+                let old_skills = ant_home.join(skills::OLD_ROOT);
+                if old_skills.is_dir() {
+                    connection.request("skills/extraRoots/set", json!({"extraRoots": [old_skills]})).await?;
+                }
                 Ok::<_, String>(init)
             }
             .await;
@@ -284,21 +269,28 @@ impl Codex {
                 _ => {}
             }
         }
-        match method {
-            "thread/rewind" => return Err("Rewind is unavailable in Codex sessions.".into()),
-            "command/list" => return Ok(json!({"data": []})),
-            _ => {}
+        if method == "thread/rewind" {
+            return Err("Rewind is unavailable in Codex sessions.".into());
         }
         let connection = self.active().await?;
+        if method == "command/list" {
+            // The window's `/` list: the skills Codex finds for this folder.
+            let cwds: Vec<&str> = params["cwd"].as_str().into_iter().collect();
+            let listed = connection.request("skills/list", json!({"cwds": cwds})).await?;
+            return Ok(skill_commands(&listed));
+        }
         codex_policy::without_overrides(method, &mut params);
         if let Some(policy) = connection.policy.as_ref() {
             policy.apply(method, &mut params);
         }
-        if let ("thread/start" | "thread/fork", Some(cwd)) = (method, params["cwd"].as_str()) {
-            let context = codex_context::for_project(&ant_engine::ant_home()?, Path::new(cwd));
-            codex_context::add_to_thread(method, &mut params, &context);
-        }
         connection.request(method, params).await
+    }
+
+    /// The connected Codex's user agent, which names its version.
+    pub async fn version(&self) -> Option<String> {
+        let connection = self.active().await.ok()?;
+        let info = connection.info.lock().unwrap();
+        info["server"]["userAgent"].as_str().map(str::to_owned)
     }
 
     pub async fn changes(&self, thread_id: String) -> Result<Value, String> {
@@ -310,6 +302,22 @@ impl Codex {
             .await?;
         Ok(crate::codex_changes::from_thread(&thread["thread"]))
     }
+}
+
+/// Codex's `skills/list` answer as the window's `/` commands: each enabled skill, with the SKILL.md a turn sends
+/// as a skill input when the person picks it.
+fn skill_commands(listed: &Value) -> Value {
+    let mut seen = std::collections::BTreeSet::new();
+    let data: Vec<Value> = listed["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| entry["skills"].as_array().into_iter().flatten())
+        .filter(|skill| skill["enabled"] != false)
+        .filter(|skill| skill["name"].as_str().is_some_and(|name| seen.insert(name.to_owned())))
+        .map(|skill| json!({"name": skill["name"], "description": skill["description"], "kind": "skill", "path": skill["path"]}))
+        .collect();
+    json!({"data": data})
 }
 
 async fn company_model_catalog(app: &AppHandle, home: &Path) -> Result<PathBuf, String> {
@@ -438,13 +446,24 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn codex_with_the_company_sign_in_is_the_default_engine() {
-        let home = Some(OsStr::new(r"C:\codex-home"));
-        assert_eq!(engine_choice(None, None), EngineChoice::CompanyCodex);
-        assert_eq!(engine_choice(Some(""), Some(OsStr::new(""))), EngineChoice::CompanyCodex);
-        assert_eq!(engine_choice(Some("0"), None), EngineChoice::Ant, "0 keeps the Ant engine");
-        assert_eq!(engine_choice(Some(" 0 "), home), EngineChoice::Ant);
-        assert_eq!(engine_choice(None, home), EngineChoice::CodexHome);
-        assert_eq!(engine_choice(Some("1"), home), EngineChoice::CompanyCodex, "1 wins over a Codex home");
+    fn codex_uses_the_company_sign_in_unless_a_codex_home_is_named() {
+        let ant = Path::new(r"C:\Users\me\.ant");
+        assert_eq!(configured_home(ant, None), (ant.join("codex-company"), true));
+        assert_eq!(configured_home(ant, Some(OsStr::new(""))), (ant.join("codex-company"), true));
+        assert_eq!(configured_home(ant, Some(OsStr::new(r"C:\codex-home"))), (PathBuf::from(r"C:\codex-home"), false));
+    }
+
+    #[test]
+    fn the_slash_list_is_each_enabled_skill_once_with_its_file() {
+        let listed = json!({"data": [{"cwd": "C:/work", "errors": [], "skills": [
+            {"name": "release", "description": "Ship it", "path": "C:/work/.agents/skills/release/SKILL.md", "enabled": true, "scope": "repo"},
+            {"name": "old", "description": "Off", "path": "C:/x/SKILL.md", "enabled": false, "scope": "user"},
+            {"name": "release", "description": "Same name again", "path": "C:/y/SKILL.md", "enabled": true, "scope": "user"}
+        ]}]});
+        assert_eq!(
+            skill_commands(&listed),
+            json!({"data": [{"name": "release", "description": "Ship it", "kind": "skill", "path": "C:/work/.agents/skills/release/SKILL.md"}]})
+        );
+        assert_eq!(skill_commands(&json!({})), json!({"data": []}));
     }
 }

@@ -1,9 +1,14 @@
-//! Putting the bundled Git on the PATH when the PC has none. Where the bundled copy is, and what to
-//! run for `git`, is in `ant_engine::git_tool`.
+//! The Git that Codex's commands use. Company PCs usually have none, and the people using Ant Code are not expected
+//! to install one, so the installer carries MinGit (Git for Windows' minimal build) next to the app and puts it on
+//! the PATH when the PC has no Git of its own.
 
 use std::path::PathBuf;
 
-use ant_engine::git_tool::bundled_cmd_dir;
+/// The folder holding `git.exe` inside the bundled copy, when this install has one.
+fn bundled_cmd_dir() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.join("git").join("cmd");
+    dir.join(if cfg!(windows) { "git.exe" } else { "git" }).is_file().then_some(dir)
+}
 
 /// Whether a `git` on the PATH runs.
 fn system_git() -> bool {

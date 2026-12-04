@@ -1,11 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Ant Code desktop app: the page in `app/src`, ant-core behind it.
+//! Ant Code desktop app: the page in `app/src`, the bundled Codex behind it, signed in through ant-queen.
 
-mod backend;
 mod changes;
 mod codex;
 mod codex_changes;
-mod codex_context;
 mod codex_gateway;
 mod codex_models;
 mod codex_policy;
@@ -14,15 +12,17 @@ mod company;
 mod engine;
 mod files;
 mod git_tool;
+mod home;
 mod job;
+mod lessons;
+mod schedule;
+mod skills;
 mod updater;
 
 use tauri::Manager;
 
 fn main() {
-    // Started to run one sandboxed command for the shell tool? Do that and exit, before anything else.
-    ant_core::sandbox::run_launcher_if_asked();
-    let home = engine::ant_home().unwrap_or_else(|e| {
+    let home = home::ant_home().unwrap_or_else(|e| {
         eprintln!("Ant Code cannot start: {e}");
         std::process::exit(1);
     });
@@ -30,12 +30,17 @@ fn main() {
     ant_core::use_token_store(std::sync::Arc::new(ant_core::OsTokenStore));
     job::kill_children_on_exit();
     git_tool::add_bundled_to_path();
+    let lock = schedule::Lock::default();
     tauri::Builder::default()
         .manage(codex::Codex::default())
-        .manage(ant_engine::Engine::new(home, std::sync::Arc::new(backend::CompanyBackend)))
+        .manage(schedule::Schedules { home: home.clone(), lock: lock.clone() })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(move |app| {
+            schedule::start_clock(app.handle().clone(), home, lock);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             updater::update_check,
             updater::update_install,
@@ -46,6 +51,11 @@ fn main() {
             engine::codex_disconnect,
             engine::engine_version,
             engine::skill_save,
+            engine::skill_read,
+            engine::skill_write,
+            engine::lessons_list,
+            engine::lesson_remove,
+            engine::lesson_update,
             files::open_local_file,
             changes::git_changes,
             company::company_status,
@@ -56,36 +66,21 @@ fn main() {
             company::company_connectors,
             company::company_connector_connect,
             company::company_connector_disconnect,
-            engine::rules_read,
-            engine::rules_save,
-            engine::grants_list,
-            engine::grants_revoke,
-            engine::grants_clear,
-            engine::lessons_list,
-            engine::lesson_remove,
-            engine::lesson_update,
-            engine::skill_read,
-            engine::skill_write,
-            engine::skill_suggestions,
-            engine::schedules_list,
-            engine::schedule_save,
-            engine::schedule_remove,
-            engine::schedule_run_now,
+            schedule::schedules_list,
+            schedule::schedule_save,
+            schedule::schedule_remove,
+            schedule::schedule_run_now,
         ])
         .build(tauri::generate_context!())
         .expect("could not start Ant Code")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                // Stop running turns, but never let that keep the app alive: a turn
-                // stuck holding a lock used to leave ant-app.exe running with no window.
-                let bridge = app.state::<ant_engine::Engine>();
+                // Stop Codex, but never let that keep the app alive: a turn stuck holding a lock used to leave
+                // ant-app.exe running with no window.
                 let codex = app.state::<codex::Codex>();
                 // The timer has to be made inside the runtime, so in the async block.
                 let done = tauri::async_runtime::block_on(async {
-                    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                        codex.disconnect().await;
-                        bridge.disconnect().await;
-                    }).await
+                    tokio::time::timeout(std::time::Duration::from_secs(3), codex.disconnect()).await
                 });
                 if done.is_err() {
                     eprintln!("ant: shutting down took too long; exiting anyway");

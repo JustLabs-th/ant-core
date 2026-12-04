@@ -16,10 +16,10 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 ant-core = { workspace = true, features = ["os-keychain"] }
-ant-engine.workspace = true
-async-trait.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 uuid = { version = "1", features = ["v4"] }
+chrono.workspace = true
+croner.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true

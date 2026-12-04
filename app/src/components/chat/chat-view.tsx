@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { copyText } from '@/lib/clipboard';
-import { CheckIcon, ChevronRightIcon, CopyIcon, FileIcon, Undo2 } from 'lucide-react';
+import { CheckIcon, ChevronRightIcon, CopyIcon, FileIcon } from 'lucide-react';
 import { ChainOfThought, type ChainStep } from '@/components/chat/chain-of-thought';
 import { type ConfirmationRequest } from '@/components/chat/confirmation';
 import { ConfirmationQueue } from '@/components/chat/confirmation-queue';
@@ -65,9 +65,6 @@ interface ChatViewProps {
   onSend: (text: string, files: File[]) => void | boolean | Promise<boolean | void>;
   controls?: ReactNode;
   onResolveConfirmation: (messageId: string, confirmationId: string, decision: Decision, answer?: string) => void;
-  /** Undo from this user message on (files and conversation). */
-  onRewind?: (messageId: string) => void;
-  onShiftTab?: () => void;
   /** Text to put back in the box. */
   draft?: { text: string; key: number } | null;
   connection?: { status: string; error: string; label: string; onReconnect: () => void; onDismiss: () => void };
@@ -152,8 +149,6 @@ export function ChatView({
   onResolveConfirmation,
   commands,
   notice,
-  onRewind,
-  onShiftTab,
   draft,
   connection,
   running = false,
@@ -323,17 +318,6 @@ export function ChatView({
                   </div>
                   <div className="flex items-center gap-0.5">
                     {message.text && !message.running && <CopyMessageButton text={message.text} />}
-                    {message.role === 'user' && onRewind && !running && (
-                      <button
-                        type="button"
-                        aria-label="Rewind to here"
-                        title="Rewind to here: undo this request and everything after it (files and conversation)"
-                        onClick={() => onRewind(message.id)}
-                        className="w-fit rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/message:opacity-100 hover:bg-muted hover:text-foreground focus-visible:opacity-100"
-                      >
-                        <Undo2 className="size-3.5" aria-hidden="true" />
-                      </button>
-                    )}
                   </div>
                 </div>
               </div>
@@ -359,7 +343,6 @@ export function ChatView({
             onSend={onSend}
             placeholder="พิมพ์ข้อความถึง ant..."
             controls={controls}
-            onShiftTab={onShiftTab}
             draft={draft}
             disabled={connection ? connection.status !== 'ready' || loading : false}
             running={running}
