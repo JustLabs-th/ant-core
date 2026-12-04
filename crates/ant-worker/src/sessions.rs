@@ -1,22 +1,32 @@
-//! The sessions people have open on this worker. Each has its own engine; frames in from queen drive it, and
-//! what it says goes out as numbered frames that are kept so a reconnect can fill any hole.
+//! The sessions people have open on this worker. Each runs its own Codex app-server; frames in from queen drive it,
+//! and what Codex says goes out as numbered frames that are kept so a reconnect can fill any hole.
 //!
-//! The engine is the part that knows what a request means (`ant-engine/PROTOCOL.md`); this module only
-//! carries frames to it and back.
+//! Codex is the part that knows what a request means (its app-server protocol); this module carries frames to it
+//! and back, and turns Codex's requests that wait on a person into the cards ant-drones shows.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use ant_engine::{Backend, Engine, EventSink};
+use ant_codex::{AppServer, Unasked, requests};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::frame::{Frame, kind};
 use crate::sequence::{Arrival, Inbox, Outbox};
 
+/// A started Codex: the server, what it says unasked, and its answer to `initialize`.
+pub type Started = Result<(Arc<AppServer>, Unasked, Value), String>;
+
+/// Starts a Codex for one session.
+pub type Start = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Started> + Send>> + Send + Sync>;
+
 struct Session {
-    engine: Arc<Engine>,
+    /// The session's Codex, or why it could not start.
+    codex: Result<Arc<AppServer>, String>,
+    /// Codex's requests waiting on the person, by their JSON-RPC id. An id is answered once.
+    waiting: HashMap<String, Value>,
     outbox: Outbox,
     inbox: Inbox,
 }
@@ -29,34 +39,13 @@ struct State {
 }
 
 pub struct Sessions {
-    home: PathBuf,
-    backend: Arc<dyn Backend>,
+    start: Start,
     state: Mutex<State>,
 }
 
-/// Hands what an engine says to the session's frames.
-struct FrameSink {
-    sessions: Weak<Sessions>,
-    session: String,
-}
-
-impl EventSink for FrameSink {
-    fn event(&self, _connection: u64, method: &str, params: Value) {
-        if let Some(sessions) = self.sessions.upgrade() {
-            sessions.say(&self.session, kind::EVENT, "", json!({"method": method, "params": params}));
-        }
-    }
-
-    fn approval(&self, _connection: u64, message: Value) {
-        if let Some(sessions) = self.sessions.upgrade() {
-            sessions.say(&self.session, kind::QUESTION, "", message);
-        }
-    }
-}
-
 impl Sessions {
-    pub fn new(home: PathBuf, backend: Arc<dyn Backend>) -> Arc<Self> {
-        Arc::new(Self { home, backend, state: Mutex::default() })
+    pub fn new(start: Start) -> Arc<Self> {
+        Arc::new(Self { start, state: Mutex::default() })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -109,15 +98,24 @@ impl Sessions {
     }
 
     async fn open(self: &Arc<Self>, frame: Frame) {
-        let engine = Arc::new(Engine::new(self.home.clone(), self.backend.clone()));
-        let sink = Arc::new(FrameSink { sessions: Arc::downgrade(self), session: frame.s.clone() });
-        let connected = engine.connect(sink).await;
-        self.lock().sessions.insert(frame.s.clone(), Session { engine, outbox: Outbox::default(), inbox: Inbox::default() });
-        self.say(&frame.s, kind::RESPONSE, &frame.id, answer(connected));
+        let started = (self.start)().await;
+        let (codex, reply) = match started {
+            Ok((codex, unasked, init)) => {
+                tokio::spawn(relay(Arc::downgrade(self), frame.s.clone(), unasked));
+                (Ok(codex), Ok(json!({"engine": "codex", "server": {"userAgent": init["userAgent"]}})))
+            }
+            Err(error) => (Err(error.clone()), Err(error)),
+        };
+        let session = Session { codex, waiting: HashMap::new(), outbox: Outbox::default(), inbox: Inbox::default() };
+        let replaced = self.lock().sessions.insert(frame.s.clone(), session);
+        if let Some(Session { codex: Ok(old), .. }) = replaced {
+            old.stop().await;
+        }
+        self.say(&frame.s, kind::RESPONSE, &frame.id, answer(reply));
     }
 
     async fn in_session(self: &Arc<Self>, frame: Frame) {
-        let engine = {
+        let codex = {
             let mut state = self.lock();
             let Some(s) = state.sessions.get_mut(&frame.s) else { return };
             match s.inbox.arrive(frame.n) {
@@ -128,7 +126,7 @@ impl Sessions {
                     return;
                 }
             }
-            s.engine.clone()
+            s.codex.clone()
         };
         match frame.t.as_str() {
             kind::REQUEST => {
@@ -137,27 +135,90 @@ impl Sessions {
                 tokio::spawn(async move {
                     let method = frame.body.get("method").and_then(Value::as_str).unwrap_or_default().to_string();
                     let params = frame.body.get("params").cloned().unwrap_or(Value::Null);
-                    let result = engine.request(&method, params).await;
+                    let result = match codex {
+                        Ok(codex) => codex.request(&method, params).await,
+                        Err(why) => Err(why),
+                    };
                     this.say(&frame.s, kind::RESPONSE, &frame.id, answer(result));
                 });
             }
             kind::ANSWER => {
-                let id = frame.body.get("id").cloned().unwrap_or(Value::Null);
-                let decision = frame.body.get("decision").and_then(Value::as_str).unwrap_or("no");
-                let text = frame.body.get("answer").and_then(Value::as_str).map(str::to_string);
-                if let Err(e) = engine.respond(id, decision, text).await {
+                if let Err(e) = self.answer_codex(&frame).await {
                     tracing::warn!(session = %frame.s, "answer not accepted: {e}");
                 }
             }
             _ => {
-                engine.disconnect().await;
+                if let Ok(codex) = codex {
+                    codex.stop().await;
+                }
                 self.lock().sessions.remove(&frame.s);
             }
         }
     }
+
+    /// The person's answer (`{id, decision, answer?}`) to a request Codex is waiting on.
+    async fn answer_codex(&self, frame: &Frame) -> Result<(), String> {
+        let id = frame.body.get("id").cloned().unwrap_or(Value::Null);
+        let decision = frame.body.get("decision").and_then(Value::as_str).unwrap_or("decline");
+        let text = frame.body.get("answer").and_then(Value::as_str);
+        let (codex, message) = {
+            let mut state = self.lock();
+            let s = state.sessions.get_mut(&frame.s).ok_or("no such session")?;
+            let message = s.waiting.remove(&id.to_string()).ok_or("Codex is not waiting on that request")?;
+            (s.codex.clone()?, message)
+        };
+        let kind = message["method"].as_str().and_then(requests::Kind::of).ok_or("not a request a person answers")?;
+        let result = requests::reply(kind, &message, decision, text)?;
+        codex.write(&json!({"id": id, "result": result})).await
+    }
+
+    /// What Codex said unasked: a request that waits on the person goes out as a question card, a notification as
+    /// an event, and a request no person can answer is refused.
+    async fn heard_from_codex(&self, session: &str, message: Value) {
+        let id = &message["id"];
+        let Some(method) = message["method"].as_str() else { return };
+        if id.is_null() {
+            if method == "serverRequest/resolved" {
+                self.forget_waiting(session, &message["params"]["requestId"]);
+            }
+            self.say(session, kind::EVENT, "", json!({"method": method, "params": message["params"]}));
+            return;
+        }
+        match requests::Kind::of(method) {
+            Some(kind) => {
+                let card = requests::card(kind, &message);
+                if let Some(s) = self.lock().sessions.get_mut(session) {
+                    s.waiting.insert(id.to_string(), message.clone());
+                }
+                self.say(session, kind::QUESTION, "", card);
+            }
+            None => {
+                let codex = self.lock().sessions.get(session).and_then(|s| s.codex.clone().ok());
+                if let Some(codex) = codex {
+                    let refusal = json!({"id": id, "error": {"code": -32601, "message": "Unsupported ant-worker request"}});
+                    let _ = codex.write(&refusal).await;
+                }
+            }
+        }
+    }
+
+    fn forget_waiting(&self, session: &str, id: &Value) {
+        if let Some(s) = self.lock().sessions.get_mut(session) {
+            s.waiting.remove(&id.to_string());
+        }
+    }
 }
 
-/// An engine's result as the body of a `response`: `{result}` or `{error}`.
+/// Carries what a session's Codex says until it exits or the worker lets go of the sessions.
+async fn relay(sessions: Weak<Sessions>, session: String, mut unasked: Unasked) {
+    while let Some(message) = unasked.recv().await {
+        let Some(sessions) = sessions.upgrade() else { return };
+        sessions.heard_from_codex(&session, message).await;
+    }
+    tracing::info!(%session, "Codex exited");
+}
+
+/// A result as the body of a `response`: `{result}` or `{error}`.
 fn answer(result: Result<Value, String>) -> Value {
     match result {
         Ok(result) => json!({"result": result}),
@@ -168,11 +229,46 @@ fn answer(result: Result<Value, String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::NoGrantBackend;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
-    fn sessions() -> (Arc<Sessions>, tempfile::TempDir) {
-        let home = tempfile::tempdir().unwrap();
-        (Sessions::new(home.path().to_path_buf(), Arc::new(NoGrantBackend)), home)
+    /// A Codex that answers `initialize` and `model/list`, asks to run a command when a turn starts, says when the
+    /// person answered, and refuses the rest.
+    async fn fake_codex(from_worker: DuplexStream, mut to_worker: DuplexStream) {
+        let mut lines = BufReader::new(from_worker).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let message: Value = serde_json::from_str(&line).unwrap();
+            let id = message["id"].clone();
+            let out = match (message["method"].as_str(), id.is_null()) {
+                (Some("initialize"), _) => vec![json!({"id": id, "result": {"userAgent": "fake-codex/1"}})],
+                (Some("model/list"), _) => vec![json!({"id": id, "result": {"data": []}})],
+                (Some("turn/start"), _) => vec![
+                    json!({"id": id, "result": {"turn": {"id": "u1"}}}),
+                    json!({"method": "turn/started", "params": {"turn": {"id": "u1"}}}),
+                    json!({"id": 50, "method": "item/commandExecution/requestApproval", "params": {"command": "ls"}}),
+                ],
+                (Some(method), false) => vec![json!({"id": id, "error": {"code": -1, "message": format!("no {method}")}})],
+                (None, false) => vec![json!({"method": "answered", "params": message})],
+                _ => vec![],
+            };
+            for message in out {
+                to_worker.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+            }
+        }
+    }
+
+    fn fake_start() -> Start {
+        Box::new(|| {
+            Box::pin(async {
+                let (worker_writes, codex_reads) = tokio::io::duplex(1 << 16);
+                let (codex_writes, worker_reads) = tokio::io::duplex(1 << 16);
+                tokio::spawn(fake_codex(codex_reads, codex_writes));
+                AppServer::over(worker_reads, worker_writes, None, "test", "0").await
+            })
+        })
+    }
+
+    fn sessions() -> Arc<Sessions> {
+        Sessions::new(fake_start())
     }
 
     fn open_frame(session: &str) -> Frame {
@@ -190,19 +286,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opening_a_session_answers_with_the_engine_connection() {
-        let (sessions, _home) = sessions();
+    async fn opening_a_session_answers_with_the_codex_it_started() {
+        let sessions = sessions();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         sessions.attach(tx, &[]);
         sessions.handle(open_frame("ses_1")).await;
         let reply = next(&mut rx).await;
         assert_eq!((reply.t.as_str(), reply.s.as_str(), reply.id.as_str(), reply.n), (kind::RESPONSE, "ses_1", "o1", 1));
-        assert_eq!(reply.body["result"]["binary"], "ant-core");
+        assert_eq!(reply.body["result"]["engine"], "codex");
+        assert_eq!(reply.body["result"]["server"]["userAgent"], "fake-codex/1");
+    }
+
+    #[tokio::test]
+    async fn a_codex_that_cannot_start_answers_every_request_with_why() {
+        let sessions = Sessions::new(Box::new(|| Box::pin(async { Err("codex is not installed".to_string()) })));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.attach(tx, &[]);
+        sessions.handle(open_frame("ses_1")).await;
+        assert_eq!(next(&mut rx).await.body["error"], "codex is not installed");
+        sessions.handle(request("ses_1", 1, "r1", "model/list")).await;
+        assert_eq!(next(&mut rx).await.body["error"], "codex is not installed");
     }
 
     #[tokio::test]
     async fn a_request_is_answered_once_even_if_queen_sends_it_twice() {
-        let (sessions, _home) = sessions();
+        let sessions = sessions();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         sessions.attach(tx, &[]);
         sessions.handle(open_frame("ses_1")).await;
@@ -210,26 +318,58 @@ mod tests {
         sessions.handle(request("ses_1", 1, "r1", "model/list")).await;
         let reply = next(&mut rx).await;
         assert_eq!((reply.t.as_str(), reply.id.as_str(), reply.n), (kind::RESPONSE, "r1", 2));
+        assert_eq!(reply.body["result"], json!({"data": []}));
         assert_eq!(reply.a, 1, "it acknowledges the request it answers");
         sessions.handle(request("ses_1", 1, "r1", "model/list")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(rx.try_recv().is_err(), "a replayed request was run again");
     }
 
     #[tokio::test]
-    async fn a_request_the_engine_refuses_comes_back_as_an_error() {
-        let (sessions, _home) = sessions();
+    async fn a_request_codex_refuses_comes_back_as_an_error() {
+        let sessions = sessions();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         sessions.attach(tx, &[]);
         sessions.handle(open_frame("ses_1")).await;
         next(&mut rx).await;
         sessions.handle(request("ses_1", 1, "r1", "no/such/method")).await;
         let reply = next(&mut rx).await;
-        assert!(reply.body["error"].is_string(), "{:?}", reply.body);
+        assert_eq!(reply.body["error"], "no no/such/method");
+    }
+
+    #[tokio::test]
+    async fn codex_asks_the_person_through_a_question_and_the_answer_goes_back_once() {
+        let sessions = sessions();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.attach(tx, &[]);
+        sessions.handle(open_frame("ses_1")).await;
+        next(&mut rx).await;
+        sessions.handle(request("ses_1", 1, "r1", "turn/start")).await;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.push(next(&mut rx).await);
+        }
+        let event = seen.iter().find(|f| f.t == kind::EVENT).unwrap();
+        assert_eq!(event.body["method"], "turn/started");
+        let question = seen.iter().find(|f| f.t == kind::QUESTION).unwrap();
+        assert_eq!((question.body["id"].clone(), question.body["params"]["command"].clone()), (json!(50), json!("ls")));
+
+        let mut answer = Frame::in_session(kind::ANSWER, "ses_1", "", json!({"id": 50, "decision": "accept"}));
+        answer.n = 2;
+        sessions.handle(answer.clone()).await;
+        let answered = next(&mut rx).await;
+        assert_eq!(answered.body["method"], "answered");
+        assert_eq!(answered.body["params"], json!({"id": 50, "result": {"decision": "accept"}}));
+
+        answer.n = 3;
+        sessions.handle(answer).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err(), "an answered request was answered again");
     }
 
     #[tokio::test]
     async fn a_reconnect_replays_only_what_queen_did_not_get() {
-        let (sessions, _home) = sessions();
+        let sessions = sessions();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         sessions.attach(tx, &[]);
         sessions.handle(open_frame("ses_1")).await;
@@ -239,6 +379,7 @@ mod tests {
         sessions.detach();
 
         sessions.handle(request("ses_1", 2, "r2", "model/list")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         sessions.attach(tx, &[("ses_1".to_string(), 2)]);
         let replayed = next(&mut rx).await;
@@ -248,7 +389,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_a_session_forgets_it() {
-        let (sessions, _home) = sessions();
+        let sessions = sessions();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         sessions.attach(tx, &[]);
         sessions.handle(open_frame("ses_1")).await;

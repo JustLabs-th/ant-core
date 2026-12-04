@@ -1,6 +1,6 @@
 [package]
 name = "ant-worker"
-description = "The engine on an edge machine: dials ant-queen and does what a person driving it from ant-drones asks"
+description = "Codex on an edge machine: dials ant-queen and does what a person driving it from ant-drones asks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,10 +11,8 @@ name = "ant-worker"
 path = "src/main.rs"
 
 [dependencies]
-ant-core.workspace = true
-ant-engine.workspace = true
+ant-codex.workspace = true
 anyhow.workspace = true
-async-trait.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 getrandom = "0.3"
