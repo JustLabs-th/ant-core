@@ -15,6 +15,7 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+ant-codex.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"

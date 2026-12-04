@@ -1,29 +1,23 @@
 use std::{
     collections::HashMap,
+    ffi::OsString,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
+use ant_codex::{AppServer, Launch, requests};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager, path::BaseDirectory};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, Command},
-    sync::{Mutex as AsyncMutex, oneshot},
-};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::company;
 
 use crate::codex_gateway::{CompanyGateway, LOCAL_KEY, PROVIDER};
 use crate::codex_policy::{self, CodexPolicy};
-use crate::{codex_requests, home, skills};
-
-type Reply = oneshot::Sender<Result<Value, String>>;
+use crate::{home, skills};
 
 #[derive(Default)]
 pub struct Codex {
@@ -32,11 +26,7 @@ pub struct Codex {
 
 struct Connection {
     id: u64,
-    next: AtomicU64,
-    closed: AtomicBool,
-    child: AsyncMutex<Child>,
-    stdin: AsyncMutex<ChildStdin>,
-    replies: Mutex<HashMap<u64, Reply>>,
+    server: Arc<AppServer>,
     approvals: Mutex<HashMap<String, Value>>,
     info: Mutex<Value>,
     gateway: Mutex<Option<CompanyGateway>>,
@@ -68,10 +58,7 @@ pub fn company_sso() -> bool {
 impl Codex {
     pub async fn connect(&self, app: AppHandle) -> Result<Value, String> {
         let mut slot = self.connection.lock().await;
-        if let Some(connection) = slot
-            .as_ref()
-            .filter(|connection| !connection.closed.load(Ordering::Acquire))
-        {
+        if let Some(connection) = slot.as_ref().filter(|connection| !connection.server.is_closed()) {
             return Ok(connection.info.lock().unwrap().clone());
         }
         let ant_home = home::ant_home()?;
@@ -107,22 +94,22 @@ impl Codex {
                     .filter(|path| path.is_file())
                     .unwrap_or_else(|| "codex".into())
             });
-        let mut command = Command::new(&binary);
-        command
-            .args(["app-server", "--stdio"])
-            .env("CODEX_HOME", &home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+        let mut launch = Launch {
+            binary: binary.clone(),
+            home: home.clone(),
+            config: Vec::new(),
+            env: Vec::new(),
+            client: "ant-drones",
+            version: env!("CARGO_PKG_VERSION"),
+        };
         if let (Some(gateway), Some(policy)) = (gateway.as_ref(), policy.as_ref()) {
             let model = company::models()
                 .1
                 .ok_or("Your company account has no allowed model.")?;
             let catalog = company_model_catalog(&app, &home).await?;
-            command.env(LOCAL_KEY, &gateway.key);
-            command.args(policy.args());
-            let launch = [
+            launch.env.push((OsString::from(LOCAL_KEY), OsString::from(&gateway.key)));
+            launch.config.extend(policy.overrides.iter().cloned());
+            launch.config.extend([
                 ("model".to_owned(), json!(model)),
                 ("model_catalog_json".to_owned(), json!(catalog)),
                 // Codex's bundled skills (image generation, OpenAI docs, installing skills) need OpenAI's service;
@@ -131,70 +118,42 @@ impl Codex {
                 // Codex lets the model ask the person a question only in plan mode unless this is on; the window
                 // shows the question as a card in every chat.
                 ("features.default_mode_request_user_input".to_owned(), json!(true)),
-            ];
-            for (key, value) in launch.into_iter().chain(gateway.codex_overrides()) {
-                command.arg("-c").arg(format!("{key}={value}"));
-            }
+            ]);
+            launch.config.extend(gateway.codex_overrides());
         }
-        #[cfg(windows)]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("Could not start Codex app-server: {error}"))?;
-        let stdout = child.stdout.take().ok_or("Codex stdout is unavailable")?;
-        let stdin = child.stdin.take().ok_or("Codex stdin is unavailable")?;
-        let connection = Arc::new(Connection {
-            id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
-            next: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
-            child: AsyncMutex::new(child),
-            stdin: AsyncMutex::new(stdin),
-            replies: Mutex::new(HashMap::new()),
-            approvals: Mutex::new(HashMap::new()),
-            info: Mutex::new(Value::Null),
-            gateway: Mutex::new(gateway),
-            policy,
-        });
-        let reader = connection.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(message) = serde_json::from_str::<Value>(&line) {
-                    reader.receive(&app, message).await;
-                }
-            }
-            reader.close();
-            let _ = app.emit("codex-disconnected", json!({"connectionId": reader.id}));
-        });
-        let handshake =
-            async {
-                let init = connection.request("initialize", json!({
-                "clientInfo": {"name": "ant-drones", "version": env!("CARGO_PKG_VERSION")}
-            })).await?;
-                connection.write(&json!({"method": "initialized"})).await?;
-                // Skills made with the Ant engine stay where they are; Codex looks there too.
-                let old_skills = ant_home.join(skills::OLD_ROOT);
-                if old_skills.is_dir() {
-                    connection.request("skills/extraRoots/set", json!({"extraRoots": [old_skills]})).await?;
-                }
-                Ok::<_, String>(init)
-            }
-            .await;
-        let init = match handshake {
-            Ok(init) => init,
-            Err(error) => {
-                connection.stop().await;
-                return Err(error);
-            }
-        };
+        let (server, mut incoming, init) = AppServer::start(launch).await?;
+        // Skills made with the Ant engine stay where they are; Codex looks there too.
+        let old_skills = ant_home.join(skills::OLD_ROOT);
+        if old_skills.is_dir()
+            && let Err(error) = server.request("skills/extraRoots/set", json!({"extraRoots": [old_skills]})).await
+        {
+            server.stop().await;
+            return Err(error);
+        }
+        let id = CONNECTIONS.fetch_add(1, Ordering::Relaxed);
         let info = json!({
-            "connectionId": connection.id,
+            "connectionId": id,
             "engine": "codex",
             "binary": binary,
             "cwd": std::env::current_dir().ok(),
             "server": {"userAgent": init["userAgent"]}
         });
-        *connection.info.lock().unwrap() = info.clone();
+        let connection = Arc::new(Connection {
+            id,
+            server,
+            approvals: Mutex::new(HashMap::new()),
+            info: Mutex::new(info.clone()),
+            gateway: Mutex::new(gateway),
+            policy,
+        });
+        let reader = connection.clone();
+        tokio::spawn(async move {
+            while let Some(message) = incoming.recv().await {
+                reader.receive(&app, message).await;
+            }
+            reader.close();
+            let _ = app.emit("codex-disconnected", json!({"connectionId": reader.id}));
+        });
         *slot = Some(connection);
         Ok(info)
     }
@@ -204,7 +163,7 @@ impl Codex {
             .lock()
             .await
             .as_ref()
-            .filter(|connection| !connection.closed.load(Ordering::Acquire))
+            .filter(|connection| !connection.server.is_closed())
             .cloned()
             .ok_or_else(|| "Codex app-server is disconnected.".into())
     }
@@ -224,8 +183,8 @@ impl Codex {
             .unwrap()
             .values()
             .filter_map(|message| {
-                let kind = codex_requests::Kind::of(message["method"].as_str()?)?;
-                Some(codex_requests::card(kind, message))
+                let kind = requests::Kind::of(message["method"].as_str()?)?;
+                Some(requests::card(kind, message))
             })
             .collect();
         Ok(json!(cards))
@@ -245,10 +204,10 @@ impl Codex {
             .ok_or("Codex no longer has that request.")?;
         let kind = message["method"]
             .as_str()
-            .and_then(codex_requests::Kind::of)
+            .and_then(requests::Kind::of)
             .ok_or("Codex no longer has that request.")?;
-        let result = codex_requests::reply(kind, &message, decision, answer)?;
-        connection.write(&json!({"id": id, "result": result})).await?;
+        let result = requests::reply(kind, &message, decision, answer)?;
+        connection.server.write(&json!({"id": id, "result": result})).await?;
         connection.approvals.lock().unwrap().remove(&key);
         Ok(())
     }
@@ -276,14 +235,14 @@ impl Codex {
         if method == "command/list" {
             // The window's `/` list: the skills Codex finds for this folder.
             let cwds: Vec<&str> = params["cwd"].as_str().into_iter().collect();
-            let listed = connection.request("skills/list", json!({"cwds": cwds})).await?;
+            let listed = connection.server.request("skills/list", json!({"cwds": cwds})).await?;
             return Ok(skill_commands(&listed));
         }
         codex_policy::without_overrides(method, &mut params);
         if let Some(policy) = connection.policy.as_ref() {
             policy.apply(method, &mut params);
         }
-        connection.request(method, params).await
+        connection.server.request(method, params).await
     }
 
     /// The connected Codex's user agent, which names its version.
@@ -346,97 +305,38 @@ async fn company_model_catalog(app: &AppHandle, home: &Path) -> Result<PathBuf, 
 }
 
 impl Connection {
-    async fn write(&self, message: &Value) -> Result<(), String> {
-        let mut line = serde_json::to_vec(message).map_err(|error| error.to_string())?;
-        line.push(b'\n');
-        self.stdin
-            .lock()
-            .await
-            .write_all(&line)
-            .await
-            .map_err(|error| format!("Could not send a message to Codex: {error}"))
-    }
-
-    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (send, receive) = oneshot::channel();
-        self.replies.lock().unwrap().insert(id, send);
-        let result = match self
-            .write(&json!({"id": id, "method": method, "params": params}))
-            .await
-        {
-            Ok(()) => match tokio::time::timeout(Duration::from_secs(30), receive).await {
-                Ok(Ok(reply)) => reply,
-                Ok(Err(_)) => Err("Codex app-server disconnected.".into()),
-                Err(_) => Err(format!("Codex did not answer {method} within 30 seconds.")),
-            },
-            Err(error) => Err(error),
-        };
-        self.replies.lock().unwrap().remove(&id);
-        result
-    }
-
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.replies.lock().unwrap().clear();
         self.approvals.lock().unwrap().clear();
         self.gateway.lock().unwrap().take();
     }
 
     async fn stop(&self) {
         self.close();
-        let _ = self.child.lock().await.kill().await;
+        self.server.stop().await;
     }
 
+    /// What Codex says unasked: requests that wait on the person become cards, notifications go to the window.
     async fn receive(&self, app: &AppHandle, message: Value) {
         let id = &message["id"];
-        let method = message["method"].as_str();
-        match (method, id.is_null()) {
-            (None, false) => {
-                if let Some(reply) = id
-                    .as_u64()
-                    .and_then(|id| self.replies.lock().unwrap().remove(&id))
-                {
-                    let result = if let Some(error) =
-                        message.pointer("/error/message").and_then(Value::as_str)
-                    {
-                        Err(error.to_owned())
-                    } else {
-                        Ok(message["result"].clone())
-                    };
-                    let _ = reply.send(result);
-                }
-            }
-            (Some(method), false) => match codex_requests::Kind::of(method) {
+        let Some(method) = message["method"].as_str() else { return };
+        if !id.is_null() {
+            match requests::Kind::of(method) {
                 Some(kind) => {
-                    let card = codex_requests::card(kind, &message);
-                    self.approvals
-                        .lock()
-                        .unwrap()
-                        .insert(id.to_string(), message.clone());
-                    let _ = app.emit(
-                        "codex-approval",
-                        json!({"connectionId": self.id, "message": card}),
-                    );
+                    let card = requests::card(kind, &message);
+                    self.approvals.lock().unwrap().insert(id.to_string(), message.clone());
+                    let _ = app.emit("codex-approval", json!({"connectionId": self.id, "message": card}));
                 }
                 None => {
-                    let _ = self.write(&json!({"id": id, "error": {"code": -32601, "message": "Unsupported Ant Drones request"}})).await;
+                    let unsupported = json!({"id": id, "error": {"code": -32601, "message": "Unsupported Ant Drones request"}});
+                    let _ = self.server.write(&unsupported).await;
                 }
-            },
-            (Some(method), true) => {
-                if method == "serverRequest/resolved" {
-                    self.approvals
-                        .lock()
-                        .unwrap()
-                        .remove(&message["params"]["requestId"].to_string());
-                }
-                let _ = app.emit(
-                    "codex-event",
-                    json!({"connectionId": self.id, "message": message}),
-                );
             }
-            _ => {}
+            return;
         }
+        if method == "serverRequest/resolved" {
+            self.approvals.lock().unwrap().remove(&message["params"]["requestId"].to_string());
+        }
+        let _ = app.emit("codex-event", json!({"connectionId": self.id, "message": message}));
     }
 }
 

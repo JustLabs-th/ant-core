@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ant-core", "crates/ant-engine", "crates/ant-sandbox", "crates/ant-worker", "app/src-tauri"]
+members = ["crates/ant-core", "crates/ant-engine", "crates/ant-sandbox", "crates/ant-codex", "crates/ant-worker", "app/src-tauri"]
 
 [workspace.package]
 version = "0.3.39"
@@ -17,6 +17,7 @@ calamine = ">=0.26, <1"
 ant-core = { path = "crates/ant-core" }
 ant-sandbox = { path = "crates/ant-sandbox" }
 ant-engine = { path = "crates/ant-engine" }
+ant-codex = { path = "crates/ant-codex" }
 anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive", "env"] }

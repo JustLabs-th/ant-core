@@ -1,6 +1,5 @@
 //! Codex's requests that wait on the person (approve a command, answer a question, grant more access), turned into
-//! the cards the window already shows for the Ant engine, and the person's answer turned back into what Codex reads.
-//! Values in, values out.
+//! the cards ant-drones shows, and the person's answer turned back into what Codex reads. Values in, values out.
 
 use serde_json::{Value, json};
 

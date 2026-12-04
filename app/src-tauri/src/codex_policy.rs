@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// The company's settings as Codex sees them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CodexPolicy {
-    /// `key = value` overrides for `codex -c`; they outrank the Codex home's own config.toml.
+    /// Config overrides for Codex's launch (`ant_codex::Launch::config`).
     pub overrides: Vec<(String, Value)>,
     /// The company's instructions to the model, placed before a project's own.
     pub instructions: String,
@@ -39,11 +39,6 @@ impl CodexPolicy {
             overrides.push(("developer_instructions".to_owned(), json!(company_instructions(&instructions))));
         }
         Self { overrides, instructions, sandbox, approval }
-    }
-
-    /// The overrides as `codex` arguments.
-    pub fn args(&self) -> Vec<String> {
-        self.overrides.iter().flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]).collect()
     }
 
     /// Puts the company's settings on a request that opens a thread. Codex does not take the launch-time approval
@@ -151,8 +146,6 @@ mod tests {
         assert_eq!(setting(&p, "sandbox_workspace_write.writable_roots"), &json!([r"D:\shared\libs"]));
         assert_eq!(setting(&p, "sandbox_workspace_write.network_access"), &json!(false));
         assert_eq!(setting(&p, "web_search"), &json!("disabled"));
-        // A Windows path survives as a TOML string: JSON's escaped backslash is TOML's too.
-        assert!(p.args().contains(&r#"sandbox_workspace_write.writable_roots=["D:\\shared\\libs"]"#.to_owned()));
     }
 
     #[test]
