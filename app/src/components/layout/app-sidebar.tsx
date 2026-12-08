@@ -171,7 +171,7 @@ function ProjectGroup({
               <SidebarMenuButton
                 isActive={session.id === activeSessionId}
                 onClick={() => onSelectSession(session, project)}
-                className="h-8 pr-8 font-normal data-active:font-normal"
+                className="h-8 pr-8 font-normal data-active:font-normal data-active:shadow-[inset_2px_0_0_var(--sidebar-primary)]"
               >
                 <span className="truncate">{session.title}</span>
               </SidebarMenuButton>
