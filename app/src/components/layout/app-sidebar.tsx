@@ -313,28 +313,23 @@ export function AppSidebar({
           </SidebarMenu>
         </SidebarGroup>
         <SidebarGroup className="pt-0 group-data-[collapsible=icon]:hidden">
-          {projects.length === 0 ? (
-            <p className="px-2 py-2 text-xs leading-relaxed text-muted-foreground">
-              No projects yet. Choose Add project to pick a folder.
-            </p>
-          ) : (
-            projects.map(project => (
-              <ProjectGroup
-                key={project.id}
-                project={project}
-                sessions={sessions[project.id] ?? []}
-                open={!collapsed.includes(project.id)}
-                onToggle={() => toggle(project.id)}
-                activeSessionId={activeSessionId}
-                onSelectSession={onSelectSession}
-                onNewSession={onNewSession}
-                onDeleteProject={onDeleteProject}
-                onDeleteSession={onDeleteSession}
-                onRenameProject={onRenameProject}
-                onRenameSession={onRenameSession}
-              />
-            ))
-          )}
+          {/* With no projects the main area says so and offers Add project; the list stays empty here. */}
+          {projects.map(project => (
+            <ProjectGroup
+              key={project.id}
+              project={project}
+              sessions={sessions[project.id] ?? []}
+              open={!collapsed.includes(project.id)}
+              onToggle={() => toggle(project.id)}
+              activeSessionId={activeSessionId}
+              onSelectSession={onSelectSession}
+              onNewSession={onNewSession}
+              onDeleteProject={onDeleteProject}
+              onDeleteSession={onDeleteSession}
+              onRenameProject={onRenameProject}
+              onRenameSession={onRenameSession}
+            />
+          ))}
         </SidebarGroup>
       </SidebarContent>
 

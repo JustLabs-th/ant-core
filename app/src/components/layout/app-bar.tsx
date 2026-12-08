@@ -48,8 +48,9 @@ interface AppBarProps {
   terminalOpen: boolean;
   onToggleTerminal: () => void;
   rightPanelOpen: boolean;
-  onToggleRightPanel: () => void;
-  onOpenPreview: () => void;
+  /** The side panel and the preview describe a project, so both are null when none is open. */
+  onToggleRightPanel: (() => void) | null;
+  onOpenPreview: (() => void) | null;
   /** The active project's folder, if it has one. */
   projectPath: string | null;
   onDeleteProject: (() => void) | null;
@@ -157,7 +158,8 @@ export function AppBar({
           label="Right panel"
           aria-pressed={rightPanelOpen}
           className={rightPanelOpen ? 'bg-muted text-foreground' : ''}
-          onClick={onToggleRightPanel}
+          disabled={!onToggleRightPanel}
+          onClick={() => onToggleRightPanel?.()}
         >
           <PanelRight aria-hidden="true" />
         </IconButton>
@@ -183,7 +185,7 @@ export function AppBar({
             </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
-        <IconButton label="Preview" onClick={onOpenPreview}>
+        <IconButton label="Preview" disabled={!onOpenPreview} onClick={() => onOpenPreview?.()}>
           <Globe aria-hidden="true" />
         </IconButton>
         <IconButton
