@@ -61,17 +61,17 @@ export function EditTextDialog({
           <div>
             {onDelete && !readOnly && (
               <Button type="button" variant="ghost" className="text-destructive" disabled={busy} onClick={() => void run(onDelete)}>
-                ลบ
+                Delete
               </Button>
             )}
           </div>
           <div className="flex gap-2">
             <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
-              {readOnly ? 'ปิด' : 'ยกเลิก'}
+              {readOnly ? 'Close' : 'Cancel'}
             </Button>
             {!readOnly && onSave && (
               <Button type="button" disabled={busy || text.trim() === initial.trim() || !text.trim()} onClick={() => void run(() => onSave(text))}>
-                {busy ? 'กำลังบันทึก…' : 'บันทึก'}
+                {busy ? 'Saving…' : 'Save'}
               </Button>
             )}
           </div>

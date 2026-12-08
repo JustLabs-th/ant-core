@@ -31,7 +31,7 @@ export function PreviewPanel() {
         <EmptyState
           icon={GlobeIcon}
           title="Preview"
-          detail="ใส่ที่อยู่ของ dev server เช่น localhost:3000 แล้วกด Enter เพื่อดูหน้าเว็บของ project"
+          detail="Enter a dev server address, such as localhost:3000, and press Enter to view the project page"
         />
       )}
     </div>

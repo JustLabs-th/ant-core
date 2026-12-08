@@ -83,8 +83,8 @@ function UpdateNotice() {
 
 function connectionLabel(status: string) {
   if (status === 'ready') return 'Codex connected';
-  if (status === 'connecting') return 'กำลังเชื่อมต่อ Codex…';
-  if (status === 'browser') return 'เปิด Ant Code เพื่อเชื่อมต่อ Codex';
+  if (status === 'connecting') return 'Connecting to Codex…';
+  if (status === 'browser') return 'Open Ant Code to connect to Codex';
   return 'Codex disconnected';
 }
 
@@ -350,7 +350,7 @@ export function App() {
               <div role="alert" className="border-b px-5 py-3 text-sm text-destructive">
                 {engine.error}
                 <button className="ml-3 underline" onClick={reconnect}>
-                  เชื่อมต่อใหม่
+                  Reconnect
                 </button>
               </div>
             )}
@@ -365,7 +365,7 @@ export function App() {
                     title={activeSession?.title ?? activeProject.name}
                     subtitle={activeSession ? undefined : activeProject.path || undefined}
                     detail={
-                      activeSession ? `session ใน project ${activeProject.name}` : activeProject.prompt || undefined
+                      activeSession ? `Session in project ${activeProject.name}` : activeProject.prompt || undefined
                     }
                     messages={activeSession ? (messages[activeSession.id] ?? []) : []}
                     onSend={sendMessage}

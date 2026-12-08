@@ -40,8 +40,8 @@ export function TerminalPanel({ onClose, runs = [] }: TerminalPanelProps) {
       ) : (
         <EmptyState
           icon={SquareTerminal}
-          title="ยังไม่มีคำสั่งใน session นี้"
-          detail="คำสั่งและผลลัพธ์จาก ant จะแสดงที่นี่"
+          title="No commands in this session yet"
+          detail="Commands that ant runs and their output appear here"
         />
       )}
     </section>

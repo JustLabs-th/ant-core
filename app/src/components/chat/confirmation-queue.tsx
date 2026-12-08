@@ -20,7 +20,7 @@ export function ConfirmationQueue({
   if (items.length === 0) return null;
   const [first] = items;
   return (
-    <div className="relative mb-5" role="region" aria-label="รอการอนุมัติ">
+    <div className="relative mb-5" role="region" aria-label="Waiting for approval">
       {items.length > 2 && (
         <div aria-hidden="true" className="absolute inset-x-6 -bottom-4 top-4 rounded-xl border bg-muted shadow-sm" />
       )}
@@ -33,7 +33,7 @@ export function ConfirmationQueue({
       <Confirmation
         key={first.request.id}
         className="relative bg-background shadow-sm"
-        position={items.length > 1 ? `รอ ${items.length} รายการ` : undefined}
+        position={items.length > 1 ? `${items.length} waiting` : undefined}
         request={first.request}
         onApprove={() => onResolve(first.messageId, first.request.id, 'approve')}
         onAlways={() => onResolve(first.messageId, first.request.id, 'always')}

@@ -44,7 +44,7 @@ export function NewProjectDialog({ open: isOpen, onOpenChange, onCreate }: NewPr
   }
 
   async function chooseFolder() {
-    const selected = await open({ directory: true, multiple: false, title: 'เลือกโฟลเดอร์ของ project' });
+    const selected = await open({ directory: true, multiple: false, title: 'Choose the project folder' });
     if (typeof selected === 'string') setFolder(selected);
   }
 
@@ -67,14 +67,14 @@ export function NewProjectDialog({ open: isOpen, onOpenChange, onCreate }: NewPr
       <DialogContent>
         <form onSubmit={submit} className="flex flex-col gap-4">
           <DialogHeader>
-            <DialogTitle>สร้าง project ใหม่</DialogTitle>
-            <DialogDescription>ตั้งชื่อ prompt และเลือกโฟลเดอร์ในเครื่องสำหรับ project นี้</DialogDescription>
+            <DialogTitle>New project</DialogTitle>
+            <DialogDescription>Give the project a name and a prompt, and choose its local folder.</DialogDescription>
           </DialogHeader>
 
           <div className="flex flex-col gap-4 px-4">
             <div className="flex flex-col gap-1.5">
               <label htmlFor="project-name" className="text-xs font-medium">
-                ชื่อโปรเจกต์
+                Project name
               </label>
               <Input
                 id="project-name"
@@ -82,7 +82,7 @@ export function NewProjectDialog({ open: isOpen, onOpenChange, onCreate }: NewPr
                 required
                 value={name}
                 onChange={event => setName(event.target.value)}
-                placeholder="เช่น ant UI"
+                placeholder="e.g. ant UI"
               />
             </div>
 
@@ -95,12 +95,12 @@ export function NewProjectDialog({ open: isOpen, onOpenChange, onCreate }: NewPr
                 value={prompt}
                 onChange={event => setPrompt(event.target.value)}
                 rows={4}
-                placeholder="บอกเป้าหมายและบริบทของ project นี้"
+                placeholder="Describe the goal and context of this project"
               />
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <span className="text-xs font-medium">โฟลเดอร์ในเครื่อง</span>
+              <span className="text-xs font-medium">Local folder</span>
               <div className="flex items-center gap-2">
                 <Input
                   aria-label="Project folder"
@@ -114,10 +114,10 @@ export function NewProjectDialog({ open: isOpen, onOpenChange, onCreate }: NewPr
                   variant="outline"
                   onClick={() => void chooseFolder()}
                   disabled={!isTauri()}
-                  title={isTauri() ? undefined : 'เลือกโฟลเดอร์ได้เฉพาะในแอปเดสก์ท็อป'}
+                  title={isTauri() ? undefined : 'Choosing a folder works only in the desktop app'}
                 >
                   <FolderOpen aria-hidden="true" />
-                  เลือกโฟลเดอร์
+                  Choose folder
                 </Button>
               </div>
             </div>
@@ -125,10 +125,10 @@ export function NewProjectDialog({ open: isOpen, onOpenChange, onCreate }: NewPr
 
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
-              ยกเลิก
+              Cancel
             </Button>
             <Button type="submit" disabled={!name.trim() || !folder.trim()}>
-              สร้าง project
+              Create project
             </Button>
           </DialogFooter>
         </form>

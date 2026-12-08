@@ -223,7 +223,7 @@ function readDataUrl(file: Blob, name: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error(`อ่าน ${name} ไม่สำเร็จ`));
+    reader.onerror = () => reject(new Error(`Could not read ${name}`));
     reader.readAsDataURL(file);
   });
 }
@@ -250,14 +250,14 @@ async function imageUrl(file: File): Promise<string> {
 async function inputs(text: string, files: File[]): Promise<Input[]> {
   const result: Input[] = [{ type: 'text', text }];
   for (const file of files) {
-    if (file.size > 10 * 1024 * 1024) throw new Error(`${file.name}: รองรับไฟล์ขนาดไม่เกิน 10 MB`);
+    if (file.size > 10 * 1024 * 1024) throw new Error(`${file.name}: files up to 10 MB are supported`);
     if (file.type.startsWith('image/')) {
       result.push({ type: 'image', url: await imageUrl(file) });
     } else {
       let content: string;
       try { content = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()); }
-      catch { throw new Error(`${file.name}: รอบนี้รองรับไฟล์ข้อความ UTF-8 และรูปภาพ`); }
-      if (content.includes('\0')) throw new Error(`${file.name}: ไม่รองรับไฟล์ binary`);
+      catch { throw new Error(`${file.name}: only UTF-8 text files and images are supported`); }
+      if (content.includes('\0')) throw new Error(`${file.name}: binary files are not supported`);
       result.push({ type: 'text', text: `Attached file: ${file.name}\n\n${content}` });
     }
   }
@@ -503,7 +503,7 @@ class CodexClient {
           if (e.payload.connectionId === this.snapshot.info?.connectionId) this.approval(e.payload.message);
         }));
         this.unlisten.push(await listen<Envelope>('codex-unsupported', e => {
-          if (e.payload.connectionId === this.snapshot.info?.connectionId) this.report(`Ant Code ยังไม่รองรับ ${e.payload.message.method}`);
+          if (e.payload.connectionId === this.snapshot.info?.connectionId) this.report(`Ant Code does not support ${e.payload.message.method} yet`);
         }));
         this.unlisten.push(await listen<{ connectionId: number }>('codex-disconnected', e => {
           if (e.payload.connectionId === this.snapshot.info?.connectionId) {
@@ -512,7 +512,7 @@ class CodexClient {
               turn.status = 'failed'; turn.error = { message: 'ant disconnected' }; this.publish(threadId);
             }
             this.loaded.clear();
-            this.update({ status: 'error', running: {}, error: 'ant disconnected. กดเชื่อมต่อใหม่เพื่อทำต่อ' });
+            this.update({ status: 'error', running: {}, error: 'ant disconnected. Press Reconnect to continue.' });
           }
         }));
       }
@@ -572,13 +572,13 @@ class CodexClient {
   };
 
   start = async (path: string, prompt = '') => {
-    if (!path) throw new Error('เลือกโฟลเดอร์ของ project ก่อนเริ่ม session');
+    if (!path) throw new Error('Choose a project folder before starting a session');
     await this.connect();
     // The sandbox and approvals are the company's, set by the app for every thread.
     const result = await rpc<{ thread: CodexThread }>('thread/start', {
       cwd: path, ...(prompt ? { developerInstructions: prompt } : {}),
     });
-    if (!samePath(result.thread.cwd, path)) throw new Error(`ant ใช้โฟลเดอร์ ${result.thread.cwd} ซึ่งไม่ตรงกับ ${path}; ยังไม่ได้ส่งข้อความ`);
+    if (!samePath(result.thread.cwd, path)) throw new Error(`ant opened ${result.thread.cwd}, which does not match ${path}; the message was not sent`);
     this.loaded.add(result.thread.id);
     this.turns.set(result.thread.id, []);
     this.update({ threads: { ...this.snapshot.threads, [result.thread.id]: result.thread } });
@@ -609,7 +609,7 @@ class CodexClient {
         const message = String(error);
         if (!/modelProviderMismatch|current provider/.test(message)) throw error;
         thread = (await rpc<{ thread: CodexThread }>('thread/read', { threadId, includeTurns: true })).thread;
-        this.readOnly.set(threadId, message.match(/This chat uses [^,]+/)?.[0] || 'Chat นี้ใช้ provider อื่น');
+        this.readOnly.set(threadId, message.match(/This chat uses [^,]+/)?.[0] || 'This chat uses another provider');
         this.turns.set(threadId, (thread.turns || []).map(turn => ({ ...turn, items: turn.items || [] })));
         this.update({ threads: { ...this.snapshot.threads, [threadId]: thread } });
         this.publish(threadId);
@@ -635,8 +635,8 @@ class CodexClient {
   send = async (threadId: string, text: string, files: File[], model: string, effort: Effort, skill?: { name: string; path: string }) => {
     await this.resume(threadId);
     const readOnly = this.readOnly.get(threadId);
-    if (readOnly) throw new Error(`${readOnly} จึงส่งข้อความต่อที่นี่ไม่ได้ (ออกจากระบบ/เข้าสู่ระบบ gateway เพื่อสลับ provider) เปิดเริ่ม session ใหม่เพื่อคุยต่อ`);
-    if (this.snapshot.running[threadId]) throw new Error('Session นี้กำลังทำงานอยู่');
+    if (readOnly) throw new Error(`${readOnly}, so it cannot continue here. Sign out of the gateway and back in to switch provider, or start a new session to keep going.`);
+    if (this.snapshot.running[threadId]) throw new Error('This session is still running');
     const input = await inputs(text, files);
     if (skill) input.push({ type: 'skill', name: skill.name, path: skill.path });
     this.running(threadId, 'starting');
@@ -662,7 +662,7 @@ class CodexClient {
   };
   respond = async (key: string, decision: Decision, answer?: string) => {
     const request = this.approvals.get(key);
-    if (!request) throw new Error('คำขออนุมัตินี้หมดอายุแล้ว');
+    if (!request) throw new Error('This approval request has expired');
     const approved = decision !== 'deny';
     await invoke('codex_respond', { id: request.id, decision: decision === 'always' ? 'acceptForSession' : approved ? 'accept' : 'decline', answer: answer ?? null });
     this.approvals.delete(key);
@@ -686,7 +686,7 @@ class CodexClient {
     if (thread) this.update({ threads: { ...this.snapshot.threads, [threadId]: { ...thread, name } } });
   };
   archive = async (threadId: string) => {
-    if (this.snapshot.running[threadId]) throw new Error('หยุด session ก่อนนำออกจากรายการ');
+    if (this.snapshot.running[threadId]) throw new Error('Stop the session before removing it from the list');
     await rpc('thread/archive', { threadId });
     const threads = { ...this.snapshot.threads }; delete threads[threadId];
     const messages = { ...this.snapshot.messages }; delete messages[threadId];

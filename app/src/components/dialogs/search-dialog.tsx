@@ -101,7 +101,7 @@ export function SearchDialog({
     >
       <DialogContent className="max-w-xl gap-0 overflow-hidden" showCloseButton={false}>
         <DialogTitle className="sr-only">Search</DialogTitle>
-        <DialogDescription className="sr-only">ค้นหา session และ project</DialogDescription>
+        <DialogDescription className="sr-only">Search sessions and projects</DialogDescription>
         <div className="flex items-center gap-2 border-b px-4 py-3">
           <Search className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           <input
@@ -109,7 +109,7 @@ export function SearchDialog({
             value={query}
             onChange={event => setQuery(event.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="ค้นหา session หรือ project..."
+            placeholder="Search sessions or projects..."
             aria-label="Search sessions and projects"
             role="combobox"
             aria-expanded="true"
@@ -120,7 +120,7 @@ export function SearchDialog({
         </div>
         <div ref={listRef} id="search-results" role="listbox" className="max-h-80 overflow-y-auto p-2">
           {items.length === 0 ? (
-            <p className="px-3 py-6 text-center text-sm text-muted-foreground">ไม่พบผลลัพธ์</p>
+            <p className="px-3 py-6 text-center text-sm text-muted-foreground">No results</p>
           ) : (
             items.map((item, index) => (
               <button
@@ -146,9 +146,9 @@ export function SearchDialog({
           )}
         </div>
         <div className="flex items-center gap-4 border-t px-4 py-2 text-xs text-muted-foreground">
-          <span>↑↓ เลือก</span>
-          <span>Enter เปิด</span>
-          <span>Esc ปิด</span>
+          <span>↑↓ Select</span>
+          <span>Enter Open</span>
+          <span>Esc Close</span>
         </div>
       </DialogContent>
     </Dialog>

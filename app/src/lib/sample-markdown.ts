@@ -2,13 +2,13 @@
 // They did not come from ant.
 const fence = '`'.repeat(3);
 
-export const sampleReply = `นี่เป็นข้อความตัวอย่างสำหรับดูหน้าตาของคำตอบ ยังไม่ได้มาจาก ant จริง
+export const sampleReply = `This is a sample reply for checking how answers look. It does not come from ant.
 
-## สรุปผลเปรียบเทียบ
+## Comparison
 
-ผลการทดสอบ **harness** ทั้งสามตัว (ตัวเลขสมมติ) มี \`p50\` และ \`p95\` ดังนี้:
+Results for all three **harnesses** (made-up numbers), \`p50\` and \`p95\`:
 
-| Harness | p50 (ms) | p95 (ms) | สถานะ |
+| Harness | p50 (ms) | p95 (ms) | Status |
 | :-- | --: | --: | :-: |
 | Alpha | 12 | 30 | ✅ |
 | Beta | 18 | 44 | ✅ |
@@ -22,18 +22,18 @@ ${fence}chart
 ]}
 ${fence}
 
-### ขั้นตอนถัดไป
+### Next steps
 
-1. รัน benchmark ซ้ำ 3 รอบ
-2. เก็บผลลง \`bench/results.csv\`
-3. เทียบ [เอกสารของ Tauri](https://tauri.app/start/)
+1. Run the benchmark 3 more times
+2. Save the results to \`bench/results.csv\`
+3. Compare with [the Tauri docs](https://tauri.app/start/)
 
-รายการตรวจสอบ:
+Checklist:
 
-- [x] ตั้งค่า harness
-- [ ] สรุปรายงาน
+- [x] Set up the harness
+- [ ] Write the report
 
-> หมายเหตุ: ตัวเลขทั้งหมดเป็นข้อมูลตัวอย่าง
+> Note: all numbers are sample data
 
 ${fence}ts
 export async function runBenchmark(name: string): Promise<number> {

@@ -131,7 +131,7 @@ function LessonsBox({ project, running }: { project: Project | null; running: bo
   }, [path, version, running]);
   const rows = [
     ...(files?.project?.items ?? []).map(lesson => ({ lesson, scope: 'project', path: files!.project!.path })),
-    ...(files?.machine?.items ?? []).map(lesson => ({ lesson, scope: 'เครื่องนี้', path: files!.machine!.path })),
+    ...(files?.machine?.items ?? []).map(lesson => ({ lesson, scope: 'This computer', path: files!.machine!.path })),
   ];
   return (
     <Section title={`Lessons${rows.length ? ` · ${rows.length}` : ''}`}>
@@ -230,7 +230,7 @@ function SkillsBox({ project }: { project: Project | null }) {
         <SaveSkillDialog
           draft={{ name: '', description: '', body: '' }}
           title="Add skill"
-          subtitle="เขียนชื่อ คำอธิบาย และขั้นตอนของ skill แล้วเลือกว่าจะเก็บไว้ใน project นี้หรือใช้ได้ทุก project"
+          subtitle="Write the name, description and steps of the skill, then choose whether it belongs to this project or to all projects"
           projectName={project.name}
           projectPath={project.path || null}
           onClose={() => {
@@ -242,7 +242,7 @@ function SkillsBox({ project }: { project: Project | null }) {
       {editing && (
         <EditTextDialog
           title={`/${editing.name}`}
-          description={editing.editable ? editing.path : `${editing.path} · อ่านอย่างเดียว`}
+          description={editing.editable ? editing.path : `${editing.path} · read-only`}
           initial={editing.content}
           readOnly={!editing.editable}
           rows={18}
@@ -333,7 +333,7 @@ export function SessionOverview({
             {project.path && <span className="text-muted-foreground"> · {project.path}</span>}
           </Row>
         ) : (
-          <p className="text-sm text-muted-foreground">ยังไม่ได้เลือก project</p>
+          <p className="text-sm text-muted-foreground">No project selected</p>
         )}
       </Section>
 
@@ -351,7 +351,7 @@ export function SessionOverview({
       <LessonsBox project={project} running={chatRunning} />
 
       <Section title="Background tasks">
-        {runs.length === 0 && <p className="text-sm text-muted-foreground">ยังไม่มีงานที่รัน</p>}
+        {runs.length === 0 && <p className="text-sm text-muted-foreground">No tasks have run yet</p>}
         {running.map(run => (
           <Row key={run.id} icon={TerminalIcon} trailing={<TaskState state={run.state} />}>
             {run.title}

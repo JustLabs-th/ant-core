@@ -182,7 +182,7 @@ export function ChatView({
         >
           <span className="min-w-0 flex-1 break-words">{connection.error}</span>
           <button type="button" onClick={connection.onReconnect} className="shrink-0 underline">
-            เชื่อมต่อใหม่
+            Reconnect
           </button>
           <button type="button" aria-label="Dismiss error" onClick={connection.onDismiss}>
             ×
@@ -324,7 +324,7 @@ export function ChatView({
             ))}
             {loading && (
               <p role="status" className="text-xs text-muted-foreground">
-                กำลังโหลด session…
+                Loading session…
               </p>
             )}
             {/* The turn has started but nothing of it is on screen yet. */}
@@ -341,7 +341,7 @@ export function ChatView({
           <ConfirmationQueue items={pendingConfirmations} onResolve={onResolveConfirmation} />
           <PromptInput
             onSend={onSend}
-            placeholder="พิมพ์ข้อความถึง ant..."
+            placeholder="Message ant..."
             controls={controls}
             draft={draft}
             disabled={connection ? connection.status !== 'ready' || loading : false}
@@ -356,7 +356,7 @@ export function ChatView({
             {connection?.label || 'UI preview'}
             {connection?.status === 'error' && (
               <button type="button" onClick={connection.onReconnect} className="underline">
-                เชื่อมต่อใหม่
+                Reconnect
               </button>
             )}
           </p>

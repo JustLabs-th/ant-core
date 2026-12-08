@@ -40,13 +40,13 @@ export function RenameDialog({ kind, initialName, onSubmit, onClose }: RenameDia
       <DialogContent>
         <form onSubmit={submit} className="flex flex-col gap-4">
           <DialogHeader>
-            <DialogTitle>เปลี่ยนชื่อ {kind}</DialogTitle>
-            <DialogDescription>ตั้งชื่อใหม่ให้ {kind} นี้</DialogDescription>
+            <DialogTitle>Rename {kind}</DialogTitle>
+            <DialogDescription>Enter a new name for this {kind}.</DialogDescription>
           </DialogHeader>
           <div className="px-4">
             <Input
               autoFocus
-              aria-label={`ชื่อ ${kind}`}
+              aria-label={`${kind} name`}
               value={name}
               onChange={event => setName(event.target.value)}
               onFocus={event => event.currentTarget.select()}
@@ -54,10 +54,10 @@ export function RenameDialog({ kind, initialName, onSubmit, onClose }: RenameDia
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
-              ยกเลิก
+              Cancel
             </Button>
             <Button type="submit" disabled={!trimmed}>
-              บันทึก
+              Save
             </Button>
           </DialogFooter>
         </form>
