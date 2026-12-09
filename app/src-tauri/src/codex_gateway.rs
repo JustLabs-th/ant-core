@@ -20,6 +20,12 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
 
 pub const PROVIDER: &str = "ant-queen";
+
+/// How long a streamed answer may go without a byte. A model can think, or read a long prompt, for minutes before
+/// it says anything. Codex owns this limit (`stream_idle_timeout_ms`) and gives up first; the bridge waits a little
+/// longer, so it never cuts a stream Codex is still waiting for. Ten minutes is ant-queen's default request
+/// timeout, which no answer outlasts.
+const STREAM_IDLE: Duration = Duration::from_secs(600);
 pub const LOCAL_KEY: &str = "ANT_CODEX_BRIDGE_KEY";
 
 /// Headers a request carries to queen besides the bridge's own authorization: the body's type, and what the MCP
@@ -80,15 +86,16 @@ impl CompanyGateway {
             key: format!("Bearer {key}"),
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
-                .read_timeout(Duration::from_secs(120))
+                .read_timeout(STREAM_IDLE + Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|error| error.to_string())?,
         });
         let router = Router::new()
             .route("/v1/models", get(models))
+            // Codex compacts a long conversation with an ordinary /responses request for this provider (tried with
+            // Codex 0.175: no /responses/compact call), so there is no compaction route to offer.
             .route("/v1/responses", post(responses))
-            .route("/v1/responses/compact", post(compact))
             // The company's connectors, as ant-queen offers them to this person (MCP streamable HTTP).
             .route("/v1/mcp", any(mcp))
             .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
@@ -118,6 +125,7 @@ impl CompanyGateway {
             (provider("env_key"), json!(LOCAL_KEY)),
             (provider("wire_api"), json!("responses")),
             (provider("supports_websockets"), json!(false)),
+            (provider("stream_idle_timeout_ms"), json!(STREAM_IDLE.as_millis())),
             (connectors("url"), json!(format!("{}/mcp", self.url))),
             (connectors("bearer_token_env_var"), json!(LOCAL_KEY)),
         ]
@@ -130,10 +138,6 @@ async fn models(State(state): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
 
 async fn responses(State(state): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -> Response {
     state.forward(Method::POST, &headers, "responses", body).await
-}
-
-async fn compact(State(state): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -> Response {
-    state.forward(Method::POST, &headers, "responses/compact", body).await
 }
 
 async fn mcp(State(state): State<Arc<Gateway>>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
@@ -320,6 +324,8 @@ mod tests {
         let set = |key: &str| config.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         assert_eq!(set("mcp_servers.ant-queen.url"), Some(json!(mcp)));
         assert_eq!(set("mcp_servers.ant-queen.bearer_token_env_var"), Some(json!(LOCAL_KEY)));
+        // Codex, not the bridge, decides when a silent stream has gone on too long.
+        assert_eq!(set("model_providers.ant-queen.stream_idle_timeout_ms"), Some(json!(600_000)));
         company::sign_out_remote(home.path()).await;
         assert_eq!(
             ask("fixture-model").send().await.unwrap().status(),

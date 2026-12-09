@@ -1,9 +1,10 @@
 //! What the company's settings (`/v1/client-config`) mean for a Codex session. Codex enforces its own sandbox and
 //! approvals, so the settings it can express become config overrides given at launch: the sandbox, whether a
-//! command may ask to leave it, the extra folders, no network for commands, and the company's instructions.
-//! Settings Codex has no policy for (deny rules, tool limits, the AppContainer sandbox, asking before every
-//! command) are not applied. This reads values only: no process, no window.
+//! command may ask to leave it, the extra folders, no network for commands, the company's instructions, and the tool
+//! set as far as Codex can hold it (`codex_rules`: no commands, or commands refused by their first words). What Codex
+//! has no policy for is listed in [`CodexPolicy::unapplied`]. This reads values only: no process, no window.
 
+use crate::codex_rules::{company_tools, rules_file};
 use crate::company::ClientConfig;
 use serde_json::{Value, json};
 
@@ -14,6 +15,10 @@ pub struct CodexPolicy {
     pub overrides: Vec<(String, Value)>,
     /// The company's instructions to the model, placed before a project's own.
     pub instructions: String,
+    /// Codex's rules file for the commands the company forbids (`rules/ant-company.rules` in Codex's home).
+    pub rules: String,
+    /// The company's settings Codex cannot apply, to report.
+    pub unapplied: Vec<String>,
     /// Codex's sandbox mode and approval policy, given to each thread as well as at launch (see [`Self::apply`]).
     sandbox: &'static str,
     approval: &'static str,
@@ -21,7 +26,9 @@ pub struct CodexPolicy {
 
 impl CodexPolicy {
     pub fn from_company(company: &ClientConfig) -> Self {
-        let (sandbox, approval) = sandbox_and_approval(company);
+        let tools = company_tools(&company.tools, &company.deny_rules);
+        // Without a tool set the agent may read and talk, nothing more.
+        let (sandbox, approval) = if tools.any { sandbox_and_approval(company) } else { ("read-only", "never") };
         let mut overrides = vec![
             ("sandbox_mode".to_owned(), json!(sandbox)),
             ("approval_policy".to_owned(), json!(approval)),
@@ -34,11 +41,16 @@ impl CodexPolicy {
             ("sandbox_workspace_write.network_access".to_owned(), json!(false)),
             ("web_search".to_owned(), json!("disabled")),
         ];
+        if !tools.any || !tools.shell {
+            // Both of Codex's ways to run a command.
+            overrides.push(("features.shell_tool".to_owned(), json!(false)));
+            overrides.push(("features.unified_exec".to_owned(), json!(false)));
+        }
         let instructions = company.instructions.trim().to_owned();
         if !instructions.is_empty() {
             overrides.push(("developer_instructions".to_owned(), json!(company_instructions(&instructions))));
         }
-        Self { overrides, instructions, sandbox, approval }
+        Self { overrides, instructions, rules: rules_file(&tools.forbidden), unapplied: tools.unapplied, sandbox, approval }
     }
 
     /// Puts the company's settings on a request that opens a thread. Codex does not take the launch-time approval
@@ -131,12 +143,33 @@ mod tests {
 
     #[test]
     fn settings_codex_has_no_policy_for_start_a_session_anyway() {
-        // As queen sends them: the settings are read past, not refused.
+        // As queen sends them: what Codex can hold is applied, the rest reported, nothing refused.
         let c: ClientConfig = serde_json::from_value(json!({
             "deny_rules": ["shell(git push:*)"], "sandbox": "appcontainer", "tools": {"deny": ["fetch"]}
         }))
         .unwrap();
+        let p = CodexPolicy::from_company(&c);
         assert_eq!(mode_of(&c), ("workspace-write".into(), "never".into()));
+        assert!(p.rules.contains(r#"pattern = ["git","push"], decision = "forbidden""#), "{}", p.rules);
+        assert_eq!(p.unapplied, ["deny fetch"]);
+    }
+
+    #[test]
+    fn a_tool_set_without_commands_takes_both_command_tools_away() {
+        let c: ClientConfig = serde_json::from_value(json!({"tools": {"deny": ["shell"]}})).unwrap();
+        let p = CodexPolicy::from_company(&c);
+        assert_eq!((setting(&p, "features.shell_tool"), setting(&p, "features.unified_exec")), (&json!(false), &json!(false)));
+        assert_eq!(mode_of(&c), ("workspace-write".into(), "never".into()), "edits still allowed");
+        let open = CodexPolicy::from_company(&ClientConfig::default());
+        assert!(open.overrides.iter().all(|(k, _)| !k.starts_with("features.")), "commands stay when nothing denies them");
+    }
+
+    #[test]
+    fn no_tool_set_means_read_only_and_no_commands() {
+        let c: ClientConfig = serde_json::from_value(json!({"tools": {"deny": ["*"]}, "sandbox_outside": "ask"})).unwrap();
+        let p = CodexPolicy::from_company(&c);
+        assert_eq!(mode_of(&c), ("read-only".into(), "never".into()));
+        assert_eq!(setting(&p, "features.shell_tool"), &json!(false));
     }
 
     #[test]
