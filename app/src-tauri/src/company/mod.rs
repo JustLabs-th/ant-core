@@ -13,7 +13,7 @@ mod workers;
 use std::sync::Mutex;
 
 pub use account::{cancel_sign_in, current, finish_sign_in, refresh_status, sign_out_remote, start_sign_in, status};
-pub use catalog::{ClientConfig, ClientTools, ModelInfo, client_config, model_info, models, refresh_models};
+pub use catalog::{ClientConfig, ClientTools, ModelInfo, model_info, models, refresh_catalog};
 pub use connectors::{MCP_SERVER, connectors, disconnect_connector};
 pub use settings::{Config, Defaults, discover, set_defaults};
 pub use token::{OsTokenStore, access_token, use_token_store};

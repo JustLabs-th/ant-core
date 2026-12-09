@@ -361,7 +361,7 @@ export function App() {
             <div className="flex min-h-0 min-w-0 flex-1">
               <main className="flex min-h-0 min-w-0 flex-1 flex-col" aria-labelledby="page-title">
                 {connectorsPage ? (
-                  <ConnectorsPage engineReady={engine.status === 'ready'} />
+                  <ConnectorsPage engineReady={engine.status === 'ready'} cwd={activeProject?.path || undefined} />
                 ) : schedulesPage ? (
                   <SchedulesPage projects={projects} defaultCwd={activeProject?.path} />
                 ) : workersPage ? (
@@ -458,6 +458,7 @@ export function App() {
           engineVersion={engineVersion}
           onEngineChanged={() => void codex.restart().catch(codex.report)}
           projectPath={activeProject?.path || undefined}
+          project={activeProject}
           onDraft={text => {
             setDraft({ text, key: Date.now() });
             setSettingsOpen(false);

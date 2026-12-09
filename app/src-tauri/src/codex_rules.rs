@@ -24,9 +24,11 @@ pub fn company_tools(tools: &ClientTools, deny_rules: &[String]) -> CompanyTools
     let mut out = CompanyTools { any: true, shell: true, ..CompanyTools::default() };
     for entry in tools.deny.iter().chain(deny_rules).map(|e| e.trim()).filter(|e| !e.is_empty()) {
         match entry {
-            "*" => out.any = false,
+            "*" => {
+                out.any = false;
+                out.unapplied.push("deny all tools".into());
+            }
             "shell" => out.shell = false,
-            _ if entry.starts_with("mcp(") || entry.starts_with("mcp__") => {}
             _ => match shell_pattern(entry).map(command_prefix) {
                 Some(Some(words)) if !out.forbidden.contains(&words) => out.forbidden.push(words),
                 Some(Some(_)) => {}
@@ -108,7 +110,7 @@ mod tests {
         assert!(!none.any);
         // Connector rules are ant-queen's to enforce; they are neither applied here nor reported.
         let mcp = company_tools(&tools(&[], &["mcp(gitea)", "mcp__ant-queen__x"]), &["mcp(rag)".into()]);
-        assert_eq!(mcp, CompanyTools { any: true, shell: true, ..CompanyTools::default() });
+        assert_eq!(mcp.unapplied, ["deny mcp(gitea)", "deny mcp__ant-queen__x", "deny mcp(rag)"]);
     }
 
     #[test]

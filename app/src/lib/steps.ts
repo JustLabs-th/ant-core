@@ -16,6 +16,10 @@ export interface StepItem {
   changes?: { path: string; diff: string }[];
   server?: string;
   tool?: string;
+  kind?: string;
+  agentPath?: string;
+  agentThreadId?: string;
+  model?: string | null;
   error?: { message: string };
   action?: { type: string; url?: string; query?: string; queries?: string[] };
 }
@@ -72,6 +76,21 @@ export function toStep(item: StepItem, turnActive: boolean): (WorkStep & { live:
     case 'webSearch': {
       const what = item.action?.url || item.action?.query || item.action?.queries?.join(', ') || 'the web';
       return { ...base, kind: 'web', label: `Looked up ${short(what)}`, live: `Looking up ${short(what)}`, detail: error };
+    }
+    case 'subAgentActivity': {
+      const agent = item.agentPath || item.agentThreadId || 'subagent';
+      const labels: Record<string, string> = {
+        started: 'Started',
+        interacted: 'Contacted',
+        interrupted: 'Interrupted',
+        completed: 'Completed',
+      };
+      const label = labels[item.kind || ''] || 'Subagent activity';
+      return { ...base, status: item.kind === 'interrupted' ? 'stopped' : 'done', kind: 'agent', label: `${label} · ${agent}`, live: label, detail: item.model || undefined };
+    }
+    case 'collabAgentToolCall': {
+      const action = item.tool || 'agent tool';
+      return { ...base, kind: 'agent', label: `Subagent · ${action}`, live: `Subagent · ${action}`, detail: error };
     }
     case 'dynamicToolCall': {
       let text = (item.tool || '').trim();

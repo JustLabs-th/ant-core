@@ -1,5 +1,8 @@
 import { useState, type ReactNode } from 'react';
-import { Building2, GraduationCap, Info, Monitor, Moon, Palette, Search, Sun, type LucideIcon } from 'lucide-react';
+import { Building2, Cpu, GraduationCap, Info, Monitor, Moon, Palette, Search, SparklesIcon, Sun, type LucideIcon } from 'lucide-react';
+import { CodexFeaturesSettings } from '@/components/dialogs/codex-features-settings';
+import { SkillsSettings } from '@/components/dialogs/skills-settings';
+import type { Project } from '@/components/dialogs/new-project-dialog';
 import { LearningSettingsPanel } from '@/components/dialogs/learning-settings';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
@@ -20,6 +23,7 @@ interface SettingsDialogProps {
   onEngineChanged?: () => void;
   /** The open project, for its lessons and suggested skills. */
   projectPath?: string;
+  project?: Project | null;
   /** Puts text in the chat input (and closes Settings). */
   onDraft?: (text: string) => void;
 }
@@ -68,7 +72,7 @@ interface Section {
   render: (
     props: Pick<
       SettingsDialogProps,
-      'theme' | 'onSetTheme' | 'engineVersion' | 'onEngineChanged' | 'projectPath' | 'onDraft'
+      'theme' | 'onSetTheme' | 'engineVersion' | 'onEngineChanged' | 'projectPath' | 'project' | 'onDraft'
     >,
   ) => ReactNode;
 }
@@ -77,6 +81,8 @@ interface Section {
 const accountSection: Section = { id: 'account', label: 'Account', icon: Building2, render: () => <CompanyAccountPanel /> };
 
 const otherSections: Section[] = [
+  { id: 'codex-features', label: 'Ant Feature', icon: Cpu, render: () => <CodexFeaturesSettings /> },
+  { id: 'skills', label: 'Skills', icon: SparklesIcon, render: ({ project }) => <SkillsSettings key={project?.path} project={project} /> },
   {
     id: 'learning',
     label: 'Learning',
@@ -140,6 +146,7 @@ export function SettingsDialog({
   engineVersion,
   onEngineChanged,
   projectPath,
+  project,
   onDraft,
 }: SettingsDialogProps) {
   const [query, setQuery] = useState('');
@@ -192,7 +199,7 @@ export function SettingsDialog({
           </nav>
           <ScrollArea className="min-w-0 flex-1" viewportProps={{ className: 'p-6' }}>
             <h2 className="mb-2 text-base font-semibold">{active.label}</h2>
-            {active.render({ theme, onSetTheme, engineVersion, onEngineChanged, projectPath, onDraft })}
+            {active.render({ theme, onSetTheme, engineVersion, onEngineChanged, projectPath, project, onDraft })}
           </ScrollArea>
         </div>
       </DialogContent>
