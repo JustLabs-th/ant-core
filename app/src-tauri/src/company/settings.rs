@@ -69,16 +69,27 @@ pub struct Broker {
     pub revoke: Option<String>,
 }
 
-/// Reads the broker endpoints from ant-queen's discovery document. They must be plain HTTPS on the gateway's own
-/// host, so a discovery document cannot send the sign-in elsewhere.
-fn read_broker(body: &Value, gateway: &str) -> Option<Broker> {
-    let host = url::Url::parse(gateway).ok()?.host_str()?.to_owned();
-    let get = |key: &str| {
-        let u = body.get(key).and_then(Value::as_str)?;
-        let parsed = url::Url::parse(u).ok()?;
-        (plain_url("sign-in", u).is_ok() && parsed.host_str() == Some(host.as_str())).then(|| u.to_owned())
+/// Reads the broker endpoints from ant-queen's discovery document: `None` when it publishes none (an older queen,
+/// signed in to through the identity provider). Published endpoints must be plain HTTPS on the gateway's own host,
+/// so a discovery document cannot send the sign-in elsewhere; ones that are not are an error, not a reason to
+/// fall back to the identity provider, which would skip ant-queen's own sign-in rules without anyone noticing.
+fn read_broker(body: &Value, gateway: &str) -> Result<Option<Broker>, String> {
+    let named = |key: &str| body.get(key).and_then(Value::as_str).filter(|u| !u.is_empty());
+    let (Some(device), Some(token)) = (named("device_authorization_endpoint"), named("token_endpoint")) else {
+        return Ok(None);
     };
-    Some(Broker { device: get("device_authorization_endpoint")?, token: get("token_endpoint")?, revoke: get("revocation_endpoint") })
+    let host = url::Url::parse(gateway).ok().and_then(|u| u.host_str().map(str::to_owned)).ok_or("the gateway URL has no host")?;
+    let check = |u: &str| -> Result<String, String> {
+        let elsewhere = url::Url::parse(u).ok().and_then(|p| p.host_str().map(str::to_owned)).unwrap_or_default();
+        if plain_url("sign-in", u).is_err() || elsewhere != host {
+            return Err(format!(
+                "ant-queen names its sign-in at {u}, but this app reaches ant-queen at {host}. Ask the ant-queen administrator to set public_url to https://{host}."
+            ));
+        }
+        Ok(u.to_owned())
+    };
+    let revoke = named("revocation_endpoint").map(check).transpose()?;
+    Ok(Some(Broker { device: check(device)?, token: check(token)?, revoke }))
 }
 
 /// HTTPS without credentials or a query; plain HTTP only to this machine (development).
@@ -183,7 +194,7 @@ pub async fn discover() -> Result<(), String> {
     let issuer = body.get("issuer").and_then(Value::as_str).ok_or("ant-queen's sign-in settings have no issuer")?.trim_end_matches('/').to_owned();
     plain_url("sign-in", &issuer)?;
     let client_id = body.get("client_id").and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or("ant-code").to_owned();
-    let broker = read_broker(&body, gateway);
+    let broker = read_broker(&body, gateway)?;
     *lock(&FOUND) = Some(Found { issuer, client_id, broker, checked: Instant::now() });
     Ok(())
 }
@@ -255,19 +266,23 @@ mod tests {
             "token_endpoint": "https://queen.example/auth/token",
             "revocation_endpoint": "https://queen.example/auth/revoke",
         });
-        let b = read_broker(&ok, "https://queen.example/v1").expect("endpoints on the gateway's host");
+        let b = read_broker(&ok, "https://queen.example/v1").unwrap().expect("endpoints on the gateway's host");
         assert_eq!(b.token, "https://queen.example/auth/token");
         assert_eq!(b.revoke.as_deref(), Some("https://queen.example/auth/revoke"));
-        // Both the device and token endpoints are needed.
-        assert!(read_broker(&json!({"token_endpoint": "https://queen.example/auth/token"}), "https://queen.example/v1").is_none());
-        // Another host, or plain HTTP to a remote host, is ignored, so discovery cannot redirect the sign-in.
+        // Without both the device and token endpoints there is no broker: an older queen, signed in to elsewhere.
+        assert_eq!(read_broker(&json!({"token_endpoint": "https://queen.example/auth/token"}), "https://queen.example/v1"), Ok(None));
+        assert_eq!(read_broker(&json!({"issuer": "https://sso.example"}), "https://queen.example/v1"), Ok(None));
+        // Another host, or plain HTTP to a remote host, is refused, never followed nor silently skipped.
         let other = json!({"device_authorization_endpoint": "https://evil.example/d", "token_endpoint": "https://evil.example/t"});
-        assert!(read_broker(&other, "https://queen.example/v1").is_none());
+        let said = read_broker(&other, "https://queen.example/v1").unwrap_err();
+        assert!(said.contains("evil.example") && said.contains("public_url to https://queen.example"), "{said}");
         let plain = json!({"device_authorization_endpoint": "http://queen.example/d", "token_endpoint": "http://queen.example/t"});
-        assert!(read_broker(&plain, "https://queen.example/v1").is_none());
+        assert!(read_broker(&plain, "https://queen.example/v1").is_err());
+        let wrong_revoke = json!({"device_authorization_endpoint": "https://queen.example/d", "token_endpoint": "https://queen.example/t", "revocation_endpoint": "https://evil.example/r"});
+        assert!(read_broker(&wrong_revoke, "https://queen.example/v1").is_err());
         // An unpublished revocation endpoint is fine.
         let no_revoke = json!({"device_authorization_endpoint": "https://queen.example/d", "token_endpoint": "https://queen.example/t"});
-        assert!(read_broker(&no_revoke, "https://queen.example/v1").is_some_and(|b| b.revoke.is_none()));
+        assert!(read_broker(&no_revoke, "https://queen.example/v1").unwrap().is_some_and(|b| b.revoke.is_none()));
     }
 
     #[test]
