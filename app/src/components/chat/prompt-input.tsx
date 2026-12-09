@@ -32,7 +32,7 @@ const KIND: Record<SlashCommand['kind'], string> = { app: 'app', command: 'comma
 
 export function PromptInput({
   onSend,
-  placeholder = 'พิมพ์ข้อความ...',
+  placeholder = 'Type a message...',
   disabled = false,
   controls,
   draft,

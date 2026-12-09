@@ -83,8 +83,8 @@ function UpdateNotice() {
 
 function connectionLabel(status: string) {
   if (status === 'ready') return 'Codex connected';
-  if (status === 'connecting') return 'กำลังเชื่อมต่อ Codex…';
-  if (status === 'browser') return 'เปิด Ant Code เพื่อเชื่อมต่อ Codex';
+  if (status === 'connecting') return 'Connecting to Codex…';
+  if (status === 'browser') return 'Open Ant Code to connect to Codex';
   return 'Codex disconnected';
 }
 
@@ -295,6 +295,8 @@ export function App() {
   };
   const [leftWidth, setLeftWidth, leftInitial] = usePanelWidth('ant.width.left.v1', 256, 200, 480);
   const [rightWidth, setRightWidth, rightInitial] = usePanelWidth('ant.width.right.v1', 320, 260, 640);
+  // The side panel only describes a project, so with none open it stays hidden; the user's choice is kept for later.
+  const rightPanelShown = activeProject !== null && panels.rightPanelOpen;
 
   return (
     <TooltipProvider>
@@ -312,9 +314,9 @@ export function App() {
           onOpenSearch={() => setSearchOpen(true)}
           terminalOpen={panels.terminalOpen}
           onToggleTerminal={panels.toggleTerminal}
-          rightPanelOpen={panels.rightPanelOpen}
-          onToggleRightPanel={panels.toggleRightPanel}
-          onOpenPreview={panels.openPreview}
+          rightPanelOpen={rightPanelShown}
+          onToggleRightPanel={activeProject ? panels.toggleRightPanel : null}
+          onOpenPreview={activeProject ? panels.openPreview : null}
           projectPath={activeProject?.path || null}
           onDeleteProject={activeProject ? () => setPendingDelete({ kind: 'project', project: activeProject }) : null}
           onRenameProject={activeProject ? () => setPendingRename({ kind: 'project', project: activeProject }) : null}
@@ -350,7 +352,7 @@ export function App() {
               <div role="alert" className="border-b px-5 py-3 text-sm text-destructive">
                 {engine.error}
                 <button className="ml-3 underline" onClick={reconnect}>
-                  เชื่อมต่อใหม่
+                  Reconnect
                 </button>
               </div>
             )}
@@ -365,7 +367,7 @@ export function App() {
                     title={activeSession?.title ?? activeProject.name}
                     subtitle={activeSession ? undefined : activeProject.path || undefined}
                     detail={
-                      activeSession ? `session ใน project ${activeProject.name}` : activeProject.prompt || undefined
+                      activeSession ? `Session in project ${activeProject.name}` : activeProject.prompt || undefined
                     }
                     messages={activeSession ? (messages[activeSession.id] ?? []) : []}
                     onSend={sendMessage}
@@ -401,10 +403,10 @@ export function App() {
                   <NoProject onCreate={() => setNewProjectOpen(true)} />
                 )}
               </main>
-              {!sidePage && panels.rightPanelOpen && (
+              {!sidePage && rightPanelShown && (
                 <ResizeHandle width={rightWidth} onResize={setRightWidth} initial={rightInitial} edge="left" label="Resize side panel" />
               )}
-              {!sidePage && panels.rightPanelOpen && (
+              {!sidePage && rightPanelShown && (
                 <RightPanel
                   width={rightWidth}
                   preview={panels.previewOpen}

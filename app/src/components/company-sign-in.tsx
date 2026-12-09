@@ -32,22 +32,22 @@ export function CompanyGate({ children }: { children: ReactNode }) {
         </div>
         <div className="space-y-1.5">
           <h1 className="text-xl font-semibold">Ant Code</h1>
-          <p className="text-sm text-muted-foreground">เข้าสู่ระบบด้วยบัญชีบริษัทเพื่อเริ่มใช้งาน</p>
+          <p className="text-sm text-muted-foreground">Sign in with your company account to get started.</p>
         </div>
         {status.configError ? (
           <p className="text-sm text-destructive">{status.configError}</p>
         ) : (
           <Button className="w-full" onClick={() => void companySignIn()} disabled={signingIn}>
             {signingIn && <Loader2 className="animate-spin" aria-hidden="true" />}
-            {signingIn ? 'รอเข้าสู่ระบบในเบราว์เซอร์…' : 'Sign in with company SSO'}
+            {signingIn ? 'Waiting for sign-in in the browser…' : 'Sign in with company SSO'}
           </Button>
         )}
         {device && (
           <div className="w-full space-y-2 rounded-lg border p-4">
-            <p className="text-xs text-muted-foreground">ยืนยันรหัสนี้ในหน้าเข้าสู่ระบบที่เปิดในเบราว์เซอร์</p>
+            <p className="text-xs text-muted-foreground">Confirm this code on the sign-in page that opened in your browser.</p>
             <p className="font-mono text-2xl font-semibold tracking-widest">{device.userCode}</p>
             <p className="text-xs text-muted-foreground">
-              ถ้าเบราว์เซอร์ไม่เปิด ไปที่ <span className="select-all font-mono">{device.verificationUri}</span>
+              If the browser did not open, go to <span className="select-all font-mono">{device.verificationUri}</span>
             </p>
           </div>
         )}
@@ -103,7 +103,7 @@ export function CompanyAccountPanel() {
       {status.notice && (
         <p className="whitespace-pre-line rounded-lg border px-4 py-3 text-sm text-muted-foreground">{status.notice}</p>
       )}
-      <p className="text-xs text-muted-foreground">Agent จะรู้ข้อมูลด้านบนว่ากำลังทำงานให้ใคร ส่วน token ของการเข้าสู่ระบบเก็บไว้ใน credential store ของ Windows และไม่ส่งให้ agent</p>
+      <p className="text-xs text-muted-foreground">The agent sees the details above so it knows who it works for. The sign-in token stays in the Windows credential store and is never given to the agent.</p>
       <Button variant="outline" onClick={() => void companySignOut()}>
         <LogOut aria-hidden="true" />
         Sign out

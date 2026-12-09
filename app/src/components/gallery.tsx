@@ -116,7 +116,7 @@ export function Gallery() {
               <p className="text-[10px] tracking-[.25em] text-muted-foreground">ANT CODE</p>
               <h1 className="text-2xl font-medium tracking-tight">Component gallery</h1>
               <p className="mt-1 text-sm text-muted-foreground">
-                ทุก component ที่ใช้ในแอป พร้อมทุกสถานะ (ข้อมูลทั้งหมดเป็นตัวอย่าง)
+                Every component in the app, in every state (all data is sample data)
               </p>
             </div>
             <Button variant="outline" size="sm" onClick={() => theme.choose(theme.mode === 'dark' ? 'light' : 'dark')}>
@@ -124,10 +124,10 @@ export function Gallery() {
             </Button>
           </header>
 
-          <Group title="Prompt input + Model selector" note="Enter ส่ง, Shift+Enter ขึ้นบรรทัดใหม่, ปุ่ม + แนบไฟล์">
+          <Group title="Prompt input + Model selector" note="Enter sends, Shift+Enter adds a line, + attaches files">
             <PromptInput
               onSend={() => undefined}
-              placeholder="พิมพ์ข้อความถึง ant..."
+              placeholder="Message ant..."
               controls={
                 <ModelSelector
                   modelId={modelId}
@@ -142,15 +142,15 @@ export function Gallery() {
             />
           </Group>
 
-          <Group title="Markdown reply" note="หัวข้อ ตัวหนา ตาราง รายการ code block (มีปุ่มคัดลอก) และกราฟ">
+          <Group title="Markdown reply" note="Headings, bold, tables, lists, code blocks (with a copy button) and charts">
             <Markdown>{sampleReply}</Markdown>
           </Group>
 
-          <Group title="Charts" note="บล็อก ```chart ที่เป็น JSON: bar, line, area, pie">
+          <Group title="Charts" note="```chart blocks in JSON: bar, line, area, pie">
             <Markdown>{sampleCharts}</Markdown>
           </Group>
 
-          <Group title="Reasoning" note="Thinking เปิดอัตโนมัติระหว่างคิด พอเสร็จแสดง Thought พร้อมเวลา">
+          <Group title="Reasoning" note="Thinking opens while the model thinks; when done it shows Thought with the time taken">
             <State label="Thinking (running)">
               <Reasoning reasoning={{ running: true, text: 'Comparing the two harnesses on start-up time first…' }} />
             </State>
@@ -164,7 +164,7 @@ export function Gallery() {
             </State>
           </Group>
 
-          <Group title="Plan" note="หัวแผนบอกความคืบหน้า ขั้นตอนมีสถานะ เสร็จ / กำลังทำ / รอทำ">
+          <Group title="Plan" note="The header shows progress; each step is done / in progress / pending">
             <State label="In progress">
               <Plan
                 plan={{
@@ -190,7 +190,7 @@ export function Gallery() {
             </State>
           </Group>
 
-          <Group title="Chain of thought" note="สรุปงานที่ทำ กางดูแต่ละขั้น พร้อมป้ายผลที่พบและ output">
+          <Group title="Chain of thought" note="A summary of the work; expand each step to see its findings and output">
             <State label="Running (open while working)">
               <ChainOfThought
                 steps={[
@@ -223,7 +223,7 @@ export function Gallery() {
             </State>
           </Group>
 
-          <Group title="สถานะขณะทำงาน, สรุปท้ายรอบ, Context" note="แถบสถานะ + เวลา + โทเค็นขณะ agent ทำงาน สรุปเมื่อจบ และกล่อง Context ในแผงขวา">
+          <Group title="Working status, turn summary, Context" note="Status line with time and tokens while the agent works, the summary when it ends, and the Context box in the side panel">
             <State label="Working (live timer)">
               <ActivityLine
                 activity="Running a command"
@@ -265,7 +265,7 @@ export function Gallery() {
             </State>
           </Group>
 
-          <Group title="Confirmation queue" note="คำขอที่รออยู่ซ้อนกัน แสดงทีละใบเหนือช่องพิมพ์ กดแล้วใบถัดไปขึ้นมา">
+          <Group title="Confirmation queue" note="Waiting requests stack above the input, one at a time; answering one shows the next">
             <State label="3 waiting (interactive)">
               <QueueDemo />
             </State>
@@ -282,7 +282,7 @@ export function Gallery() {
             </State>
           </Group>
 
-          <Group title="Confirmation" note="ขออนุญาตรันคำสั่ง ตอบแล้วเหลือบรรทัดเดียว (ลองกดได้)">
+          <Group title="Confirmation" note="Asks to run a command and shrinks to one line once answered (try it)">
             <State label="Requested (interactive)">
               <Confirmation
                 request={request}
@@ -316,7 +316,7 @@ export function Gallery() {
             </State>
           </Group>
 
-          <Group title="Sandbox run" note="คำสั่งที่รันแล้ว พร้อมแท็บ Code / Console">
+          <Group title="Sandbox run" note="A command that ran, with Code / Console tabs">
             <State label="Completed">
               <SandboxRun
                 run={{
@@ -352,11 +352,11 @@ export function Gallery() {
             </State>
           </Group>
 
-          <Group title="Stack trace" note="frame ของไลบรารีเป็นสีจาง มีปุ่มคัดลอก">
+          <Group title="Stack trace" note="Library frames are dimmed; has a copy button">
             <StackTrace stack={stackSample} defaultOpen />
           </Group>
 
-          <Group title="Sources" note="นับเฉพาะ URL ไม่ซ้ำ">
+          <Group title="Sources" note="Counts unique URLs only">
             <Sources
               sources={[
                 { url: 'https://github.com/openai/codex', title: 'openai/codex on GitHub' },
@@ -366,7 +366,7 @@ export function Gallery() {
             />
           </Group>
 
-          <Group title="Right panel" note="Overview; Preview แทนที่เมื่อเปิด">
+          <Group title="Right panel" note="Overview; Preview takes its place when open">
             <div className="flex h-[28rem] justify-end overflow-hidden rounded-lg border">
               <RightPanel
                 preview={preview}
@@ -381,7 +381,7 @@ export function Gallery() {
             </div>
           </Group>
 
-          <Group title="Scroll area" note="แถบเลื่อนซ่อนไว้ จนกว่าจะเลื่อนหรือชี้ที่แถบ">
+          <Group title="Scroll area" note="The scrollbar stays hidden until you scroll or point at it">
             <ScrollArea className="h-48 rounded-lg border" viewportProps={{ className: 'p-3 text-sm' }}>
               {Array.from({ length: 40 }, (_, index) => (
                 <p key={index}>Line {index + 1}</p>
@@ -395,7 +395,7 @@ export function Gallery() {
             </div>
           </Group>
 
-          <Group title="Dialogs" note="กดเพื่อเปิด">
+          <Group title="Dialogs" note="Click to open">
             <div className="flex flex-wrap gap-2">
               <Button variant="outline" onClick={() => setProjectOpen(true)}>
                 New project
@@ -416,15 +416,15 @@ export function Gallery() {
         {skillOpen && (
           <SaveSkillDialog
             draft={buildSkillDraft('Weekly harness report', [
-              { id: '1', role: 'user', text: 'สรุปผล benchmark ของ harness ทุกตัวให้หน่อย', files: [] },
+              { id: '1', role: 'user', text: 'Summarize the benchmark results for every harness', files: [] },
               {
                 id: '2',
                 role: 'assistant',
-                text: 'ได้ครับ',
+                text: 'Sure.',
                 files: [],
                 runs: [{ id: 'r', title: 'Ran pnpm ui:check', state: 'completed', code: 'pnpm ui:check' }],
               },
-              { id: '3', role: 'user', text: 'แล้วส่งเป็นตารางพร้อมกราฟ', files: [] },
+              { id: '3', role: 'user', text: 'Now as a table with a chart', files: [] },
             ])}
             projectName="harness"
             projectPath="E:\\Projects\\harness"
@@ -436,15 +436,15 @@ export function Gallery() {
         <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
           <AlertDialogContent>
             <AlertDialogHeader>
-              <AlertDialogTitle>ลบ project?</AlertDialogTitle>
+              <AlertDialogTitle>Delete project?</AlertDialogTitle>
               <AlertDialogDescription>
-                ลบ "harness" และ session ทั้งหมดในนั้น การลบนี้ไม่สามารถย้อนกลับได้ (ไม่ลบไฟล์ในโฟลเดอร์)
+                Delete "harness" and all of its sessions. This cannot be undone (files in the folder are kept).
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel>ยกเลิก</AlertDialogCancel>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
               <AlertDialogAction variant="destructive" onClick={() => setDeleteOpen(false)}>
-                ลบ
+                Delete
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>

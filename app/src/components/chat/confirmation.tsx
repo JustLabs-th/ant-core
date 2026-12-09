@@ -30,7 +30,7 @@ interface ConfirmationProps {
   onAlways?: () => void;
   /** Answers a question (`kind: 'question'`); an empty answer skips it. */
   onAnswer?: (answer: string) => void;
-  /** Where this request is in the queue ("1 จาก 3"), shown when several are waiting. */
+  /** Where this request is in the queue ("1 of 3"), shown when several are waiting. */
   position?: string;
   className?: string;
 }

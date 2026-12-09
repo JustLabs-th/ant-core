@@ -32,19 +32,19 @@ export function ConfirmDeleteDialog({ target, onCancel, onConfirm }: ConfirmDele
     >
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>{target?.kind === 'project' ? 'ลบ project?' : 'ลบ session?'}</AlertDialogTitle>
+          <AlertDialogTitle>{target?.kind === 'project' ? 'Delete project?' : 'Delete session?'}</AlertDialogTitle>
           <AlertDialogDescription>
             {target?.kind === 'project'
-              ? `ลบ "${target.project.name}" ออกจาก ant โดยไม่ลบไฟล์หรือประวัติใน ant`
+              ? `Remove "${target.project.name}" from ant. Its files and its history in ant are kept.`
               : target?.kind === 'session'
-                ? `ลบ session "${target.session.title}" ออกจากรายการ โดยเก็บประวัติไว้ใน ant`
+                ? `Remove session "${target.session.title}" from the list. Its history stays in ant.`
                 : ''}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel>ยกเลิก</AlertDialogCancel>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
           <AlertDialogAction variant="destructive" onClick={onConfirm}>
-            ลบ
+            Delete
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

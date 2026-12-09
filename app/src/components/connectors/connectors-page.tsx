@@ -232,7 +232,7 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
               </div>
               <Button variant="outline" size="sm" disabled={!engineReady || busy} onClick={() => void loadEngine(true)}>
                 <RefreshCw aria-hidden="true" />
-                โหลดใหม่
+                Reload
               </Button>
             </div>
           </div>
@@ -261,7 +261,7 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
                         : c.connected
                           ? `Connected as ${c.account || 'you'}`
                           : opened.includes(c.name)
-                            ? 'After allowing access in the browser, press โหลดใหม่ and start a new chat'
+                            ? 'After allowing access in the browser, press Reload and start a new chat'
                             : 'Connect your own account to use its tools'
                     }
                     by="company gateway"
@@ -315,11 +315,11 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
               ))}
             </Section>
             {!engineReady ? (
-              <p className="text-sm text-muted-foreground">เชื่อมต่อ ant ก่อนจึงจะเห็น MCP servers และ connectors</p>
+              <p className="text-sm text-muted-foreground">Connect ant to see MCP servers and connectors.</p>
             ) : (
               yoursServers.length === 0 && (
                 <p className="text-sm text-muted-foreground">
-                  ยังไม่มี MCP server ตั้งค่าได้ในไฟล์ config ของ engine แล้วกด “โหลดใหม่”
+                  No MCP servers yet. Add them in the engine config file, then press Reload.
                 </p>
               )
             )}

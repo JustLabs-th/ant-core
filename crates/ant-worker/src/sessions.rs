@@ -88,6 +88,8 @@ impl Sessions {
     pub async fn handle(self: &Arc<Self>, frame: Frame) {
         match frame.t.as_str() {
             kind::OPEN => self.open(frame).await,
+            // Queen sends its own close without a sequence number.
+            kind::CLOSE if frame.n == 0 => self.close(&frame.s).await,
             kind::REQUEST | kind::ANSWER | kind::CLOSE => self.in_session(frame).await,
             kind::ERROR => {
                 let (code, message) = frame.error_parts();
@@ -99,12 +101,13 @@ impl Sessions {
 
     async fn open(self: &Arc<Self>, frame: Frame) {
         let started = (self.start)().await;
-        let (codex, reply) = match started {
-            Ok((codex, unasked, init)) => {
-                tokio::spawn(relay(Arc::downgrade(self), frame.s.clone(), unasked));
-                (Ok(codex), Ok(json!({"engine": "codex", "server": {"userAgent": init["userAgent"]}})))
-            }
-            Err(error) => (Err(error.clone()), Err(error)),
+        let (codex, reply, unasked) = match started {
+            Ok((codex, unasked, init)) => (
+                Ok(codex),
+                Ok(json!({"engine": "codex", "server": {"userAgent": init["userAgent"]}})),
+                Some(unasked),
+            ),
+            Err(error) => (Err(error.clone()), Err(error), None),
         };
         let session = Session { codex, waiting: HashMap::new(), outbox: Outbox::default(), inbox: Inbox::default() };
         let replaced = self.lock().sessions.insert(frame.s.clone(), session);
@@ -112,6 +115,9 @@ impl Sessions {
             old.stop().await;
         }
         self.say(&frame.s, kind::RESPONSE, &frame.id, answer(reply));
+        if let Some(unasked) = unasked {
+            tokio::spawn(relay(Arc::downgrade(self), frame.s, unasked));
+        }
     }
 
     async fn in_session(self: &Arc<Self>, frame: Frame) {
@@ -147,12 +153,14 @@ impl Sessions {
                     tracing::warn!(session = %frame.s, "answer not accepted: {e}");
                 }
             }
-            _ => {
-                if let Ok(codex) = codex {
-                    codex.stop().await;
-                }
-                self.lock().sessions.remove(&frame.s);
-            }
+            _ => self.close(&frame.s).await,
+        }
+    }
+
+    async fn close(&self, session: &str) {
+        let closed = self.lock().sessions.remove(session);
+        if let Some(Session { codex: Ok(codex), .. }) = closed {
+            codex.stop().await;
         }
     }
 
@@ -161,14 +169,17 @@ impl Sessions {
         let id = frame.body.get("id").cloned().unwrap_or(Value::Null);
         let decision = frame.body.get("decision").and_then(Value::as_str).unwrap_or("decline");
         let text = frame.body.get("answer").and_then(Value::as_str);
-        let (codex, message) = {
+        let (codex, result) = {
             let mut state = self.lock();
             let s = state.sessions.get_mut(&frame.s).ok_or("no such session")?;
-            let message = s.waiting.remove(&id.to_string()).ok_or("Codex is not waiting on that request")?;
-            (s.codex.clone()?, message)
+            let key = id.to_string();
+            let message = s.waiting.get(&key).ok_or("Codex is not waiting on that request")?;
+            let kind = message["method"].as_str().and_then(requests::Kind::of).ok_or("not a request a person answers")?;
+            let result = requests::reply(kind, message, decision, text)?;
+            let codex = s.codex.clone()?;
+            s.waiting.remove(&key);
+            (codex, result)
         };
-        let kind = message["method"].as_str().and_then(requests::Kind::of).ok_or("not a request a person answers")?;
-        let result = requests::reply(kind, &message, decision, text)?;
         codex.write(&json!({"id": id, "result": result})).await
     }
 
@@ -354,14 +365,19 @@ mod tests {
         let question = seen.iter().find(|f| f.t == kind::QUESTION).unwrap();
         assert_eq!((question.body["id"].clone(), question.body["params"]["command"].clone()), (json!(50), json!("ls")));
 
+        let mut invalid = Frame::in_session(kind::ANSWER, "ses_1", "", json!({"id": 50, "decision": "invalid"}));
+        invalid.n = 2;
+        sessions.handle(invalid).await;
+        assert!(rx.try_recv().is_err());
+
         let mut answer = Frame::in_session(kind::ANSWER, "ses_1", "", json!({"id": 50, "decision": "accept"}));
-        answer.n = 2;
+        answer.n = 3;
         sessions.handle(answer.clone()).await;
         let answered = next(&mut rx).await;
         assert_eq!(answered.body["method"], "answered");
         assert_eq!(answered.body["params"], json!({"id": 50, "result": {"decision": "accept"}}));
 
-        answer.n = 3;
+        answer.n = 4;
         sessions.handle(answer).await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(rx.try_recv().is_err(), "an answered request was answered again");
@@ -385,6 +401,19 @@ mod tests {
         let replayed = next(&mut rx).await;
         assert_eq!((replayed.id.as_str(), replayed.n), ("r2", 3), "frames 1 and 2 reached queen; frame 3 did not");
         assert_eq!(sessions.resume_points(), vec![("ses_1".to_string(), 2)]);
+    }
+
+    #[tokio::test]
+    async fn queen_closes_a_session_without_a_sequence_number() {
+        let sessions = sessions();
+        sessions.handle(open_frame("ses_1")).await;
+        let codex = sessions.lock().sessions["ses_1"].codex.clone().unwrap();
+        let close = Frame::in_session(kind::CLOSE, "ses_1", "", json!({"reason": "expired"}));
+        sessions.handle(close.clone()).await;
+        sessions.handle(close).await;
+
+        assert!(sessions.resume_points().is_empty());
+        assert!(codex.request("model/list", Value::Null).await.is_err());
     }
 
     #[tokio::test]

@@ -7,13 +7,13 @@ export function NoProject({ onCreate }: { onCreate: () => void }) {
       <div className="w-full max-w-sm text-center">
         <p className="mb-4 text-[10px] tracking-[.25em] text-muted-foreground">ANT CODE</p>
         <h1 id="page-title" className="text-2xl font-medium tracking-tight">
-          ยังไม่มี project
+          No projects yet
         </h1>
         <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
-          สร้าง project เพื่อเลือกโฟลเดอร์และเริ่ม session
+          Add a project to choose a folder and start a session.
         </p>
         <Button className="mt-5" onClick={onCreate}>
-          สร้าง project
+          Add project
         </Button>
       </div>
     </div>

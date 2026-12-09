@@ -32,7 +32,7 @@ interface SaveSkillDialogProps {
 }
 
 // Mount this only while saving, so the fields start from a fresh draft each time.
-export function SaveSkillDialog({ draft, projectName, projectPath, onClose, title = 'Save session as skill', subtitle = 'ร่างจากบทสนทนาของ session นี้ แก้ให้เรียบร้อยก่อนบันทึก' }: SaveSkillDialogProps) {
+export function SaveSkillDialog({ draft, projectName, projectPath, onClose, title = 'Save session as skill', subtitle = 'Drafted from this session. Tidy it up before saving.' }: SaveSkillDialogProps) {
   const [name, setName] = useState(draft.name);
   const [description, setDescription] = useState(draft.description);
   const [body, setBody] = useState(draft.body);
@@ -86,18 +86,18 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, titl
           {saved ? (
             <div className="flex flex-col gap-3 px-4" role="status">
               <p className="text-sm">
-                บันทึก skill <strong>{saved.name}</strong> แล้ว
+                Saved skill <strong>{saved.name}</strong>.
               </p>
               <p className="break-all rounded-lg border bg-muted/40 p-3 font-mono text-xs">{saved.path}</p>
               <p className="text-xs text-muted-foreground">
-                ant จะใช้ skill นี้เองเมื่องานตรงกับคำอธิบาย หรือเรียกตรงๆ ด้วย /ชื่อ skill ใน CLI
+                ant uses this skill on its own when a task matches the description. You can also call it with /skill-name in the CLI.
               </p>
             </div>
           ) : (
             <div className="flex flex-col gap-4 px-4">
               <div className="flex flex-col gap-1.5">
                 <label htmlFor="skill-name" className="text-xs font-medium">
-                  ชื่อ skill
+                  Skill name
                 </label>
                 <Input
                   id="skill-name"
@@ -111,13 +111,13 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, titl
                 />
                 {!nameOk && (
                   <p className="text-xs text-destructive">
-                    ใช้ตัวอักษรอังกฤษพิมพ์เล็ก ตัวเลข และขีดกลาง (-) เช่น weekly-report
+                    Lowercase letters, numbers and hyphens (-), e.g. weekly-report
                   </p>
                 )}
               </div>
               <div className="flex flex-col gap-1.5">
                 <label htmlFor="skill-description" className="text-xs font-medium">
-                  คำอธิบาย (บอกว่าทำอะไรและใช้เมื่อไหร่)
+                  Description (what it does and when to use it)
                 </label>
                 <Textarea
                   id="skill-description"
@@ -128,7 +128,7 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, titl
               </div>
               <div className="flex flex-col gap-1.5">
                 <label htmlFor="skill-body" className="text-xs font-medium">
-                  คำสั่งใน skill
+                  Instructions
                 </label>
                 <Textarea
                   id="skill-body"
@@ -139,7 +139,7 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, titl
                 />
               </div>
               <fieldset className="flex flex-col gap-1.5">
-                <legend className="mb-1.5 text-xs font-medium">เก็บไว้ที่</legend>
+                <legend className="mb-1.5 text-xs font-medium">Save to</legend>
                 <div className="grid grid-cols-2 gap-2">
                   <Button
                     type="button"
@@ -149,9 +149,9 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, titl
                     onClick={() => setScope('project')}
                     className="h-auto flex-col items-start gap-0.5 py-2"
                   >
-                    <span>โปรเจกต์นี้</span>
+                    <span>This project</span>
                     <span className="text-xs font-normal opacity-70">
-                      {projectPath ? `${projectName} · .ant/skills` : 'โปรเจกต์นี้ยังไม่มีโฟลเดอร์'}
+                      {projectPath ? `${projectName} · .ant/skills` : 'This project has no folder yet'}
                     </span>
                   </Button>
                   <Button
@@ -161,13 +161,13 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, titl
                     onClick={() => setScope('global')}
                     className="h-auto flex-col items-start gap-0.5 py-2"
                   >
-                    <span>ทุกโปรเจกต์</span>
+                    <span>All projects</span>
                     <span className="text-xs font-normal opacity-70">~/.ant/skills</span>
                   </Button>
                 </div>
               </fieldset>
               {!available && (
-                <p className="text-sm text-muted-foreground">เปิด Ant Code เพื่อบันทึก skill ลงเครื่อง</p>
+                <p className="text-sm text-muted-foreground">Open Ant Code to save skills on this computer.</p>
               )}
               {error && (
                 <div role="alert" className="flex flex-col gap-2 text-sm text-destructive">
@@ -181,7 +181,7 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, titl
                       disabled={busy}
                       onClick={() => void save(true)}
                     >
-                      เขียนทับ skill เดิม
+                      Overwrite the existing skill
                     </Button>
                   )}
                 </div>
@@ -193,16 +193,16 @@ export function SaveSkillDialog({ draft, projectName, projectPath, onClose, titl
             {saved ? (
               <>
                 <Button type="button" variant="outline" onClick={onClose}>
-                  เสร็จสิ้น
+                  Done
                 </Button>
               </>
             ) : (
               <>
                 <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
-                  ยกเลิก
+                  Cancel
                 </Button>
                 <Button type="submit" disabled={!ready || busy}>
-                  {busy ? 'กำลังบันทึก…' : 'บันทึก'}
+                  {busy ? 'Saving…' : 'Save'}
                 </Button>
               </>
             )}

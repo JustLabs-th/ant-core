@@ -88,7 +88,7 @@ const otherSections: Section[] = [
     label: 'Appearance',
     icon: Palette,
     render: ({ theme, onSetTheme }) => (
-      <SettingRow label="Theme" description="เลือกโหมดสีของแอป หรือให้ตามการตั้งค่าของเครื่อง">
+      <SettingRow label="Theme" description="Choose the color mode, or follow the system setting">
         <div className="flex gap-1 rounded-lg bg-muted p-0.5" role="group" aria-label="Theme">
           {(
             [
@@ -118,13 +118,13 @@ const otherSections: Section[] = [
     icon: Info,
     render: ({ engineVersion }) => (
       <>
-        <SettingRow label="Version" description="เวอร์ชันของ ant">
+        <SettingRow label="Version" description="ant version">
           <span className="text-sm text-muted-foreground">{__APP_VERSION__}</span>
         </SettingRow>
-        <SettingRow label="Updates" description="ตรวจหาเวอร์ชันใหม่ของ Ant Code">
+        <SettingRow label="Updates" description="Check for a new version of Ant Code">
           <UpdateControl />
         </SettingRow>
-        <SettingRow label="Codex" description="เวอร์ชันของ engine">
+        <SettingRow label="Codex" description="Engine version">
           <span className="text-sm text-muted-foreground">{engineVersion || '—'}</span>
         </SettingRow>
       </>
@@ -159,7 +159,7 @@ export function SettingsDialog({
       <DialogContent className="h-[min(80vh,640px)] max-w-4xl gap-0 overflow-hidden">
         <div className="border-b px-5 py-4">
           <DialogTitle>Settings</DialogTitle>
-          <DialogDescription className="sr-only">การตั้งค่าของ ant</DialogDescription>
+          <DialogDescription className="sr-only">ant settings</DialogDescription>
         </div>
         <div className="flex min-h-0 flex-1">
           <nav aria-label="Settings sections" className="flex w-56 shrink-0 flex-col gap-1 border-r p-3">
@@ -188,7 +188,7 @@ export function SettingsDialog({
                 {item.label}
               </button>
             ))}
-            {visible.length === 0 && <p className="px-2.5 py-2 text-sm text-muted-foreground">ไม่พบการตั้งค่า</p>}
+            {visible.length === 0 && <p className="px-2.5 py-2 text-sm text-muted-foreground">No matching settings</p>}
           </nav>
           <ScrollArea className="min-w-0 flex-1" viewportProps={{ className: 'p-6' }}>
             <h2 className="mb-2 text-base font-semibold">{active.label}</h2>
