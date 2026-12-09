@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Building2, Plug, RefreshCw, Search, Server } from 'lucide-react';
 import { BrandIcon, LogoImage, brandFor } from '@/components/connectors/brand-icon';
+import { LocalPlugins } from '@/components/connectors/local-plugins';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -24,7 +25,7 @@ const statusLabels: Record<string, string> = {
   disabled: 'Disabled',
 };
 
-type Tab = 'yours' | 'discover';
+type Tab = 'yours' | 'plugins';
 
 /** One connector as a card: icon tile, name, description, who provides it, and what can be done. */
 function Card({
@@ -71,7 +72,7 @@ function Section({ title, count, children }: { title: string; count: number; chi
 }
 
 /** What ant is connected to: MCP servers from settings.json. */
-export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
+export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd?: string }) {
   const [tab, setTab] = useState<Tab>('yours');
   const [query, setQuery] = useState('');
   const [servers, setServers] = useState<McpServer[]>([]);
@@ -203,7 +204,7 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
           </div>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div role="tablist" aria-label="Connectors" className="flex gap-1 rounded-lg bg-muted p-0.5">
-              {(['yours', 'discover'] as const).map(id => (
+              {(['yours', 'plugins'] as const).map(id => (
                 <Button
                   key={id}
                   role="tab"
@@ -212,7 +213,7 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
                   size="sm"
                   onClick={() => setTab(id)}
                 >
-                  {id === 'yours' ? 'Yours' : 'Discover'}
+                  {id === 'yours' ? 'Yours' : 'Plugins'}
                 </Button>
               ))}
             </div>
@@ -226,11 +227,11 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
                   value={query}
                   onChange={event => setQuery(event.target.value)}
                   placeholder="Search"
-                  aria-label="Search connectors"
+                  aria-label={tab === 'plugins' ? 'Search plugins' : 'Search connectors'}
                   className="w-56 pl-8"
                 />
               </div>
-              <Button variant="outline" size="sm" disabled={!engineReady || busy} onClick={() => void loadEngine(true)}>
+              <Button hidden={tab === 'plugins'} variant="outline" size="sm" disabled={!engineReady || busy} onClick={() => void loadEngine(true)}>
                 <RefreshCw aria-hidden="true" />
                 Reload
               </Button>
@@ -354,9 +355,7 @@ export function ConnectorsPage({ engineReady }: { engineReady: boolean }) {
             )}
           </>
         ) : (
-          <p className="text-sm text-muted-foreground">
-            Add MCP servers to <code>mcp_servers</code> in ~/.ant/settings.json, then reload.
-          </p>
+          <LocalPlugins cwd={cwd} query={query} />
         )}
       </div>
     </ScrollArea>

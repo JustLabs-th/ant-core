@@ -8,7 +8,7 @@ import { segments } from '@/lib/steps';
 import { commandText, turnOf } from '@/lib/command-text';
 import type { ModelInfo, Effort } from '@/lib/models';
 
-export interface EngineInfo { connectionId: number; engine?: 'codex'; binary: string; cwd: string; server: { userAgent?: string } }
+export interface EngineInfo { connectionId: number; engine?: 'codex'; binary: string; company?: boolean; cwd: string; server: { userAgent?: string } }
 export interface McpServer {
   name: string;
   /** notStarted, starting, connected, authenticationRequired, failed, cancelled or disabled. */
@@ -679,6 +679,17 @@ class CodexClient {
     const readOnly = this.readOnly.get(threadId);
     if (readOnly) throw new Error(`${readOnly}, so it cannot be compacted here`);
     await rpc('thread/compact/start', { threadId });
+  };
+  goal = (threadId: string) => rpc<{ goal: { objective: string; status: string } | null }>('thread/goal/get', { threadId });
+  setGoal = async (threadId: string, objective: string) => {
+    await this.resume(threadId);
+    if (this.readOnly.has(threadId)) throw new Error('This session cannot be continued with the current provider.');
+    await rpc('thread/goal/set', { threadId, objective, origin: 'user' });
+  };
+  clearGoal = async (threadId: string) => {
+    await this.resume(threadId);
+    if (this.readOnly.has(threadId)) throw new Error('This session cannot be continued with the current provider.');
+    await rpc('thread/goal/clear', { threadId, origin: 'user' });
   };
   rename = async (threadId: string, name: string) => {
     await rpc('thread/name/set', { threadId, name });

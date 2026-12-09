@@ -1,13 +1,13 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { CheckIcon, GraduationCapIcon, PlusIcon, SparklesIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
+import { CheckIcon, GraduationCapIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
 import type { SandboxRunData } from '@/components/chat/sandbox-run';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { formatTokens } from '@/components/chat/turn-activity';
 import { useChanges } from '@/lib/changes';
-import { codex, useCodex, type SlashCommand, type ThreadUsage } from '@/lib/codex';
-import { SaveSkillDialog } from '@/components/dialogs/save-skill-dialog';
+import { codex, useCodex, type ThreadUsage } from '@/lib/codex';
 import { EditTextDialog } from '@/components/dialogs/edit-text-dialog';
 import { invoke } from '@tauri-apps/api/core';
+import { SessionGoal } from '@/components/panels/session-goal';
 import { ScrollArea } from '@/components/ui/scroll-area';
 
 
@@ -106,7 +106,6 @@ export function ContextView({ usage, running, compacting, onCompact }: { usage?:
 }
 
 
-interface SkillText { name: string; path: string; content: string; editable: boolean }
 interface LessonFile { path: string; items: string[] }
 
 /** A clickable row in the side panel's lists. */
@@ -158,96 +157,6 @@ function LessonsBox({ project, running }: { project: Project | null; running: bo
           rows={4}
           onSave={text => invoke('lesson_update', { path: editing.path, old: editing.lesson, new: text.replace(/\s*\n\s*/g, ' ') }).then(() => setVersion(v => v + 1))}
           onDelete={() => invoke('lesson_remove', { path: editing.path, lesson: editing.lesson }).then(() => setVersion(v => v + 1))}
-          onClose={() => setEditing(null)}
-        />
-      )}
-    </Section>
-  );
-}
-
-/** The skills this project can use (its own, the user's, and shared .claude / .agents ones), with a way to add one. */
-function SkillsBox({ project }: { project: Project | null }) {
-  const engine = useCodex();
-  const [skills, setSkills] = useState<SlashCommand[]>([]);
-  const [adding, setAdding] = useState(false);
-  const [version, setVersion] = useState(0);
-  const [editing, setEditing] = useState<SkillText | null>(null);
-  const path = project?.path || '';
-  async function openSkill(name: string) {
-    try {
-      setEditing(await invoke<SkillText>('skill_read', { project: path, name }));
-    } catch (error) {
-      codex.report(error);
-    }
-  }
-  useEffect(() => {
-    if (!path || engine.status !== 'ready') {
-      setSkills([]);
-      return;
-    }
-    let live = true;
-    codex.commands(path).then(
-      list => live && setSkills(list.filter(c => c.kind === 'skill')),
-      () => live && setSkills([]),
-    );
-    return () => {
-      live = false;
-    };
-  }, [path, engine.status, version]);
-  return (
-    <Section title={`Skills${skills.length ? ` · ${skills.length}` : ''}`}>
-      {skills.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No skills yet</p>
-      ) : (
-        <ul className="flex flex-col">
-          {skills.map(skill => (
-            <li key={skill.name}>
-              <button
-                type="button"
-                onClick={() => void openSkill(skill.name)}
-                className={`${ITEM_ROW} items-baseline`}
-                title={skill.description}
-              >
-                <SparklesIcon className="size-3.5 shrink-0 self-center text-muted-foreground" aria-hidden="true" />
-                <span className="shrink-0 font-mono">/{skill.name}</span>
-                <span className="min-w-0 truncate text-xs text-muted-foreground">{skill.description}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {project && (
-        <button
-          type="button"
-          onClick={() => setAdding(true)}
-          className="mt-1 flex w-fit items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-muted"
-        >
-          <PlusIcon className="size-3.5" aria-hidden="true" />
-          Add skill
-        </button>
-      )}
-      {adding && project && (
-        <SaveSkillDialog
-          draft={{ name: '', description: '', body: '' }}
-          title="Add skill"
-          subtitle="Write the name, description and steps of the skill, then choose whether it belongs to this project or to all projects"
-          projectName={project.name}
-          projectPath={project.path || null}
-          onClose={() => {
-            setAdding(false);
-            setVersion(v => v + 1);
-          }}
-        />
-      )}
-      {editing && (
-        <EditTextDialog
-          title={`/${editing.name}`}
-          description={editing.editable ? editing.path : `${editing.path} · read-only`}
-          initial={editing.content}
-          readOnly={!editing.editable}
-          rows={18}
-          mono
-          onSave={text => invoke('skill_write', { project: path, name: editing.name, content: text }).then(() => setVersion(v => v + 1))}
           onClose={() => setEditing(null)}
         />
       )}
@@ -337,6 +246,8 @@ export function SessionOverview({
         )}
       </Section>
 
+      {threadId && <SessionGoal key={threadId} threadId={threadId} running={chatRunning} />}
+
       <ContextBox threadId={threadId} running={chatRunning} />
 
       <Section title="Changes">
@@ -346,7 +257,6 @@ export function SessionOverview({
         </span>
       </Section>
 
-      <SkillsBox project={project} />
 
       <LessonsBox project={project} running={chatRunning} />
 

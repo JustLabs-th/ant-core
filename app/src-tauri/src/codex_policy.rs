@@ -25,6 +25,33 @@ pub struct CodexPolicy {
 }
 
 impl CodexPolicy {
+    pub fn checked(company: &ClientConfig) -> Result<Self, String> {
+        let policy = Self::from_company(company);
+        let mut unsupported: Vec<&str> = policy.unapplied.iter().map(String::as_str).collect();
+        if !company.network_hosts.is_empty() && policy.approval == "on-request" {
+            unsupported.push("network host restrictions outside the sandbox");
+        }
+        if company.max_steps > 0 {
+            unsupported.push("maximum step count");
+        }
+        if !matches!(company.sandbox.as_str(), "" | "off") || !company.sandbox_readable.is_empty() {
+            unsupported.push("custom sandbox profile");
+        }
+        if !matches!(company.max_mode.as_str(), "" | "auto" | "default" | "plan") {
+            unsupported.push("maximum permission mode");
+        }
+        if !matches!(company.sandbox_outside.as_str(), "" | "never" | "ask") {
+            unsupported.push("outside-sandbox policy");
+        }
+        if !unsupported.is_empty() {
+            return Err(format!(
+                "Codex cannot enforce your company's policy: {}. Ask your Queen administrator to review these settings.",
+                unsupported.join("; ")
+            ));
+        }
+        Ok(policy)
+    }
+
     pub fn from_company(company: &ClientConfig) -> Self {
         let tools = company_tools(&company.tools, &company.deny_rules);
         // Without a tool set the agent may read and talk, nothing more.
@@ -53,20 +80,42 @@ impl CodexPolicy {
         Self { overrides, instructions, rules: rules_file(&tools.forbidden), unapplied: tools.unapplied, sandbox, approval }
     }
 
+    /// Codex can normalize requested settings because of its own requirements.
+    pub fn verify_thread(&self, method: &str, response: &Value) -> Result<(), String> {
+        if !matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
+            return Ok(());
+        }
+        let sandbox = if self.sandbox == "read-only" { "readOnly" } else { "workspaceWrite" };
+        let actual_sandbox = response.pointer("/sandbox/type").and_then(Value::as_str);
+        let actual_approval = response["approvalPolicy"].as_str();
+        if actual_sandbox != Some(sandbox) || actual_approval != Some(self.approval) {
+            return Err(format!(
+                "Codex did not apply your company's thread policy (expected {sandbox} and {}, received {} and {}). Contact your administrator.",
+                self.approval,
+                actual_sandbox.unwrap_or("unknown sandbox"),
+                actual_approval.unwrap_or("unknown approval policy")
+            ));
+        }
+        Ok(())
+    }
+
     /// Puts the company's settings on a request that opens a thread. Codex does not take the launch-time approval
     /// policy for every thread (a resumed one keeps the policy it was made with), so each thread is told it.
     /// A new chat that brings the project's instructions keeps the company's before them: the thread's
     /// `developerInstructions` would otherwise replace the launch-time ones.
-    pub fn apply(&self, method: &str, params: &mut Value) {
-        if !matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
-            return;
+    pub fn apply(&self, method: &str, params: &mut Value) -> Result<(), String> {
+        if matches!(method, "config/value/write" | "config/batchWrite" | "experimentalFeature/enablement/set") {
+            return Err("Codex settings are managed by Queen. Change them in the company configuration.".into());
         }
-        let Some(params) = params.as_object_mut() else { return };
+        if !matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
+            return Ok(());
+        }
+        let params = params.as_object_mut().ok_or("A managed thread requires an object with thread parameters.")?;
         params.insert("sandbox".to_owned(), json!(self.sandbox));
         params.insert("approvalPolicy".to_owned(), json!(self.approval));
         params.insert("approvalsReviewer".to_owned(), json!("user"));
         if self.instructions.is_empty() || method == "thread/resume" {
-            return;
+            return Ok(());
         }
         let company = company_instructions(&self.instructions);
         let combined = match params.get("developerInstructions").and_then(Value::as_str).map(str::trim) {
@@ -74,6 +123,7 @@ impl CodexPolicy {
             _ => company,
         };
         params.insert("developerInstructions".to_owned(), json!(combined));
+        Ok(())
     }
 }
 
@@ -142,8 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_codex_has_no_policy_for_start_a_session_anyway() {
-        // As queen sends them: what Codex can hold is applied, the rest reported, nothing refused.
+    fn unsupported_tool_and_sandbox_restrictions_refuse_startup() {
         let c: ClientConfig = serde_json::from_value(json!({
             "deny_rules": ["shell(git push:*)"], "sandbox": "appcontainer", "tools": {"deny": ["fetch"]}
         }))
@@ -152,6 +201,8 @@ mod tests {
         assert_eq!(mode_of(&c), ("workspace-write".into(), "never".into()));
         assert!(p.rules.contains(r#"pattern = ["git","push"], decision = "forbidden""#), "{}", p.rules);
         assert_eq!(p.unapplied, ["deny fetch"]);
+        let error = CodexPolicy::checked(&c).unwrap_err();
+        assert!(error.contains("deny fetch") && error.contains("custom sandbox profile"));
     }
 
     #[test]
@@ -165,11 +216,88 @@ mod tests {
     }
 
     #[test]
-    fn no_tool_set_means_read_only_and_no_commands() {
+    fn no_tool_set_refuses_startup_even_if_shell_is_disabled() {
         let c: ClientConfig = serde_json::from_value(json!({"tools": {"deny": ["*"]}, "sandbox_outside": "ask"})).unwrap();
         let p = CodexPolicy::from_company(&c);
         assert_eq!(mode_of(&c), ("read-only".into(), "never".into()));
         assert_eq!(setting(&p, "features.shell_tool"), &json!(false));
+        assert!(CodexPolicy::checked(&c).unwrap_err().contains("deny all tools"));
+    }
+
+    #[test]
+    fn checked_policy_accepts_supported_tool_rules() {
+        let c: ClientConfig = serde_json::from_value(json!({
+            "max_mode": "plan",
+            "tools": {"deny": ["shell(git push:*)"]}
+        })).unwrap();
+        let policy = CodexPolicy::checked(&c).unwrap();
+        assert_eq!(policy.sandbox, "read-only");
+        assert!(policy.rules.contains("forbidden"));
+    }
+
+    #[test]
+    fn rejects_effective_thread_policy_mismatch() {
+        let policy = CodexPolicy::checked(&company("plan", "never")).unwrap();
+        let correct = json!({"sandbox": {"type": "readOnly"}, "approvalPolicy": "never"});
+        let relaxed = json!({"sandbox": {"type": "readOnly"}, "approvalPolicy": "on-request"});
+        for method in ["thread/start", "thread/resume", "thread/fork"] {
+            assert!(policy.verify_thread(method, &correct).is_ok());
+            assert!(policy.verify_thread(method, &relaxed).is_err());
+            assert!(policy.verify_thread(method, &json!({})).is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Codex CLI on PATH"]
+    async fn supported_company_policy_opens_a_real_codex_thread() {
+        use ant_codex::{AppServer, Launch};
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let company = company("default", "ask");
+        let policy = CodexPolicy::checked(&company).unwrap();
+        let mut config = policy.overrides.clone();
+        config.push(("features.daemon_auto_start".into(), json!(false)));
+        let (server, _events, init) = AppServer::start(Launch {
+            binary: "codex".into(),
+            home: home.path().to_owned(),
+            config,
+            env: vec![],
+            client: "ant-drones-policy-test",
+            version: env!("CARGO_PKG_VERSION"),
+        })
+        .await
+        .unwrap();
+        let mut params = json!({"cwd": workspace.path()});
+        policy.apply("thread/start", &mut params).unwrap();
+        let result = server.request("thread/start", params).await;
+        server.stop().await;
+        let result = result.unwrap();
+        assert!(init["userAgent"].as_str().unwrap().contains("ant-drones-policy-test"));
+        assert!(result["thread"]["id"].as_str().is_some());
+        policy.verify_thread("thread/start", &result).unwrap();
+    }
+
+    #[test]
+    fn managed_sessions_refuse_local_config_writes() {
+        let policy = CodexPolicy::checked(&ClientConfig::default()).unwrap();
+        for method in ["config/value/write", "config/batchWrite", "experimentalFeature/enablement/set"] {
+            assert!(policy.apply(method, &mut json!({})).is_err());
+        }
+        assert!(policy.apply("config/mcpServer/reload", &mut json!({})).is_ok());
+    }
+
+    #[test]
+    fn checked_policy_refuses_rules_without_an_enforcement_point() {
+        for config in [
+            json!({"tools": {"deny": ["mcp(example)"]}}),
+            json!({"tools": {"allow": ["read_file"]}}),
+            json!({"max_steps": 7}),
+            json!({"network_hosts": ["example.org"], "sandbox_outside": "ask"}),
+        ] {
+            let c: ClientConfig = serde_json::from_value(config).unwrap();
+            assert!(CodexPolicy::checked(&c).is_err(), "{c:?}");
+        }
     }
 
     #[test]
@@ -187,16 +315,16 @@ mod tests {
         let p = CodexPolicy::from_company(&c);
         assert_eq!(setting(&p, "developer_instructions"), &json!("# Company instructions\nAnswer in Thai."));
         let mut start = json!({"cwd": "C:/work", "developerInstructions": "Use tabs."});
-        p.apply("thread/start", &mut start);
+        p.apply("thread/start", &mut start).unwrap();
         assert_eq!(start["developerInstructions"], "# Company instructions\nAnswer in Thai.\n\nUse tabs.");
         let mut bare = json!({"cwd": "C:/work"});
-        p.apply("thread/fork", &mut bare);
+        p.apply("thread/fork", &mut bare).unwrap();
         assert_eq!(bare["developerInstructions"], "# Company instructions\nAnswer in Thai.");
         let mut resume = json!({"threadId": "t"});
-        p.apply("thread/resume", &mut resume);
+        p.apply("thread/resume", &mut resume).unwrap();
         assert!(resume.get("developerInstructions").is_none(), "a resumed thread keeps the instructions it has");
         let mut turn = json!({"threadId": "t"});
-        p.apply("turn/start", &mut turn);
+        p.apply("turn/start", &mut turn).unwrap();
         assert_eq!(turn, json!({"threadId": "t"}));
     }
 
@@ -207,7 +335,7 @@ mod tests {
         for method in ["thread/start", "thread/resume", "thread/fork"] {
             let mut params = json!({"threadId": "t"});
             without_overrides(method, &mut params);
-            p.apply(method, &mut params);
+            p.apply(method, &mut params).unwrap();
             assert_eq!(
                 (&params["sandbox"], &params["approvalPolicy"], &params["approvalsReviewer"]),
                 (&json!("workspace-write"), &json!("never"), &json!("user")),

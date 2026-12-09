@@ -248,6 +248,13 @@ mod tests {
                 ([(header::CONTENT_TYPE, "application/json"), (HeaderName::from_static("mcp-session-id"), "fixture-session")], seen.to_string())
             }))
             .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"fixture-model"}]})) }))
+            .route("/v1/client-config", get(|| async {
+                Json(json!({
+                    "max_mode": "default", "max_steps": 0, "sandbox": "off",
+                    "sandbox_outside": "ask", "sandbox_readable": [], "network_hosts": [],
+                    "paths": [], "deny_rules": [], "tools": {"allow": [], "deny": []}
+                }))
+            }))
             .route("/v1/responses", post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
                 if body["model"] == "blocked" {
                     return (StatusCode::FORBIDDEN, "model denied").into_response();
@@ -266,6 +273,13 @@ mod tests {
         let bridge = CompanyGateway::start(home.path().to_path_buf())
             .await
             .unwrap();
+        let (models, config) = company::refresh_catalog(home.path()).await.unwrap();
+        assert_eq!(models, ["fixture-model"]);
+        let policy = crate::codex_policy::CodexPolicy::checked(&config).unwrap();
+        let mut thread = json!({});
+        policy.apply("thread/start", &mut thread).unwrap();
+        assert_eq!(thread["sandbox"], "workspace-write");
+        assert_eq!(thread["approvalPolicy"], "on-request");
         let client = reqwest::Client::new();
         let ask = |model: &str| {
             client

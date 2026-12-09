@@ -40,7 +40,7 @@ pnpm build
 - `codex_gateway.rs` is a local bridge on 127.0.0.1 that forwards Codex's model and MCP calls to ant-queen with
   a fresh access token, so the person's sign-in never enters Codex's environment.
 - `codex_policy.rs` turns the company's settings from queen into Codex's sandbox and approval policy at launch.
-  What Codex cannot express (tool limits, deny rules) is not applied: Codex's own policies are the policies.
+  Startup requires a valid Queen policy. The app refuses to open Codex when a mandatory restriction cannot be enforced.
 - `codex_models.rs` builds Codex's model catalog for the company's models.
 - `company/` is the sign-in to ant-queen: discovery, device sign-in, the refresh token in the system credential
   store, access tokens in memory, models and the company's settings, connectors.

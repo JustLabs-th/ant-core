@@ -40,6 +40,10 @@ pub struct ClientConfig {
     pub tools: ClientTools,
     /// Rules that apply to everyone, in the same form as `tools.deny`.
     pub deny_rules: Vec<String>,
+    pub max_steps: u32,
+    pub sandbox: String,
+    pub sandbox_readable: Vec<String>,
+    pub network_hosts: Vec<String>,
 }
 
 /// A tool set's allow and deny lists, as ant-queen sends them.
@@ -117,16 +121,18 @@ pub fn models() -> (Vec<String>, Option<String>) {
 
 const MODEL_AUTH_BACKOFF: Duration = Duration::from_secs(180);
 
+type CompanyCatalog = (Vec<String>, ClientConfig);
+
 struct ModelListResult {
     gateway: String,
     token: String,
     finished: Instant,
     rejected: bool,
-    result: Result<Vec<String>, String>,
+    result: Result<CompanyCatalog, String>,
 }
 
 impl ModelListResult {
-    fn for_request(&self, gateway: &str, token: &str, started: Instant) -> Option<Result<Vec<String>, String>> {
+    fn for_request(&self, gateway: &str, token: &str, started: Instant) -> Option<Result<CompanyCatalog, String>> {
         if self.gateway == gateway && self.token == token
             && (started <= self.finished || (self.rejected && self.finished.elapsed() < MODEL_AUTH_BACKOFF))
         {
@@ -148,6 +154,10 @@ pub(super) async fn forget_recent_list() {
 /// Asks ant-queen which models this person may use. Its refusal (no policy for their groups) is the message they
 /// see.
 pub async fn refresh_models(home: &Path) -> Result<Vec<String>, String> {
+    refresh_catalog(home).await.map(|(models, _)| models)
+}
+
+pub async fn refresh_catalog(home: &Path) -> Result<CompanyCatalog, String> {
     let started = Instant::now();
     let mut previous = MODEL_LIST_REFRESH.lock().await;
     discover().await?;
@@ -162,7 +172,7 @@ pub async fn refresh_models(home: &Path) -> Result<Vec<String>, String> {
     result
 }
 
-async fn fetch_models(c: &Config, token: &str, rejected: &mut bool) -> Result<Vec<String>, String> {
+async fn fetch_models(c: &Config, token: &str, rejected: &mut bool) -> Result<CompanyCatalog, String> {
     let resp = http()?.get(format!("{}/models", c.gateway)).bearer_auth(token).send().await.map_err(|e| unreachable("ant-queen", &e))?;
     let status = resp.status();
     *rejected = matches!(status, reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN);
@@ -173,22 +183,57 @@ async fn fetch_models(c: &Config, token: &str, rejected: &mut bool) -> Result<Ve
     }
     let data = body.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
     let list: Vec<String> = data.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned)).collect();
+    let resp = http()?.get(format!("{}/client-config", c.gateway)).bearer_auth(token).send().await
+        .map_err(|e| format!("Could not load your company's policy. {}", unreachable("ant-queen", &e)))?;
+    if !resp.status().is_success() {
+        return Err(format!("Could not load your company's policy (HTTP {}). Try again or contact your administrator.", resp.status().as_u16()));
+    }
+    let body: Value = resp.json().await.map_err(|_| invalid_policy_response())?;
+    let cfg = decode_policy(body)?;
     *lock(&MODEL_INFO) = data.iter().filter_map(read_model_info).collect();
     *lock(&MODELS) = list.clone();
-    // The company's settings for the app. A failure keeps the last ones; an older ant-queen has none.
-    if let Ok(resp) = http()?.get(format!("{}/client-config", c.gateway)).bearer_auth(token).send().await
-        && resp.status().is_success()
-        && let Ok(cfg) = resp.json::<ClientConfig>().await
+    *lock(&CLIENT) = Some(cfg.clone());
+    Ok((list, cfg))
+}
+
+fn invalid_policy_response() -> String {
+    "Queen returned an incomplete or invalid company policy. Contact your administrator to check the gateway version.".into()
+}
+
+fn decode_policy(body: Value) -> Result<ClientConfig, String> {
+    // These values are explicit in Queen's contract, even when unrestricted. Missing values cannot supply permission.
+    let required = ["max_mode", "max_steps", "sandbox", "sandbox_outside", "sandbox_readable", "network_hosts", "paths", "deny_rules"];
+    if required.iter().any(|key| body.get(key).is_none())
+        || ["/tools/allow", "/tools/deny"].iter().any(|key| body.pointer(key).is_none())
     {
-        *lock(&CLIENT) = Some(cfg);
+        return Err(invalid_policy_response());
     }
-    Ok(list)
+    serde_json::from_value(body).map_err(|_| invalid_policy_response())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn policy_response_requires_explicit_permissions() {
+        let complete = json!({
+            "max_mode": "", "max_steps": 0, "sandbox": "off",
+            "sandbox_outside": "never", "sandbox_readable": [], "network_hosts": [],
+            "paths": [], "deny_rules": [], "tools": {"allow": [], "deny": []}
+        });
+        assert!(decode_policy(complete.clone()).is_ok());
+        for invalid in [json!({}), json!(null), json!([])] {
+            assert!(decode_policy(invalid).is_err());
+        }
+        let mut partial = complete.clone();
+        partial["tools"] = json!({"allow": []});
+        assert!(decode_policy(partial).is_err());
+        let mut malformed = complete;
+        malformed["tools"]["deny"] = json!("*");
+        assert!(decode_policy(malformed).is_err());
+    }
 
     #[test]
     fn model_list_reuses_overlapping_results_and_backs_off_auth_rejections() {
@@ -199,9 +244,9 @@ mod tests {
             token: "current".into(),
             finished,
             rejected: false,
-            result: Ok(vec!["model".into()]),
+            result: Ok((vec!["model".into()], ClientConfig::default())),
         };
-        let request = |recent: &ModelListResult, token, at| recent.for_request("https://gateway.example/v1", token, at);
+        let request = |recent: &ModelListResult, token, at| recent.for_request("https://gateway.example/v1", token, at).map(|result| result.map(|(models, _)| models));
         assert_eq!(request(&recent, "current", finished), Some(Ok(vec!["model".into()])));
         assert_eq!(request(&recent, "current", after), None);
         recent.rejected = true;

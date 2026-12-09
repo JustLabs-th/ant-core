@@ -64,18 +64,15 @@ impl Codex {
         let ant_home = home::ant_home()?;
         let (home, company) = codex_home()?;
         let (gateway, policy) = if company {
-            let gateway = CompanyGateway::start(ant_home.clone()).await?;
             // Ask queen now for the person's models and the company's settings: the window may not have
             // loaded them yet, and Codex keeps what it is started with.
-            company::refresh_models(&ant_home).await?;
-            let policy = CodexPolicy::from_company(&company::client_config().unwrap_or_default());
+            let (_, company_config) = company::refresh_catalog(&ant_home).await?;
+            let policy = CodexPolicy::checked(&company_config)?;
+            let gateway = CompanyGateway::start(ant_home.clone()).await?;
             tokio::fs::create_dir_all(&home)
                 .await
                 .map_err(|error| error.to_string())?;
             write_company_rules(&home, &policy.rules).await?;
-            for setting in &policy.unapplied {
-                eprintln!("a company setting Codex cannot apply, so it is not enforced in ant-drones: {setting}");
-            }
             (Some(gateway), Some(policy))
         } else {
             if !home.is_absolute() || !home.join("config.toml").is_file() {
@@ -139,6 +136,7 @@ impl Codex {
             "connectionId": id,
             "engine": "codex",
             "binary": binary,
+            "company": company,
             "cwd": std::env::current_dir().ok(),
             "server": {"userAgent": init["userAgent"]}
         });
@@ -244,9 +242,16 @@ impl Codex {
         }
         codex_policy::without_overrides(method, &mut params);
         if let Some(policy) = connection.policy.as_ref() {
-            policy.apply(method, &mut params);
+            policy.apply(method, &mut params)?;
         }
-        connection.server.request(method, params).await
+        let response = connection.server.request(method, params).await?;
+        if let Some(policy) = connection.policy.as_ref()
+            && let Err(error) = policy.verify_thread(method, &response)
+        {
+            connection.server.stop().await;
+            return Err(error);
+        }
+        Ok(response)
     }
 
     /// The connected Codex's user agent, which names its version.
