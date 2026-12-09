@@ -87,6 +87,24 @@ impl CodexPolicy {
         Self { overrides, instructions, rules: rules_file(&tools.forbidden), unapplied: tools.unapplied, sandbox, approval, native_network: None }
     }
 
+    /// Refuses before any thread when the machine's Codex requirements (`configRequirements/read`, from a managed
+    /// `requirements.toml` or device management) do not allow the approval policy Queen asks for. Codex would replace
+    /// it, and [`Self::verify_thread`] would then stop every thread with a less specific message.
+    pub fn check_requirements(&self, response: &Value) -> Result<(), String> {
+        let Some(allowed) = response.pointer("/requirements/allowedApprovalPolicies").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        let names: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
+        if names.contains(&self.approval) {
+            return Ok(());
+        }
+        let allowed = if names.is_empty() { "only granular approval policies".to_owned() } else { names.join(", ") };
+        Err(format!(
+            "This computer's Codex requirements allow the approval policies {allowed}, but your company's Drones policy asks for {}. Ask your Queen administrator to choose an approval policy this computer allows.",
+            self.approval
+        ))
+    }
+
     /// Codex can normalize requested settings because of its own requirements.
     pub fn verify_thread(&self, method: &str, response: &Value) -> Result<Option<&'static str>, String> {
         if !matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
@@ -269,6 +287,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn refuses_an_approval_policy_the_machine_does_not_allow() {
+        let policy = CodexPolicy::checked(&company("plan", "never")).unwrap();
+        let managed = json!({"requirements": {"allowedApprovalPolicies": ["on-request", "untrusted"]}});
+        let error = policy.check_requirements(&managed).unwrap_err();
+        assert!(error.contains("on-request, untrusted") && error.contains("never"), "{error}");
+        let allows = json!({"requirements": {"allowedApprovalPolicies": ["never", "on-request"]}});
+        assert!(policy.check_requirements(&allows).is_ok());
+        for unmanaged in [json!({"requirements": null}), json!({"requirements": {"allowedApprovalPolicies": null}})] {
+            assert!(policy.check_requirements(&unmanaged).is_ok());
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires the Codex CLI on PATH"]
     async fn supported_company_policy_opens_a_real_codex_thread() {
@@ -296,8 +327,10 @@ mod tests {
         .unwrap();
         let mut params = json!({"cwd": workspace.path()});
         policy.apply("thread/start", &mut params).unwrap();
+        let requirements = server.request("configRequirements/read", Value::Null).await;
         let result = server.request("thread/start", params).await;
         server.stop().await;
+        policy.check_requirements(&requirements.unwrap()).unwrap();
         let result = result.unwrap();
         assert!(init["userAgent"].as_str().unwrap().contains("ant-drones-policy-test"));
         assert!(result["thread"]["id"].as_str().is_some());

@@ -203,6 +203,11 @@ fn invalid_policy_response() -> String {
 }
 
 fn decode_policy(mut body: Value) -> Result<ClientConfig, String> {
+    // Queen has a published Drones policy but could not resolve it for this person. The legacy fields beside it are
+    // for older apps; using them here would bypass the published policy.
+    if let Some(error) = body.get("codex_error").and_then(Value::as_str).filter(|error| !error.is_empty()) {
+        return Err(error.to_owned());
+    }
     if let Some(native) = body.as_object_mut().and_then(|object| object.remove("codex")) {
         let codex = NativePolicy::decode(native)?;
         let mut config: ClientConfig = serde_json::from_value(body).map_err(|_| invalid_policy_response())?;
@@ -223,6 +228,16 @@ fn decode_policy(mut body: Value) -> Result<ClientConfig, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_unresolved_published_policy_cannot_fall_back_to_legacy_fields() {
+        let body = json!({
+            "codex_error": "Queen could not resolve your Drones policy (role \"ops\" gives tools but has no published Drones policy).",
+            "max_mode": "", "max_steps": 0, "sandbox": "off", "sandbox_outside": "never", "sandbox_readable": [],
+            "network_hosts": [], "paths": [], "deny_rules": [], "tools": {"allow": [], "deny": []}
+        });
+        assert!(decode_policy(body).unwrap_err().contains("ops"));
+    }
 
     #[test]
     fn native_policy_takes_precedence_and_cannot_fall_back_when_invalid() {

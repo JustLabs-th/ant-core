@@ -123,6 +123,16 @@ impl Codex {
             launch.config.extend(gateway.codex_overrides());
         }
         let (server, mut incoming, init) = AppServer::start(launch).await?;
+        if let Some(policy) = policy.as_ref() {
+            let checked = match server.request("configRequirements/read", Value::Null).await {
+                Ok(requirements) => policy.check_requirements(&requirements),
+                Err(error) => Err(format!("Could not read this computer's Codex requirements: {error}")),
+            };
+            if let Err(error) = checked {
+                server.stop().await;
+                return Err(error);
+            }
+        }
         // Skills made with the Ant engine stay where they are; Codex looks there too.
         let old_skills = ant_home.join(skills::OLD_ROOT);
         if old_skills.is_dir()
