@@ -148,6 +148,7 @@ export function App() {
       ? ((sessions[activeProject.id] ?? []).find(item => item.id === activeSessionId) ?? null)
       : null;
   const activeRuns = (activeSessionId ? (messages[activeSessionId] ?? []) : []).flatMap(message => message.runs ?? []);
+  const policyNotice = activeSessionId ? engine.threads[activeSessionId]?.companyPolicyNotice : undefined;
   const sessionRunning = !!(activeSessionId && engine.running[activeSessionId]);
   const connectorsPage = nav.page === 'connectors';
   const schedulesPage = nav.page === 'schedules';
@@ -365,7 +366,7 @@ export function App() {
                 ) : activeProject ? (
                   <ChatView
                     title={activeSession?.title ?? activeProject.name}
-                    subtitle={activeSession ? undefined : activeProject.path || undefined}
+                    subtitle={policyNotice || (activeSession ? undefined : activeProject.path || undefined)}
                     detail={
                       activeSession ? `Session in project ${activeProject.name}` : activeProject.prompt || undefined
                     }

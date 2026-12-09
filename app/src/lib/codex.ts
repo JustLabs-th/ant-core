@@ -24,7 +24,7 @@ interface RawMcpServer { name: string; runtimeStatus?: string | null; authStatus
 export interface PublishNote { status: 'saved' | 'open' | 'skipped' | 'error'; message: string; url?: string }
 export interface Connector { id: string; name: string; description?: string; logoUrl?: string; connected: boolean; enabled: boolean }
 interface RawApp { id: string; name: string; description?: string | null; logoUrl?: string | null; isAccessible: boolean; isEnabled: boolean }
-export interface CodexThread { id: string; name?: string | null; preview: string; cwd: string; updatedAt?: number; turns?: WireTurn[] }
+export interface CodexThread { id: string; name?: string | null; preview: string; cwd: string; companyPolicyNotice?: string; updatedAt?: number; turns?: WireTurn[] }
 /** An answer to an approval card. */
 export type Decision = 'approve' | 'always' | 'deny';
 

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::codex_policy::NativePolicy;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -25,6 +26,7 @@ pub struct ModelInfo {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ClientConfig {
+    pub codex: Option<NativePolicy>,
     pub default_model: String,
     pub max_mode: String,
     pub instructions: String,
@@ -200,7 +202,13 @@ fn invalid_policy_response() -> String {
     "Queen returned an incomplete or invalid company policy. Contact your administrator to check the gateway version.".into()
 }
 
-fn decode_policy(body: Value) -> Result<ClientConfig, String> {
+fn decode_policy(mut body: Value) -> Result<ClientConfig, String> {
+    if let Some(native) = body.as_object_mut().and_then(|object| object.remove("codex")) {
+        let codex = NativePolicy::decode(native)?;
+        let mut config: ClientConfig = serde_json::from_value(body).map_err(|_| invalid_policy_response())?;
+        config.codex = Some(codex);
+        return Ok(config);
+    }
     // These values are explicit in Queen's contract, even when unrestricted. Missing values cannot supply permission.
     let required = ["max_mode", "max_steps", "sandbox", "sandbox_outside", "sandbox_readable", "network_hosts", "paths", "deny_rules"];
     if required.iter().any(|key| body.get(key).is_none())
@@ -215,6 +223,23 @@ fn decode_policy(body: Value) -> Result<ClientConfig, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_policy_takes_precedence_and_cannot_fall_back_when_invalid() {
+        let mut body = json!({
+            "sandbox": "appcontainer",
+            "codex": {
+                "version": 1, "sandbox": "workspace-write", "approvals": "on-request",
+                "writable_roots": [], "network": {"enabled": false},
+                "commands": {"enabled": true, "rules": []},
+                "web_search": "disabled", "instructions": ""
+            }
+        });
+        let config = decode_policy(body.clone()).unwrap();
+        assert!(crate::codex_policy::CodexPolicy::checked(&config).is_ok());
+        body["codex"]["version"] = json!(2);
+        assert!(decode_policy(body).unwrap_err().contains("version"));
+    }
 
     #[test]
     fn policy_response_requires_explicit_permissions() {

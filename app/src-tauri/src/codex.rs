@@ -244,12 +244,16 @@ impl Codex {
         if let Some(policy) = connection.policy.as_ref() {
             policy.apply(method, &mut params)?;
         }
-        let response = connection.server.request(method, params).await?;
-        if let Some(policy) = connection.policy.as_ref()
-            && let Err(error) = policy.verify_thread(method, &response)
-        {
-            connection.server.stop().await;
-            return Err(error);
+        let mut response = connection.server.request(method, params).await?;
+        if let Some(policy) = connection.policy.as_ref() {
+            match policy.verify_thread(method, &response) {
+                Ok(Some(notice)) => response["thread"]["companyPolicyNotice"] = json!(notice),
+                Ok(None) => {}
+                Err(error) => {
+                    connection.server.stop().await;
+                    return Err(error);
+                }
+            }
         }
         Ok(response)
     }
