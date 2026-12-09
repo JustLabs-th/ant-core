@@ -1,14 +1,14 @@
-//! What goes over the link to ant-queen (`ant-queen/docs/worker-link.md`, section 4). Plain data: nothing here
-//! opens a socket.
+//! What goes over the link through ant-queen (`ant-queen/docs/worker-link.md`, section 4). Plain data: nothing
+//! here opens a socket.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// The protocol versions this worker speaks.
+/// The protocol versions this side speaks.
 pub const VERSION_MIN: u32 = 1;
 pub const VERSION_MAX: u32 = 1;
 
-/// Frame types a worker sends or receives.
+/// Frame types.
 pub mod kind {
     pub const HELLO: &str = "hello";
     pub const WELCOME: &str = "welcome";
@@ -78,7 +78,7 @@ impl Frame {
     }
 }
 
-/// What queen's `welcome` says about sessions this worker had: for each, the highest frame queen received.
+/// What queen's `welcome` says about sessions this side had: for each, the highest frame queen received.
 pub fn received_by_queen(welcome: &Frame) -> Vec<(String, u64)> {
     let Some(sessions) = welcome.body.get("sessions").and_then(Value::as_object) else {
         return Vec::new();

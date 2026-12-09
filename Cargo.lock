@@ -125,10 +125,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ant-link"
+version = "0.3.40"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ant-worker"
 version = "0.3.40"
 dependencies = [
  "ant-codex",
+ "ant-link",
  "anyhow",
  "clap",
  "futures-util",

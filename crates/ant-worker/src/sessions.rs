@@ -13,8 +13,8 @@ use ant_codex::{AppServer, Unasked, requests};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::frame::{Frame, kind};
-use crate::sequence::{Arrival, Inbox, Outbox};
+use ant_link::frame::{Frame, kind};
+use ant_link::sequence::{Arrival, Inbox, Outbox};
 
 /// A started Codex: the server, what it says unasked, and its answer to `initialize`.
 pub type Started = Result<(Arc<AppServer>, Unasked, Value), String>;

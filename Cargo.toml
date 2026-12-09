@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ant-codex", "crates/ant-worker", "app/src-tauri"]
+members = ["crates/ant-codex", "crates/ant-link", "crates/ant-worker", "app/src-tauri"]
 
 [workspace.package]
 version = "0.3.40"
@@ -12,6 +12,7 @@ license = "MIT"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 croner = "2"
 ant-codex = { path = "crates/ant-codex" }
+ant-link = { path = "crates/ant-link" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
@@ -21,6 +22,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs", "io-util", "io-std", "time", "sync", "signal", "net"] }
+tokio-tungstenite = { version = "0.27", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
