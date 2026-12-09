@@ -123,6 +123,16 @@ impl Codex {
             launch.config.extend(gateway.codex_overrides());
         }
         let (server, mut incoming, init) = AppServer::start(launch).await?;
+        if let Some(policy) = policy.as_ref() {
+            let checked = match server.request("configRequirements/read", Value::Null).await {
+                Ok(requirements) => policy.check_requirements(&requirements),
+                Err(error) => Err(format!("Could not read this computer's Codex requirements: {error}")),
+            };
+            if let Err(error) = checked {
+                server.stop().await;
+                return Err(error);
+            }
+        }
         // Skills made with the Ant engine stay where they are; Codex looks there too.
         let old_skills = ant_home.join(skills::OLD_ROOT);
         if old_skills.is_dir()
@@ -244,12 +254,16 @@ impl Codex {
         if let Some(policy) = connection.policy.as_ref() {
             policy.apply(method, &mut params)?;
         }
-        let response = connection.server.request(method, params).await?;
-        if let Some(policy) = connection.policy.as_ref()
-            && let Err(error) = policy.verify_thread(method, &response)
-        {
-            connection.server.stop().await;
-            return Err(error);
+        let mut response = connection.server.request(method, params).await?;
+        if let Some(policy) = connection.policy.as_ref() {
+            match policy.verify_thread(method, &response) {
+                Ok(Some(notice)) => response["thread"]["companyPolicyNotice"] = json!(notice),
+                Ok(None) => {}
+                Err(error) => {
+                    connection.server.stop().await;
+                    return Err(error);
+                }
+            }
         }
         Ok(response)
     }

@@ -4,6 +4,9 @@
 //! set as far as Codex can hold it (`codex_rules`: no commands, or commands refused by their first words). What Codex
 //! has no policy for is listed in [`CodexPolicy::unapplied`]. This reads values only: no process, no window.
 
+mod native;
+pub use native::NativePolicy;
+
 use crate::codex_rules::{company_tools, rules_file};
 use crate::company::ClientConfig;
 use serde_json::{Value, json};
@@ -22,10 +25,14 @@ pub struct CodexPolicy {
     /// Codex's sandbox mode and approval policy, given to each thread as well as at launch (see [`Self::apply`]).
     sandbox: &'static str,
     approval: &'static str,
+    native_network: Option<bool>,
 }
 
 impl CodexPolicy {
     pub fn checked(company: &ClientConfig) -> Result<Self, String> {
+        if let Some(policy) = &company.codex {
+            return policy.compile();
+        }
         let policy = Self::from_company(company);
         let mut unsupported: Vec<&str> = policy.unapplied.iter().map(String::as_str).collect();
         if !company.network_hosts.is_empty() && policy.approval == "on-request" {
@@ -77,26 +84,59 @@ impl CodexPolicy {
         if !instructions.is_empty() {
             overrides.push(("developer_instructions".to_owned(), json!(company_instructions(&instructions))));
         }
-        Self { overrides, instructions, rules: rules_file(&tools.forbidden), unapplied: tools.unapplied, sandbox, approval }
+        Self { overrides, instructions, rules: rules_file(&tools.forbidden), unapplied: tools.unapplied, sandbox, approval, native_network: None }
+    }
+
+    /// Refuses before any thread when the machine's Codex requirements (`configRequirements/read`, from a managed
+    /// `requirements.toml` or device management) do not allow the approval policy Queen asks for. Codex would replace
+    /// it, and [`Self::verify_thread`] would then stop every thread with a less specific message.
+    pub fn check_requirements(&self, response: &Value) -> Result<(), String> {
+        let Some(allowed) = response.pointer("/requirements/allowedApprovalPolicies").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        let names: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
+        if names.contains(&self.approval) {
+            return Ok(());
+        }
+        let allowed = if names.is_empty() { "only granular approval policies".to_owned() } else { names.join(", ") };
+        Err(format!(
+            "This computer's Codex requirements allow the approval policies {allowed}, but your company's Drones policy asks for {}. Ask your Queen administrator to choose an approval policy this computer allows.",
+            self.approval
+        ))
     }
 
     /// Codex can normalize requested settings because of its own requirements.
-    pub fn verify_thread(&self, method: &str, response: &Value) -> Result<(), String> {
+    pub fn verify_thread(&self, method: &str, response: &Value) -> Result<Option<&'static str>, String> {
         if !matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
-            return Ok(());
+            return Ok(None);
         }
         let sandbox = if self.sandbox == "read-only" { "readOnly" } else { "workspaceWrite" };
         let actual_sandbox = response.pointer("/sandbox/type").and_then(Value::as_str);
         let actual_approval = response["approvalPolicy"].as_str();
-        if actual_sandbox != Some(sandbox) || actual_approval != Some(self.approval) {
+        let stricter_sandbox = self.native_network.is_some()
+            && sandbox == "workspaceWrite" && actual_sandbox == Some("readOnly");
+        let network = response.pointer("/sandbox/networkAccess").and_then(Value::as_bool);
+        let network_is_safe = match self.native_network {
+            Some(false) => network == Some(false),
+            Some(true) => network.is_some(),
+            _ => true,
+        };
+        if (actual_sandbox != Some(sandbox) && !stricter_sandbox)
+            || actual_approval != Some(self.approval)
+            || !network_is_safe
+        {
             return Err(format!(
-                "Codex did not apply your company's thread policy (expected {sandbox} and {}, received {} and {}). Contact your administrator.",
+                "Codex did not apply your company's thread policy (expected {sandbox} and {}, received {} and {}, network access {}). Contact your administrator.",
                 self.approval,
                 actual_sandbox.unwrap_or("unknown sandbox"),
-                actual_approval.unwrap_or("unknown approval policy")
+                actual_approval.unwrap_or("unknown approval policy"),
+                network.map_or("unknown", |enabled| if enabled { "enabled" } else { "disabled" })
             ));
         }
-        Ok(())
+        let narrower_network = self.native_network == Some(true) && network == Some(false);
+        Ok((stricter_sandbox || narrower_network).then_some(
+            "This Codex session uses a stricter sandbox or network policy than Queen requested.",
+        ))
     }
 
     /// Puts the company's settings on a request that opens a thread. Codex does not take the launch-time approval
@@ -247,6 +287,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn refuses_an_approval_policy_the_machine_does_not_allow() {
+        let policy = CodexPolicy::checked(&company("plan", "never")).unwrap();
+        let managed = json!({"requirements": {"allowedApprovalPolicies": ["on-request", "untrusted"]}});
+        let error = policy.check_requirements(&managed).unwrap_err();
+        assert!(error.contains("on-request, untrusted") && error.contains("never"), "{error}");
+        let allows = json!({"requirements": {"allowedApprovalPolicies": ["never", "on-request"]}});
+        assert!(policy.check_requirements(&allows).is_ok());
+        for unmanaged in [json!({"requirements": null}), json!({"requirements": {"allowedApprovalPolicies": null}})] {
+            assert!(policy.check_requirements(&unmanaged).is_ok());
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires the Codex CLI on PATH"]
     async fn supported_company_policy_opens_a_real_codex_thread() {
@@ -254,8 +307,12 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let company = company("default", "ask");
-        let policy = CodexPolicy::checked(&company).unwrap();
+        let policy = NativePolicy::decode(json!({
+            "version": 1, "sandbox": "workspace-write", "approvals": "on-request",
+            "writable_roots": [], "network": {"enabled": false},
+            "commands": {"enabled": true, "rules": []},
+            "web_search": "disabled", "instructions": ""
+        })).unwrap().compile().unwrap();
         let mut config = policy.overrides.clone();
         config.push(("features.daemon_auto_start".into(), json!(false)));
         let (server, _events, init) = AppServer::start(Launch {
@@ -270,8 +327,10 @@ mod tests {
         .unwrap();
         let mut params = json!({"cwd": workspace.path()});
         policy.apply("thread/start", &mut params).unwrap();
+        let requirements = server.request("configRequirements/read", Value::Null).await;
         let result = server.request("thread/start", params).await;
         server.stop().await;
+        policy.check_requirements(&requirements.unwrap()).unwrap();
         let result = result.unwrap();
         assert!(init["userAgent"].as_str().unwrap().contains("ant-drones-policy-test"));
         assert!(result["thread"]["id"].as_str().is_some());
