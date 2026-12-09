@@ -9,6 +9,7 @@ import { NoProject } from '@/components/layout/no-project';
 import { ChatView } from '@/components/chat/chat-view';
 import { ConnectorsPage } from '@/components/connectors/connectors-page';
 import { SchedulesPage, type ScheduleFire } from '@/components/schedules/schedules-page';
+import { WorkersPage } from '@/components/workers/workers-page';
 import { listen } from '@tauri-apps/api/event';
 import { refreshCompany, useCompany } from '@/lib/company';
 import { SaveSkillDialog } from '@/components/dialogs/save-skill-dialog';
@@ -151,7 +152,8 @@ export function App() {
   const sessionRunning = !!(activeSessionId && engine.running[activeSessionId]);
   const connectorsPage = nav.page === 'connectors';
   const schedulesPage = nav.page === 'schedules';
-  const sidePage = connectorsPage || schedulesPage;
+  const workersPage = nav.page === 'workers';
+  const sidePage = connectorsPage || schedulesPage || workersPage;
 
   function selectProject(project: Project) {
     setActiveProjectId(project.id);
@@ -362,6 +364,8 @@ export function App() {
                   <ConnectorsPage engineReady={engine.status === 'ready'} />
                 ) : schedulesPage ? (
                   <SchedulesPage projects={projects} defaultCwd={activeProject?.path} />
+                ) : workersPage ? (
+                  <WorkersPage />
                 ) : activeProject ? (
                   <ChatView
                     title={activeSession?.title ?? activeProject.name}

@@ -1,0 +1,14 @@
+[package]
+name = "ant-link"
+description = "The frames of the worker link through ant-queen, shared by ant-worker and ant-drones"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

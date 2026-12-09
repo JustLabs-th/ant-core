@@ -16,6 +16,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 ant-codex.workspace = true
+ant-link.workspace = true
+futures-util.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
@@ -26,6 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"

@@ -96,10 +96,12 @@ name = "ant-app"
 version = "0.3.40"
 dependencies = [
  "ant-codex",
+ "ant-link",
  "axum",
  "base64 0.22.1",
  "chrono",
  "croner",
+ "futures-util",
  "keyring",
  "reqwest 0.12.28",
  "serde",
@@ -111,6 +113,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "url",
  "uuid",
  "windows-sys 0.61.2",
@@ -125,10 +128,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ant-link"
+version = "0.3.40"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ant-worker"
 version = "0.3.40"
 dependencies = [
  "ant-codex",
+ "ant-link",
  "anyhow",
  "clap",
  "futures-util",

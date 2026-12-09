@@ -11,7 +11,7 @@ use tokio::time::{Instant, interval, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::credential::Credential;
-use crate::frame::{Frame, kind, received_by_queen};
+use ant_link::frame::{Frame, kind, received_by_queen};
 use crate::sessions::Sessions;
 
 /// How often to ping, and how long silence may last before the link counts as dead (`worker-link.md`, section 4).

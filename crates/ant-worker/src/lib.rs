@@ -3,7 +3,5 @@
 
 pub mod credential;
 pub mod enroll;
-pub mod frame;
 pub mod link;
-pub mod sequence;
 pub mod sessions;

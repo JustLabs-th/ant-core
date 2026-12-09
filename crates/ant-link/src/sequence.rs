@@ -8,7 +8,7 @@ use crate::frame::Frame;
 /// How many sent frames a session keeps so a reconnect can replay what queen missed.
 pub const KEPT_FRAMES: usize = 2000;
 
-/// The frames this worker sent in one session.
+/// The frames this side sent in one session.
 #[derive(Debug, Default)]
 pub struct Outbox {
     last: u64,

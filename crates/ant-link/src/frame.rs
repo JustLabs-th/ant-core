@@ -1,14 +1,14 @@
-//! What goes over the link to ant-queen (`ant-queen/docs/worker-link.md`, section 4). Plain data: nothing here
-//! opens a socket.
+//! What goes over the link through ant-queen (`ant-queen/docs/worker-link.md`, section 4). Plain data: nothing
+//! here opens a socket.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// The protocol versions this worker speaks.
+/// The protocol versions this side speaks.
 pub const VERSION_MIN: u32 = 1;
 pub const VERSION_MAX: u32 = 1;
 
-/// Frame types a worker sends or receives.
+/// Frame types.
 pub mod kind {
     pub const HELLO: &str = "hello";
     pub const WELCOME: &str = "welcome";
@@ -42,6 +42,10 @@ pub struct Frame {
     pub body: Value,
 }
 
+fn versions() -> Value {
+    json!({"min": VERSION_MIN, "max": VERSION_MAX})
+}
+
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
@@ -63,12 +67,18 @@ impl Frame {
         Self::bare(
             kind::HELLO,
             json!({
-                "versions": {"min": VERSION_MIN, "max": VERSION_MAX},
+                "versions": versions(),
                 "id": worker_id,
                 "secret": secret,
                 "resume": resume,
             }),
         )
+    }
+
+    /// The `hello` a person's app opens a control connection with. It carries no credential: the person's
+    /// bearer token was checked when the connection was made.
+    pub fn control_hello() -> Self {
+        Self::bare(kind::HELLO, json!({"versions": versions()}))
     }
 
     /// How the other side says "I refused": `(code, message)` of an `error` frame.
@@ -78,7 +88,7 @@ impl Frame {
     }
 }
 
-/// What queen's `welcome` says about sessions this worker had: for each, the highest frame queen received.
+/// What queen's `welcome` says about sessions this side had: for each, the highest frame queen received.
 pub fn received_by_queen(welcome: &Frame) -> Vec<(String, u64)> {
     let Some(sessions) = welcome.body.get("sessions").and_then(Value::as_object) else {
         return Vec::new();
@@ -114,6 +124,13 @@ mod tests {
         assert_eq!(f.body["versions"], json!({"min": 1, "max": 1}));
         assert_eq!(f.body["id"], "wk_1");
         assert_eq!(f.body["resume"], json!([{"s": "ses_1", "a": 7}]));
+    }
+
+    #[test]
+    fn the_control_hello_names_only_the_versions() {
+        let f = Frame::control_hello();
+        assert_eq!(f.t, kind::HELLO);
+        assert_eq!(f.body, json!({"versions": {"min": 1, "max": 1}}));
     }
 
     #[test]
