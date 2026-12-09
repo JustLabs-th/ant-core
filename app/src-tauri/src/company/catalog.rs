@@ -36,6 +36,18 @@ pub struct ClientConfig {
     /// Whether a command may leave the sandbox: `ask` lets the person approve each one; anything else (`never`, or
     /// nothing from an older queen) does not.
     pub sandbox_outside: String,
+    /// The person's tool set: what it allows and denies (tool names, or rules such as `shell(git push:*)`).
+    pub tools: ClientTools,
+    /// Rules that apply to everyone, in the same form as `tools.deny`.
+    pub deny_rules: Vec<String>,
+}
+
+/// A tool set's allow and deny lists, as ant-queen sends them.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ClientTools {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
 }
 
 impl ClientConfig {

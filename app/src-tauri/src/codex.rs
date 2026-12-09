@@ -72,6 +72,10 @@ impl Codex {
             tokio::fs::create_dir_all(&home)
                 .await
                 .map_err(|error| error.to_string())?;
+            write_company_rules(&home, &policy.rules).await?;
+            for setting in &policy.unapplied {
+                eprintln!("a company setting Codex cannot apply, so it is not enforced in ant-drones: {setting}");
+            }
             (Some(gateway), Some(policy))
         } else {
             if !home.is_absolute() || !home.join("config.toml").is_file() {
@@ -277,6 +281,17 @@ fn skill_commands(listed: &Value) -> Value {
         .map(|skill| json!({"name": skill["name"], "description": skill["description"], "kind": "skill", "path": skill["path"]}))
         .collect();
     json!({"data": data})
+}
+
+/// Puts the commands the company forbids where Codex reads its rules, replacing what an earlier start wrote, so a
+/// rule the company removed stops applying too.
+async fn write_company_rules(home: &Path, rules: &str) -> Result<(), String> {
+    let dir = home.join("rules");
+    let write = async {
+        tokio::fs::create_dir_all(&dir).await?;
+        tokio::fs::write(dir.join("ant-company.rules"), rules).await
+    };
+    write.await.map_err(|error| format!("could not write the company's command rules for Codex: {error}"))
 }
 
 async fn company_model_catalog(app: &AppHandle, home: &Path) -> Result<PathBuf, String> {
