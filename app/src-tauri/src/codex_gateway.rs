@@ -87,8 +87,9 @@ impl CompanyGateway {
         });
         let router = Router::new()
             .route("/v1/models", get(models))
+            // Codex compacts a long conversation with an ordinary /responses request for this provider (tried with
+            // Codex 0.175: no /responses/compact call), so there is no compaction route to offer.
             .route("/v1/responses", post(responses))
-            .route("/v1/responses/compact", post(compact))
             // The company's connectors, as ant-queen offers them to this person (MCP streamable HTTP).
             .route("/v1/mcp", any(mcp))
             .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
@@ -130,10 +131,6 @@ async fn models(State(state): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
 
 async fn responses(State(state): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -> Response {
     state.forward(Method::POST, &headers, "responses", body).await
-}
-
-async fn compact(State(state): State<Arc<Gateway>>, headers: HeaderMap, body: Bytes) -> Response {
-    state.forward(Method::POST, &headers, "responses/compact", body).await
 }
 
 async fn mcp(State(state): State<Arc<Gateway>>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
