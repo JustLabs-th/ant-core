@@ -6,6 +6,7 @@ import type { ConfirmationRequest } from '@/components/chat/confirmation';
 import type { PlanData } from '@/components/chat/plan';
 import { segments } from '@/lib/steps';
 import { commandText, turnOf } from '@/lib/command-text';
+import { mergeThreads } from '@/lib/threads';
 import type { ModelInfo, Effort } from '@/lib/models';
 
 export interface EngineInfo { connectionId: number; engine?: 'codex'; binary: string; company?: boolean; cwd: string; server: { userAgent?: string } }
@@ -316,7 +317,7 @@ class CodexClient {
   private event = (message: RpcMessage) => {
     const p = message.params || {};
     if (message.method === 'thread/started' && p.thread) {
-      this.update({ threads: { ...this.snapshot.threads, [p.thread.id]: p.thread } });
+      this.update({ threads: mergeThreads(this.snapshot.threads, [p.thread]) });
       return;
     }
     const threadId = p.threadId;
@@ -560,15 +561,15 @@ class CodexClient {
   loadProject = async (path: string) => {
     if (!path) return;
     await this.connect();
-    const threads = { ...this.snapshot.threads };
+    const listed: CodexThread[] = [];
     let cursor: string | undefined;
     do {
       const page = await rpc<{ data: CodexThread[]; nextCursor?: string | null }>('thread/list', { cwd: path, limit: 100, cursor, sortKey: 'updated_at' });
-      page.data.forEach(thread => { threads[thread.id] = thread; });
+      listed.push(...page.data);
       cursor = page.nextCursor || undefined;
     } while (cursor);
     // Merge with threads created while the history request was in flight.
-    this.update({ threads: { ...this.snapshot.threads, ...threads } });
+    this.update({ threads: mergeThreads(this.snapshot.threads, listed) });
   };
 
   start = async (path: string, prompt = '') => {
@@ -611,7 +612,7 @@ class CodexClient {
         thread = (await rpc<{ thread: CodexThread }>('thread/read', { threadId, includeTurns: true })).thread;
         this.readOnly.set(threadId, message.match(/This chat uses [^,]+/)?.[0] || 'This chat uses another provider');
         this.turns.set(threadId, (thread.turns || []).map(turn => ({ ...turn, items: turn.items || [] })));
-        this.update({ threads: { ...this.snapshot.threads, [threadId]: thread } });
+        this.update({ threads: mergeThreads(this.snapshot.threads, [thread]) });
         this.publish(threadId);
         return;
       }
