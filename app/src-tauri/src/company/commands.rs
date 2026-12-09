@@ -34,10 +34,15 @@ pub fn company_sign_in_cancel() {
 }
 
 #[tauri::command]
-pub async fn company_sign_out(codex: tauri::State<'_, crate::codex::Codex>) -> Result<Value, String> {
+pub async fn company_sign_out(
+    codex: tauri::State<'_, crate::codex::Codex>,
+    links: tauri::State<'_, crate::worker_link::WorkerLinks>,
+) -> Result<Value, String> {
     if crate::codex::company_sso() {
         codex.disconnect().await;
     }
+    // Signed out, the person drives no worker either.
+    links.hang_up_all().await;
     let home = crate::home::ant_home()?;
     sign_out_remote(&home).await;
     Ok(status(&home))

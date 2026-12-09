@@ -8,6 +8,7 @@ pub mod commands;
 mod connectors;
 mod settings;
 mod token;
+mod workers;
 
 use std::sync::Mutex;
 
@@ -16,6 +17,7 @@ pub use catalog::{ClientConfig, ClientTools, ModelInfo, client_config, model_inf
 pub use connectors::{MCP_SERVER, connectors, disconnect_connector};
 pub use settings::{Config, Defaults, discover, set_defaults};
 pub use token::{OsTokenStore, access_token, use_token_store};
+pub use workers::drivable_workers;
 #[cfg(test)]
 pub use token::MemoryTokenStore;
 

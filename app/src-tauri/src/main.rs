@@ -18,6 +18,7 @@ mod lessons;
 mod schedule;
 mod skills;
 mod updater;
+mod worker_link;
 
 use tauri::Manager;
 
@@ -33,6 +34,7 @@ fn main() {
     let lock = schedule::Lock::default();
     tauri::Builder::default()
         .manage(codex::Codex::default())
+        .manage(worker_link::WorkerLinks::default())
         .manage(schedule::Schedules { home: home.clone(), lock: lock.clone() })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -70,6 +72,12 @@ fn main() {
             schedule::schedule_save,
             schedule::schedule_remove,
             schedule::schedule_run_now,
+            worker_link::commands::worker_list,
+            worker_link::commands::worker_open,
+            worker_link::commands::worker_turn,
+            worker_link::commands::worker_interrupt,
+            worker_link::commands::worker_answer,
+            worker_link::commands::worker_close,
         ])
         .build(tauri::generate_context!())
         .expect("could not start Ant Code")

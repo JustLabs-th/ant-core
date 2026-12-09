@@ -42,6 +42,10 @@ pub struct Frame {
     pub body: Value,
 }
 
+fn versions() -> Value {
+    json!({"min": VERSION_MIN, "max": VERSION_MAX})
+}
+
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
@@ -63,12 +67,18 @@ impl Frame {
         Self::bare(
             kind::HELLO,
             json!({
-                "versions": {"min": VERSION_MIN, "max": VERSION_MAX},
+                "versions": versions(),
                 "id": worker_id,
                 "secret": secret,
                 "resume": resume,
             }),
         )
+    }
+
+    /// The `hello` a person's app opens a control connection with. It carries no credential: the person's
+    /// bearer token was checked when the connection was made.
+    pub fn control_hello() -> Self {
+        Self::bare(kind::HELLO, json!({"versions": versions()}))
     }
 
     /// How the other side says "I refused": `(code, message)` of an `error` frame.
@@ -114,6 +124,13 @@ mod tests {
         assert_eq!(f.body["versions"], json!({"min": 1, "max": 1}));
         assert_eq!(f.body["id"], "wk_1");
         assert_eq!(f.body["resume"], json!([{"s": "ses_1", "a": 7}]));
+    }
+
+    #[test]
+    fn the_control_hello_names_only_the_versions() {
+        let f = Frame::control_hello();
+        assert_eq!(f.t, kind::HELLO);
+        assert_eq!(f.body, json!({"versions": {"min": 1, "max": 1}}));
     }
 
     #[test]

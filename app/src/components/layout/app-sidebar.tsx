@@ -11,6 +11,7 @@ import {
   Plug,
   Plus,
   Search,
+  Server,
   Settings,
   Trash2,
 } from 'lucide-react';
@@ -35,7 +36,7 @@ import {
 } from '@/components/ui/sidebar';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 
-export type Page = 'home' | 'connectors' | 'schedules';
+export type Page = 'home' | 'connectors' | 'schedules' | 'workers';
 
 export interface Session {
   id: string;
@@ -295,6 +296,7 @@ export function AppSidebar({
     { label: 'Add project', icon: FolderPlus, onClick: onNewProject },
     { label: 'Connectors', icon: Plug, onClick: () => navigate('connectors') },
     { label: 'Scheduled', icon: CalendarClock, onClick: () => navigate('schedules') },
+    { label: 'Workers', icon: Server, onClick: () => navigate('workers') },
   ];
 
   return (
