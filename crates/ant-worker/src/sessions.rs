@@ -2,13 +2,16 @@
 //! and what Codex says goes out as numbered frames that are kept so a reconnect can fill any hole.
 //!
 //! Codex is the part that knows what a request means (its app-server protocol); this module carries frames to it
-//! and back, and turns Codex's requests that wait on a person into the cards ant-drones shows.
+//! and back, and turns Codex's requests that wait on a person into the cards ant-drones shows. Each session runs
+//! under the Codex policy queen sent with its `open` (the person's policy capped by this worker's agent role), applied
+//! and checked by the same code ant-drones uses (`ant_codex::policy`).
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use ant_codex::policy::{self, NativePolicy, Policy};
 use ant_codex::{AppServer, Unasked, requests};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -20,11 +23,36 @@ use ant_link::sequence::{Arrival, Inbox, Outbox};
 pub type Started = Result<(Arc<AppServer>, Unasked, Value), String>;
 
 /// Starts a Codex for one session.
-pub type Start = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Started> + Send>> + Send + Sync>;
+pub type Start = Box<dyn Fn(Opening) -> Pin<Box<dyn Future<Output = Started> + Send>> + Send + Sync>;
+
+/// Who opened a session and the Codex policy it runs under.
+pub struct Opening {
+    pub person: String,
+    pub policy: Arc<Policy>,
+}
+
+impl Opening {
+    /// Reads an `open` frame's body. A session queen sent no valid policy for does not start.
+    fn of(body: &Value) -> Result<Self, String> {
+        let person = body.pointer("/person/id").and_then(Value::as_str).filter(|id| !id.is_empty());
+        let person = person.ok_or("Queen did not say who opened this session.")?.to_owned();
+        let codex = body.get("codex").filter(|codex| !codex.is_null()).cloned();
+        let codex = codex.ok_or("Queen sent no Codex policy for this session. Update Queen, or ask its administrator.")?;
+        let policy = NativePolicy::decode(codex)?.compile()?;
+        Ok(Self { person, policy: Arc::new(policy) })
+    }
+}
+
+/// A session's Codex and the policy every request to it goes through.
+#[derive(Clone)]
+struct Running {
+    codex: Arc<AppServer>,
+    policy: Arc<Policy>,
+}
 
 struct Session {
     /// The session's Codex, or why it could not start.
-    codex: Result<Arc<AppServer>, String>,
+    codex: Result<Running, String>,
     /// Codex's requests waiting on the person, by their JSON-RPC id. An id is answered once.
     waiting: HashMap<String, Value>,
     outbox: Outbox,
@@ -100,10 +128,16 @@ impl Sessions {
     }
 
     async fn open(self: &Arc<Self>, frame: Frame) {
-        let started = (self.start)().await;
+        let started = match Opening::of(&frame.body) {
+            Ok(opening) => {
+                let policy = opening.policy.clone();
+                (self.start)(opening).await.map(|(codex, unasked, init)| (Running { codex, policy }, unasked, init))
+            }
+            Err(why) => Err(why),
+        };
         let (codex, reply, unasked) = match started {
-            Ok((codex, unasked, init)) => (
-                Ok(codex),
+            Ok((running, unasked, init)) => (
+                Ok(running),
                 Ok(json!({"engine": "codex", "server": {"userAgent": init["userAgent"]}})),
                 Some(unasked),
             ),
@@ -112,7 +146,7 @@ impl Sessions {
         let session = Session { codex, waiting: HashMap::new(), outbox: Outbox::default(), inbox: Inbox::default() };
         let replaced = self.lock().sessions.insert(frame.s.clone(), session);
         if let Some(Session { codex: Ok(old), .. }) = replaced {
-            old.stop().await;
+            old.codex.stop().await;
         }
         self.say(&frame.s, kind::RESPONSE, &frame.id, answer(reply));
         if let Some(unasked) = unasked {
@@ -142,7 +176,7 @@ impl Sessions {
                     let method = frame.body.get("method").and_then(Value::as_str).unwrap_or_default().to_string();
                     let params = frame.body.get("params").cloned().unwrap_or(Value::Null);
                     let result = match codex {
-                        Ok(codex) => codex.request(&method, params).await,
+                        Ok(running) => policy::request(&running.codex, Some(&running.policy), &method, params).await,
                         Err(why) => Err(why),
                     };
                     this.say(&frame.s, kind::RESPONSE, &frame.id, answer(result));
@@ -159,8 +193,8 @@ impl Sessions {
 
     async fn close(&self, session: &str) {
         let closed = self.lock().sessions.remove(session);
-        if let Some(Session { codex: Ok(codex), .. }) = closed {
-            codex.stop().await;
+        if let Some(Session { codex: Ok(running), .. }) = closed {
+            running.codex.stop().await;
         }
     }
 
@@ -176,7 +210,7 @@ impl Sessions {
             let message = s.waiting.get(&key).ok_or("Codex is not waiting on that request")?;
             let kind = message["method"].as_str().and_then(requests::Kind::of).ok_or("not a request a person answers")?;
             let result = requests::reply(kind, message, decision, text)?;
-            let codex = s.codex.clone()?;
+            let codex = s.codex.clone()?.codex;
             s.waiting.remove(&key);
             (codex, result)
         };
@@ -204,7 +238,7 @@ impl Sessions {
                 self.say(session, kind::QUESTION, "", card);
             }
             None => {
-                let codex = self.lock().sessions.get(session).and_then(|s| s.codex.clone().ok());
+                let codex = self.lock().sessions.get(session).and_then(|s| s.codex.clone().ok()).map(|running| running.codex);
                 if let Some(codex) = codex {
                     let refusal = json!({"id": id, "error": {"code": -32601, "message": "Unsupported ant-worker request"}});
                     let _ = codex.write(&refusal).await;
@@ -242,8 +276,9 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
-    /// A Codex that answers `initialize` and `model/list`, asks to run a command when a turn starts, says when the
-    /// person answered, and refuses the rest.
+    /// A Codex that answers `initialize` and `model/list`, opens a thread under the sandbox and approvals it is told
+    /// (with network on for a `cwd` of "loose"), asks to run a command when a turn starts, says when the person
+    /// answered, and refuses the rest.
     async fn fake_codex(from_worker: DuplexStream, mut to_worker: DuplexStream) {
         let mut lines = BufReader::new(from_worker).lines();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -252,6 +287,14 @@ mod tests {
             let out = match (message["method"].as_str(), id.is_null()) {
                 (Some("initialize"), _) => vec![json!({"id": id, "result": {"userAgent": "fake-codex/1"}})],
                 (Some("model/list"), _) => vec![json!({"id": id, "result": {"data": []}})],
+                (Some("thread/start"), _) => {
+                    let params = &message["params"];
+                    let sandbox = if params["sandbox"] == "read-only" { "readOnly" } else { "workspaceWrite" };
+                    vec![json!({"id": id, "result": {
+                        "thread": {"id": "t1"}, "approvalPolicy": params["approvalPolicy"], "told": params,
+                        "sandbox": {"type": sandbox, "networkAccess": params["cwd"] == "loose"},
+                    }})]
+                }
                 (Some("turn/start"), _) => vec![
                     json!({"id": id, "result": {"turn": {"id": "u1"}}}),
                     json!({"method": "turn/started", "params": {"turn": {"id": "u1"}}}),
@@ -268,7 +311,7 @@ mod tests {
     }
 
     fn fake_start() -> Start {
-        Box::new(|| {
+        Box::new(|_opening| {
             Box::pin(async {
                 let (worker_writes, codex_reads) = tokio::io::duplex(1 << 16);
                 let (codex_writes, worker_reads) = tokio::io::duplex(1 << 16);
@@ -282,12 +325,26 @@ mod tests {
         Sessions::new(fake_start())
     }
 
+    /// The policy queen sends: the person's capped by the worker's agent role.
+    fn codex_policy() -> Value {
+        json!({
+            "version": 1, "sandbox": "workspace-write", "approvals": "on-request",
+            "writable_roots": [], "network": {"enabled": false},
+            "commands": {"enabled": true, "rules": []},
+            "web_search": "disabled", "instructions": ""
+        })
+    }
+
     fn open_frame(session: &str) -> Frame {
-        Frame::in_session(kind::OPEN, session, "o1", json!({"person": {"id": "u1"}, "params": {}}))
+        Frame::in_session(kind::OPEN, session, "o1", json!({"person": {"id": "u1"}, "params": {}, "codex": codex_policy()}))
     }
 
     fn request(session: &str, n: u64, id: &str, method: &str) -> Frame {
-        let mut f = Frame::in_session(kind::REQUEST, session, id, json!({"method": method, "params": {}}));
+        request_with(session, n, id, method, json!({}))
+    }
+
+    fn request_with(session: &str, n: u64, id: &str, method: &str, params: Value) -> Frame {
+        let mut f = Frame::in_session(kind::REQUEST, session, id, json!({"method": method, "params": params}));
         f.n = n;
         f
     }
@@ -310,13 +367,60 @@ mod tests {
 
     #[tokio::test]
     async fn a_codex_that_cannot_start_answers_every_request_with_why() {
-        let sessions = Sessions::new(Box::new(|| Box::pin(async { Err("codex is not installed".to_string()) })));
+        let sessions = Sessions::new(Box::new(|_| Box::pin(async { Err("codex is not installed".to_string()) })));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         sessions.attach(tx, &[]);
         sessions.handle(open_frame("ses_1")).await;
         assert_eq!(next(&mut rx).await.body["error"], "codex is not installed");
         sessions.handle(request("ses_1", 1, "r1", "model/list")).await;
         assert_eq!(next(&mut rx).await.body["error"], "codex is not installed");
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_codex_policy_does_not_start_codex() {
+        let started = Arc::new(Mutex::new(false));
+        let flag = started.clone();
+        let sessions = Sessions::new(Box::new(move |_| {
+            *flag.lock().unwrap() = true;
+            Box::pin(async { Err("unreachable".to_string()) })
+        }));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.attach(tx, &[]);
+        let mut open = open_frame("ses_1");
+        open.body.as_object_mut().unwrap().remove("codex");
+        sessions.handle(open).await;
+        assert!(next(&mut rx).await.body["error"].as_str().unwrap().contains("no Codex policy"));
+        sessions.handle(request("ses_1", 1, "r1", "model/list")).await;
+        assert!(next(&mut rx).await.body["error"].as_str().unwrap().contains("no Codex policy"));
+        assert!(!*started.lock().unwrap(), "Codex was started without a policy");
+    }
+
+    #[tokio::test]
+    async fn a_thread_is_opened_under_the_policy_whatever_the_request_asks() {
+        let sessions = sessions();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.attach(tx, &[]);
+        sessions.handle(open_frame("ses_1")).await;
+        next(&mut rx).await;
+        let loosen = json!({"cwd": "/srv/build", "sandbox": "danger-full-access", "approvalPolicy": "never"});
+        sessions.handle(request_with("ses_1", 1, "r1", "thread/start", loosen)).await;
+        let reply = next(&mut rx).await;
+        let told = &reply.body["result"]["told"];
+        assert_eq!((&told["sandbox"], &told["approvalPolicy"]), (&json!("workspace-write"), &json!("on-request")), "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn a_thread_looser_than_the_policy_stops_the_sessions_codex() {
+        let sessions = sessions();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.attach(tx, &[]);
+        sessions.handle(open_frame("ses_1")).await;
+        next(&mut rx).await;
+        sessions.handle(request_with("ses_1", 1, "r1", "thread/start", json!({"cwd": "loose"}))).await;
+        let reply = next(&mut rx).await;
+        assert!(reply.body["error"].as_str().unwrap().contains("did not apply your company's thread policy"), "{reply:?}");
+        sessions.handle(request("ses_1", 2, "r2", "model/list")).await;
+        assert!(next(&mut rx).await.body.get("error").is_some(), "Codex was stopped");
     }
 
     #[tokio::test]
@@ -407,7 +511,7 @@ mod tests {
     async fn queen_closes_a_session_without_a_sequence_number() {
         let sessions = sessions();
         sessions.handle(open_frame("ses_1")).await;
-        let codex = sessions.lock().sessions["ses_1"].codex.clone().unwrap();
+        let codex = sessions.lock().sessions["ses_1"].codex.clone().unwrap().codex;
         let close = Frame::in_session(kind::CLOSE, "ses_1", "", json!({"reason": "expired"}));
         sessions.handle(close.clone()).await;
         sessions.handle(close).await;

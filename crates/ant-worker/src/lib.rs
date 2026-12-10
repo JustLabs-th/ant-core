@@ -3,5 +3,6 @@
 
 pub mod credential;
 pub mod enroll;
+pub mod homes;
 pub mod link;
 pub mod sessions;
