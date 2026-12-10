@@ -15,7 +15,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::company;
 
-use crate::codex_gateway::{CompanyGateway, LOCAL_KEY, PROVIDER};
+use crate::codex_gateway::{CompanyGateway, LOCAL_KEY};
+use ant_codex::provider::PROVIDER;
 use ant_codex::policy::Policy;
 use crate::{home, skills};
 
@@ -329,7 +330,7 @@ async fn company_model_catalog(app: &AppHandle, home: &Path) -> Result<PathBuf, 
             (name, info)
         })
         .collect();
-    let catalog = crate::codex_models::queen_catalog(&source, &models)?;
+    let catalog = ant_codex::catalog::queen_catalog(&source, &models)?;
     let path = home.join("queen-models.json");
     tokio::fs::write(&path, catalog.to_string())
         .await
