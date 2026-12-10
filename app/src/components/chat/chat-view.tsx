@@ -73,9 +73,6 @@ interface ChatViewProps {
   onStop?: () => void;
 }
 
-/** The turn stopped at the step limit (settings `max_steps`): the work is not done, only paused. */
-const hitStepLimit = (message: Message) =>
-  message.outcome === 'failed' && (message.errors ?? []).some(error => /steps without finishing/.test(error));
 
 function CopyMessageButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -239,24 +236,9 @@ export function ChatView({
                             detail={message.segments.flatMap(s => (s.kind === 'thinking' && s.running ? [s.text] : []))[0]}
                           />
                         )}
-                        {hitStepLimit(message) ? (
-                          <p className="text-sm text-muted-foreground">
-                            Paused: {message.errors?.[0]?.replace(/^.*?(stopped after)/i, '$1')}. Press Continue to keep going.
-                          </p>
-                        ) : (
-                          message.errors?.map((stack, index) => <StackTrace key={index} stack={stack} defaultOpen />)
-                        )}
-                        {!message.running && message.outcome && !hitStepLimit(message) && (
+                        {message.errors?.map((stack, index) => <StackTrace key={index} stack={stack} defaultOpen />)}
+                        {!message.running && message.outcome && (
                           <TurnSummary outcome={message.outcome} elapsedMs={message.elapsedMs} tokens={message.tokens} />
-                        )}
-                        {!running && message === messages.at(-1) && hitStepLimit(message) && (
-                          <button
-                            type="button"
-                            onClick={() => void onSend('Continue where you left off.', [])}
-                            className="w-fit rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
-                          >
-                            Continue
-                          </button>
                         )}
                       </>
                     ) : (
