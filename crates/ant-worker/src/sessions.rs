@@ -25,10 +25,11 @@ pub type Started = Result<(Arc<AppServer>, Unasked, Value), String>;
 /// Starts a Codex for one session.
 pub type Start = Box<dyn Fn(Opening) -> Pin<Box<dyn Future<Output = Started> + Send>> + Send + Sync>;
 
-/// Who opened a session and the Codex policy it runs under.
+/// Who opened a session, the Codex policy it runs under, and the token its Codex calls queen with.
 pub struct Opening {
     pub person: String,
     pub policy: Arc<Policy>,
+    pub token: String,
 }
 
 impl Opening {
@@ -39,7 +40,9 @@ impl Opening {
         let codex = body.get("codex").filter(|codex| !codex.is_null()).cloned();
         let codex = codex.ok_or("Queen sent no Codex policy for this session. Update Queen, or ask its administrator.")?;
         let policy = NativePolicy::decode(codex)?.compile()?;
-        Ok(Self { person, policy: Arc::new(policy) })
+        let token = body.get("token").and_then(Value::as_str).filter(|token| !token.is_empty());
+        let token = token.ok_or("Queen sent no session token, so Codex could not call it. Update Queen.")?.to_owned();
+        Ok(Self { person, policy: Arc::new(policy), token })
     }
 }
 
@@ -336,7 +339,7 @@ mod tests {
     }
 
     fn open_frame(session: &str) -> Frame {
-        Frame::in_session(kind::OPEN, session, "o1", json!({"person": {"id": "u1"}, "params": {}, "codex": codex_policy()}))
+        Frame::in_session(kind::OPEN, session, "o1", json!({"person": {"id": "u1"}, "params": {}, "codex": codex_policy(), "token": "ws_test"}))
     }
 
     fn request(session: &str, n: u64, id: &str, method: &str) -> Frame {
@@ -393,6 +396,29 @@ mod tests {
         sessions.handle(request("ses_1", 1, "r1", "model/list")).await;
         assert!(next(&mut rx).await.body["error"].as_str().unwrap().contains("no Codex policy"));
         assert!(!*started.lock().unwrap(), "Codex was started without a policy");
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_token_does_not_start_codex() {
+        let sessions = Sessions::new(Box::new(|_| Box::pin(async { Err("unreachable".to_string()) })));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.attach(tx, &[]);
+        let mut open = open_frame("ses_1");
+        open.body.as_object_mut().unwrap().remove("token");
+        sessions.handle(open).await;
+        assert!(next(&mut rx).await.body["error"].as_str().unwrap().contains("no session token"));
+    }
+
+    #[tokio::test]
+    async fn the_session_token_reaches_the_codex_it_starts() {
+        let seen = Arc::new(Mutex::new(String::new()));
+        let record = seen.clone();
+        let sessions = Sessions::new(Box::new(move |opening: Opening| {
+            *record.lock().unwrap() = opening.token;
+            Box::pin(async { Err("not started in this test".to_string()) })
+        }));
+        sessions.handle(open_frame("ses_1")).await;
+        assert_eq!(*seen.lock().unwrap(), "ws_test");
     }
 
     #[tokio::test]

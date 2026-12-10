@@ -1,23 +1,27 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use ant_codex::{AppServer, Launch};
 use ant_worker::credential::Credential;
-use ant_worker::sessions::{Opening, Sessions, Start};
-use ant_worker::{enroll, homes, link};
+use ant_worker::launch::{self, Setup};
+use ant_worker::sessions::{Sessions, Start};
+use ant_worker::{enroll, link};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(name = "ant-worker", version, about = "Runs Codex on an edge machine, driven through ant-queen")]
 struct Cli {
-    /// Where the worker keeps its credential and Codex's home, `codex` (default: ~/.ant-worker, or ANT_WORKER_HOME).
-    /// Codex's config.toml there names its model provider; each person gets a copy in a Codex home of their own,
-    /// `people/<hash>`. The sandbox, approvals and command rules come from queen with each session.
+    /// Where the worker keeps its credential and each person's Codex home, `people/<hash>` (default: ~/.ant-worker,
+    /// or ANT_WORKER_HOME). The model provider, sandbox, approvals and command rules come from queen with each session.
     #[arg(long, global = true, env = "ANT_WORKER_HOME")]
     home: Option<PathBuf>,
     /// The Codex binary (default: `codex` on the PATH).
     #[arg(long, global = true, env = "ANT_CODEX_BIN", default_value = "codex")]
     codex: PathBuf,
+    /// Codex's model catalog, `models.json` for the Codex version in use (default: codex/models.json in the home).
+    /// Each person's catalog of queen's models is built from it.
+    #[arg(long, global = true, env = "ANT_CODEX_CATALOG")]
+    catalog: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -44,28 +48,10 @@ fn home(given: Option<PathBuf>) -> Result<PathBuf> {
     Ok(PathBuf::from(user).join(".ant-worker"))
 }
 
-/// Each session gets its own Codex app-server, in the Codex home of the person who opened it and under the policy
-/// queen sent. A machine whose own Codex requirements refuse that policy does not start one.
-fn start_codex(binary: PathBuf, worker_home: PathBuf) -> Start {
-    Box::new(move |opening: Opening| {
-        let binary = binary.clone();
-        let worker_home = worker_home.clone();
-        Box::pin(async move {
-            let home = homes::person_home(&worker_home, &opening.person);
-            homes::prepare(&worker_home.join("codex"), &home, &opening.policy).await?;
-            let launch = Launch {
-                binary,
-                home,
-                config: opening.policy.overrides.clone(),
-                env: Vec::new(),
-                client: "ant-worker",
-                version: env!("CARGO_PKG_VERSION"),
-            };
-            let (server, unasked, init) = AppServer::start(launch).await?;
-            opening.policy.check_machine(&server).await?;
-            Ok((server, unasked, init))
-        })
-    })
+/// Each session gets its own Codex app-server, started by `launch` for the person who opened it.
+fn start_codex(setup: Setup) -> Start {
+    let setup = Arc::new(setup);
+    Box::new(move |opening| Box::pin(launch::start(setup.clone(), opening)))
 }
 
 #[tokio::main]
@@ -82,7 +68,9 @@ async fn main() -> Result<()> {
         }
         Command::Run => {
             let credential = Credential::load(&home)?;
-            let sessions = Sessions::new(start_codex(cli.codex, home.clone()));
+            let catalog = cli.catalog.unwrap_or_else(|| home.join("codex").join("models.json"));
+            let setup = Setup { binary: cli.codex, home: home.clone(), catalog, server: credential.server.clone() };
+            let sessions = Sessions::new(start_codex(setup));
             link::run(credential, sessions).await
         }
     }

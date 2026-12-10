@@ -1,7 +1,7 @@
 //! Each person who drives this worker gets a Codex home of their own. Codex reads every rules file in its home, so a
 //! shared home would apply one person's command rules to everyone; it also keeps one person's chats out of another's
-//! `thread/list`. The worker's own Codex home holds the `config.toml` that names the model provider; each person's
-//! home gets a fresh copy of it at every session, so a change to it reaches everyone.
+//! `thread/list`. Queen is the model provider of every session (`launch`), so no `config.toml` is copied in: a
+//! provider of the machine's own would bypass the person's models, limits and request log.
 
 use std::path::{Path, PathBuf};
 
@@ -15,18 +15,11 @@ pub fn person_home(worker_home: &Path, person: &str) -> PathBuf {
     worker_home.join("people").join(name)
 }
 
-/// Makes `person`'s Codex home ready for a session under `policy`: the worker's `config.toml` and the policy's
-/// command rules.
-pub async fn prepare(worker_codex_home: &Path, person_home: &Path, policy: &Policy) -> Result<(), String> {
+/// Makes `person`'s Codex home ready for a session under `policy`: the policy's command rules.
+pub async fn prepare(person_home: &Path, policy: &Policy) -> Result<(), String> {
     tokio::fs::create_dir_all(person_home)
         .await
         .map_err(|error| format!("cannot create {}: {error}", person_home.display()))?;
-    let config = worker_codex_home.join("config.toml");
-    if tokio::fs::try_exists(&config).await.unwrap_or(false) {
-        tokio::fs::copy(&config, person_home.join("config.toml"))
-            .await
-            .map_err(|error| format!("cannot copy {} for this person: {error}", config.display()))?;
-    }
     policy.write_rules(person_home).await
 }
 
@@ -58,16 +51,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_persons_home_gets_the_workers_provider_and_only_their_own_rules() {
+    async fn a_persons_home_gets_only_their_own_rules_and_no_provider_of_the_machines() {
         let worker = tempfile::tempdir().unwrap();
-        tokio::fs::write(worker.path().join("config.toml"), "model_provider = \"queen\"\n").await.unwrap();
+        tokio::fs::create_dir_all(worker.path().join("codex")).await.unwrap();
+        tokio::fs::write(worker.path().join("codex/config.toml"), "model_provider = \"local\"\n").await.unwrap();
         let alice = person_home(worker.path(), "u_alice");
         let bob = person_home(worker.path(), "u_bob");
-        prepare(worker.path(), &alice, &policy(json!([{"prefix": ["git", "push"], "decision": "forbidden"}]))).await.unwrap();
-        prepare(worker.path(), &bob, &policy(json!([]))).await.unwrap();
+        prepare(&alice, &policy(json!([{"prefix": ["git", "push"], "decision": "forbidden"}]))).await.unwrap();
+        prepare(&bob, &policy(json!([]))).await.unwrap();
 
-        let config = tokio::fs::read_to_string(alice.join("config.toml")).await.unwrap();
-        assert_eq!(config, "model_provider = \"queen\"\n");
+        assert!(!alice.join("config.toml").exists(), "queen is the provider; the machine's own config is not copied");
         let alice_rules = tokio::fs::read_to_string(alice.join("rules/ant-company.rules")).await.unwrap();
         let bob_rules = tokio::fs::read_to_string(bob.join("rules/ant-company.rules")).await.unwrap();
         assert!(alice_rules.contains("git"), "{alice_rules}");
