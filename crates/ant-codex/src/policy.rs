@@ -179,6 +179,92 @@ pub fn without_overrides(method: &str, params: &mut Value) {
 mod tests {
     use super::*;
 
+    /// A v1 policy as Queen sends it, with `changes` applied.
+    fn policy(changes: Value) -> Policy {
+        let mut value = json!({
+            "version": 1, "sandbox": "workspace-write", "approvals": "on-request",
+            "writable_roots": [], "network": {"enabled": false},
+            "commands": {"enabled": true, "rules": []},
+            "web_search": "disabled", "instructions": ""
+        });
+        for (key, change) in changes.as_object().into_iter().flatten() {
+            value[key] = change.clone();
+        }
+        NativePolicy::decode(value).unwrap().compile().unwrap()
+    }
+
+    #[test]
+    fn refuses_an_approval_policy_the_machine_does_not_allow() {
+        let never = policy(json!({"approvals": "never"}));
+        let managed = json!({"requirements": {"allowedApprovalPolicies": ["on-request", "untrusted"]}});
+        let error = never.check_requirements(&managed).unwrap_err();
+        assert!(error.contains("on-request, untrusted") && error.contains("never"), "{error}");
+        let allows = json!({"requirements": {"allowedApprovalPolicies": ["never", "on-request"]}});
+        assert!(never.check_requirements(&allows).is_ok());
+        for unmanaged in [json!({"requirements": null}), json!({"requirements": {"allowedApprovalPolicies": null}})] {
+            assert!(never.check_requirements(&unmanaged).is_ok());
+        }
+    }
+
+    #[test]
+    fn rejects_a_thread_that_is_looser_than_the_policy() {
+        let read_only = policy(json!({"sandbox": "read-only", "approvals": "never"}));
+        let correct = json!({"sandbox": {"type": "readOnly", "networkAccess": false}, "approvalPolicy": "never"});
+        let relaxed = json!({"sandbox": {"type": "readOnly", "networkAccess": false}, "approvalPolicy": "on-request"});
+        let wider = json!({"sandbox": {"type": "workspaceWrite", "networkAccess": false}, "approvalPolicy": "never"});
+        for method in ["thread/start", "thread/resume", "thread/fork"] {
+            assert_eq!(read_only.verify_thread(method, &correct), Ok(None));
+            assert!(read_only.verify_thread(method, &relaxed).is_err());
+            assert!(read_only.verify_thread(method, &wider).is_err());
+            assert!(read_only.verify_thread(method, &json!({})).is_err());
+        }
+        assert_eq!(read_only.verify_thread("thread/read", &json!({})), Ok(None), "only opening a thread is checked");
+    }
+
+    #[test]
+    fn managed_sessions_refuse_local_config_writes() {
+        let managed = policy(json!({}));
+        for method in ["config/value/write", "config/batchWrite", "experimentalFeature/enablement/set"] {
+            assert!(managed.apply(method, &mut json!({})).is_err());
+        }
+        assert!(managed.apply("config/mcpServer/reload", &mut json!({})).is_ok());
+    }
+
+    #[test]
+    fn every_thread_is_told_the_policys_sandbox_and_approvals() {
+        let managed = policy(json!({"approvals": "untrusted"}));
+        // A thread made earlier under another approval policy would keep it on resume unless told otherwise.
+        for method in ["thread/start", "thread/resume", "thread/fork"] {
+            let mut params = json!({"threadId": "t", "sandbox": "danger-full-access"});
+            without_overrides(method, &mut params);
+            managed.apply(method, &mut params).unwrap();
+            assert_eq!(
+                (&params["sandbox"], &params["approvalPolicy"], &params["approvalsReviewer"]),
+                (&json!("workspace-write"), &json!("untrusted"), &json!("user")),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_companys_instructions_come_before_the_projects() {
+        let managed = policy(json!({"instructions": " Answer in Thai. "}));
+        let launched = managed.overrides.iter().find(|(key, _)| key == "developer_instructions").map(|(_, value)| value);
+        assert_eq!(launched, Some(&json!("# Company instructions\nAnswer in Thai.")));
+        let mut start = json!({"cwd": "C:/work", "developerInstructions": "Use tabs."});
+        managed.apply("thread/start", &mut start).unwrap();
+        assert_eq!(start["developerInstructions"], "# Company instructions\nAnswer in Thai.\n\nUse tabs.");
+        let mut bare = json!({"cwd": "C:/work"});
+        managed.apply("thread/fork", &mut bare).unwrap();
+        assert_eq!(bare["developerInstructions"], "# Company instructions\nAnswer in Thai.");
+        let mut resume = json!({"threadId": "t"});
+        managed.apply("thread/resume", &mut resume).unwrap();
+        assert!(resume.get("developerInstructions").is_none(), "a resumed thread keeps the instructions it has");
+        let mut turn = json!({"threadId": "t"});
+        managed.apply("turn/start", &mut turn).unwrap();
+        assert_eq!(turn, json!({"threadId": "t"}));
+    }
+
     #[test]
     fn a_request_cannot_loosen_the_session() {
         let mut start = json!({"cwd": "C:/work", "sandbox": "danger-full-access", "approvalPolicy": "never",
@@ -192,5 +278,36 @@ mod tests {
         let mut other = json!({"threadId": "t", "sandbox": "x"});
         without_overrides("thread/read", &mut other);
         assert_eq!(other["sandbox"], "x");
+    }
+
+    /// Starts the real Codex under a v1 policy, checks the machine's requirements and opens a thread under it, as
+    /// ant-drones and ant-worker do.
+    #[tokio::test]
+    #[ignore = "requires the Codex CLI on PATH"]
+    async fn a_v1_policy_opens_a_real_codex_thread() {
+        use crate::Launch;
+
+        let managed = policy(json!({}));
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = managed.overrides.clone();
+        config.push(("features.daemon_auto_start".into(), json!(false)));
+        let (server, _events, init) = AppServer::start(Launch {
+            binary: "codex".into(),
+            home: home.path().to_owned(),
+            config,
+            env: vec![],
+            client: "ant-codex-policy-test",
+            version: env!("CARGO_PKG_VERSION"),
+        })
+        .await
+        .unwrap();
+        managed.check_machine(&server).await.unwrap();
+        let result = request(&server, Some(&managed), "thread/start", json!({"cwd": workspace.path()})).await;
+        server.stop().await;
+        let result = result.unwrap();
+        assert!(init["userAgent"].as_str().unwrap().contains("ant-codex-policy-test"));
+        assert!(result["thread"]["id"].as_str().is_some());
+        assert!(result["thread"].get("companyPolicyNotice").is_none(), "Codex applied the policy as asked");
     }
 }
