@@ -53,7 +53,7 @@ impl Policy {
 
     /// Codex can normalize requested settings because of its own requirements.
     pub fn verify_thread(&self, method: &str, response: &Value) -> Result<Option<&'static str>, String> {
-        if !matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
+        if !opens_thread(method) {
             return Ok(None);
         }
         let sandbox = if self.sandbox == "read-only" { "readOnly" } else { "workspaceWrite" };
@@ -88,7 +88,7 @@ impl Policy {
         if matches!(method, "config/value/write" | "config/batchWrite" | "experimentalFeature/enablement/set") {
             return Err("Codex settings are managed by Queen. Change them in the company configuration.".into());
         }
-        if !matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
+        if !opens_thread(method) {
             return Ok(());
         }
         let params = params.as_object_mut().ok_or("A managed thread requires an object with thread parameters.")?;
@@ -151,6 +151,11 @@ pub async fn request(server: &AppServer, policy: Option<&Policy>, method: &str, 
         }
     }
     Ok(response)
+}
+
+/// Whether a request opens a thread: the requests a policy is put on and checked against.
+pub fn opens_thread(method: &str) -> bool {
+    matches!(method, "thread/start" | "thread/resume" | "thread/fork")
 }
 
 /// The company's instructions as the block Codex is given before a project's own.

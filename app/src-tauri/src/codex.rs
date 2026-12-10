@@ -36,6 +36,26 @@ struct Connection {
 
 static CONNECTIONS: AtomicU64 = AtomicU64::new(1000);
 
+const POLICY_CHANGED: &str = "Your company's Drones policy changed. Press Reconnect to work under the new one.";
+
+/// What may happen to a thread about to open in a session started under `running`, now that Queen says `latest`.
+#[derive(Debug, PartialEq)]
+enum ThreadGate {
+    Open,
+    /// Queen gave no policy (none published, or it could not be read): no thread opens, and Queen's reason is shown.
+    Refuse(String),
+    /// Queen's policy changed: this Codex must stop and start again under the new one.
+    Restart,
+}
+
+fn thread_gate(running: &Policy, latest: Result<Policy, String>) -> ThreadGate {
+    match latest {
+        Ok(latest) if latest == *running => ThreadGate::Open,
+        Ok(_) => ThreadGate::Restart,
+        Err(why) => ThreadGate::Refuse(why),
+    }
+}
+
 /// The folder Codex keeps its sessions and `AGENTS.md` in: the one a developer names in `ANT_CODEX_HOME` (with its
 /// own provider in its `config.toml`), else `codex-company` in Ant's home, used with the company sign-in.
 fn configured_home(ant_home: &Path, codex_home: Option<&std::ffi::OsStr>) -> (PathBuf, bool) {
@@ -237,6 +257,18 @@ impl Codex {
             return Err("Rewind is unavailable in Codex sessions.".into());
         }
         let connection = self.active().await?;
+        if let Some(running) = connection.policy.as_ref().filter(|_| ant_codex::policy::opens_thread(method)) {
+            // Codex keeps the policy it was started with, so a thread opens only while Queen still says the same.
+            let latest = company::refresh_catalog(&home::ant_home()?).await.and_then(|(_, config)| config.policy());
+            match thread_gate(running, latest) {
+                ThreadGate::Open => {}
+                ThreadGate::Refuse(why) => return Err(why),
+                ThreadGate::Restart => {
+                    connection.server.stop().await;
+                    return Err(POLICY_CHANGED.into());
+                }
+            }
+        }
         if method == "command/list" {
             // The window's `/` list: the skills Codex finds for this folder.
             let cwds: Vec<&str> = params["cwd"].as_str().into_iter().collect();
@@ -344,6 +376,27 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn policy(sandbox: &str) -> Policy {
+        ant_codex::policy::NativePolicy::decode(json!({
+            "version": 1, "sandbox": sandbox, "approvals": "on-request",
+            "writable_roots": [], "network": {"enabled": false},
+            "commands": {"enabled": true, "rules": []},
+            "web_search": "disabled", "instructions": ""
+        }))
+        .unwrap()
+        .compile()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_thread_opens_only_under_the_policy_queen_still_gives() {
+        let running = policy("workspace-write");
+        assert_eq!(thread_gate(&running, Ok(policy("workspace-write"))), ThreadGate::Open);
+        assert_eq!(thread_gate(&running, Ok(policy("read-only"))), ThreadGate::Restart, "a published change restarts Codex");
+        let unpublished = "No Drones policy is published yet.".to_owned();
+        assert_eq!(thread_gate(&running, Err(unpublished.clone())), ThreadGate::Refuse(unpublished));
+    }
     use std::ffi::OsStr;
 
     #[test]
