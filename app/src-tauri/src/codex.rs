@@ -67,12 +67,12 @@ impl Codex {
             // Ask queen now for the person's models and the company's settings: the window may not have
             // loaded them yet, and Codex keeps what it is started with.
             let (_, company_config) = company::refresh_catalog(&ant_home).await?;
-            let policy = CodexPolicy::checked(&company_config)?;
+            let policy = codex_policy::checked(&company_config)?;
             let gateway = CompanyGateway::start(ant_home.clone()).await?;
             tokio::fs::create_dir_all(&home)
                 .await
                 .map_err(|error| error.to_string())?;
-            write_company_rules(&home, &policy.rules).await?;
+            policy.write_rules(&home).await?;
             (Some(gateway), Some(policy))
         } else {
             if !home.is_absolute() || !home.join("config.toml").is_file() {
@@ -124,14 +124,7 @@ impl Codex {
         }
         let (server, mut incoming, init) = AppServer::start(launch).await?;
         if let Some(policy) = policy.as_ref() {
-            let checked = match server.request("configRequirements/read", Value::Null).await {
-                Ok(requirements) => policy.check_requirements(&requirements),
-                Err(error) => Err(format!("Could not read this computer's Codex requirements: {error}")),
-            };
-            if let Err(error) = checked {
-                server.stop().await;
-                return Err(error);
-            }
+            policy.check_machine(&server).await?;
         }
         // Skills made with the Ant engine stay where they are; Codex looks there too.
         let old_skills = ant_home.join(skills::OLD_ROOT);
@@ -224,7 +217,7 @@ impl Codex {
         Ok(())
     }
 
-    pub async fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         if company_sso() {
             match method {
                 "account/read" => return Ok(json!({"account": {"type": "company"}})),
@@ -250,22 +243,7 @@ impl Codex {
             let listed = connection.server.request("skills/list", json!({"cwds": cwds})).await?;
             return Ok(skill_commands(&listed));
         }
-        codex_policy::without_overrides(method, &mut params);
-        if let Some(policy) = connection.policy.as_ref() {
-            policy.apply(method, &mut params)?;
-        }
-        let mut response = connection.server.request(method, params).await?;
-        if let Some(policy) = connection.policy.as_ref() {
-            match policy.verify_thread(method, &response) {
-                Ok(Some(notice)) => response["thread"]["companyPolicyNotice"] = json!(notice),
-                Ok(None) => {}
-                Err(error) => {
-                    connection.server.stop().await;
-                    return Err(error);
-                }
-            }
-        }
-        Ok(response)
+        ant_codex::policy::request(&connection.server, connection.policy.as_ref(), method, params).await
     }
 
     /// The connected Codex's user agent, which names its version.
@@ -300,17 +278,6 @@ fn skill_commands(listed: &Value) -> Value {
         .map(|skill| json!({"name": skill["name"], "description": skill["description"], "kind": "skill", "path": skill["path"]}))
         .collect();
     json!({"data": data})
-}
-
-/// Puts the commands the company forbids where Codex reads its rules, replacing what an earlier start wrote, so a
-/// rule the company removed stops applying too.
-async fn write_company_rules(home: &Path, rules: &str) -> Result<(), String> {
-    let dir = home.join("rules");
-    let write = async {
-        tokio::fs::create_dir_all(&dir).await?;
-        tokio::fs::write(dir.join("ant-company.rules"), rules).await
-    };
-    write.await.map_err(|error| format!("could not write the company's command rules for Codex: {error}"))
 }
 
 async fn company_model_catalog(app: &AppHandle, home: &Path) -> Result<PathBuf, String> {

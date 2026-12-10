@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{CodexPolicy, company_instructions};
+use super::{Policy, company_instructions};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +48,7 @@ impl NativePolicy {
         })
     }
 
-    pub(super) fn compile(&self) -> Result<CodexPolicy, String> {
+    pub fn compile(&self) -> Result<Policy, String> {
         if self.version != 1 {
             return Err("Queen sent an unsupported Codex policy version.".into());
         }
@@ -117,7 +117,7 @@ impl NativePolicy {
                 json!(company_instructions(&instructions)),
             ));
         }
-        Ok(CodexPolicy {
+        Ok(Policy {
             overrides,
             instructions,
             rules,
