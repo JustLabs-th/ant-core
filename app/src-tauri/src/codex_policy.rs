@@ -25,7 +25,8 @@ pub struct CodexPolicy {
     /// Codex's sandbox mode and approval policy, given to each thread as well as at launch (see [`Self::apply`]).
     sandbox: &'static str,
     approval: &'static str,
-    native_network: Option<bool>,
+    /// Whether commands get the network, checked on each thread like the sandbox and approvals.
+    network: bool,
 }
 
 impl CodexPolicy {
@@ -84,7 +85,7 @@ impl CodexPolicy {
         if !instructions.is_empty() {
             overrides.push(("developer_instructions".to_owned(), json!(company_instructions(&instructions))));
         }
-        Self { overrides, instructions, rules: rules_file(&tools.forbidden), unapplied: tools.unapplied, sandbox, approval, native_network: None }
+        Self { overrides, instructions, rules: rules_file(&tools.forbidden), unapplied: tools.unapplied, sandbox, approval, network: false }
     }
 
     /// Refuses before any thread when the machine's Codex requirements (`configRequirements/read`, from a managed
@@ -113,14 +114,9 @@ impl CodexPolicy {
         let sandbox = if self.sandbox == "read-only" { "readOnly" } else { "workspaceWrite" };
         let actual_sandbox = response.pointer("/sandbox/type").and_then(Value::as_str);
         let actual_approval = response["approvalPolicy"].as_str();
-        let stricter_sandbox = self.native_network.is_some()
-            && sandbox == "workspaceWrite" && actual_sandbox == Some("readOnly");
+        let stricter_sandbox = sandbox == "workspaceWrite" && actual_sandbox == Some("readOnly");
         let network = response.pointer("/sandbox/networkAccess").and_then(Value::as_bool);
-        let network_is_safe = match self.native_network {
-            Some(false) => network == Some(false),
-            Some(true) => network.is_some(),
-            _ => true,
-        };
+        let network_is_safe = if self.network { network.is_some() } else { network == Some(false) };
         if (actual_sandbox != Some(sandbox) && !stricter_sandbox)
             || actual_approval != Some(self.approval)
             || !network_is_safe
@@ -133,7 +129,7 @@ impl CodexPolicy {
                 network.map_or("unknown", |enabled| if enabled { "enabled" } else { "disabled" })
             ));
         }
-        let narrower_network = self.native_network == Some(true) && network == Some(false);
+        let narrower_network = self.network && network == Some(false);
         Ok((stricter_sandbox || narrower_network).then_some(
             "This Codex session uses a stricter sandbox or network policy than Queen requested.",
         ))
@@ -278,13 +274,26 @@ mod tests {
     #[test]
     fn rejects_effective_thread_policy_mismatch() {
         let policy = CodexPolicy::checked(&company("plan", "never")).unwrap();
-        let correct = json!({"sandbox": {"type": "readOnly"}, "approvalPolicy": "never"});
-        let relaxed = json!({"sandbox": {"type": "readOnly"}, "approvalPolicy": "on-request"});
+        let correct = json!({"sandbox": {"type": "readOnly", "networkAccess": false}, "approvalPolicy": "never"});
+        let relaxed = json!({"sandbox": {"type": "readOnly", "networkAccess": false}, "approvalPolicy": "on-request"});
         for method in ["thread/start", "thread/resume", "thread/fork"] {
             assert!(policy.verify_thread(method, &correct).is_ok());
             assert!(policy.verify_thread(method, &relaxed).is_err());
             assert!(policy.verify_thread(method, &json!({})).is_err());
         }
+    }
+
+    #[test]
+    fn the_legacy_path_checks_network_and_accepts_a_stricter_sandbox_like_the_native_one() {
+        let policy = CodexPolicy::checked(&ClientConfig::default()).unwrap();
+        let asked = json!({"sandbox": {"type": "workspaceWrite", "networkAccess": false}, "approvalPolicy": "never"});
+        assert_eq!(policy.verify_thread("thread/start", &asked), Ok(None));
+        let mut with_network = asked.clone();
+        with_network["sandbox"]["networkAccess"] = json!(true);
+        assert!(policy.verify_thread("thread/start", &with_network).is_err(), "legacy commands never get the network");
+        let mut read_only = asked;
+        read_only["sandbox"]["type"] = json!("readOnly");
+        assert!(policy.verify_thread("thread/resume", &read_only).unwrap().is_some(), "stricter proceeds with a notice");
     }
 
     #[test]
@@ -300,19 +309,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "requires the Codex CLI on PATH"]
-    async fn supported_company_policy_opens_a_real_codex_thread() {
+    /// Starts the real Codex with the policy, opens a thread, and checks it the way `codex.rs` does.
+    async fn open_a_real_codex_thread(policy: CodexPolicy) {
         use ant_codex::{AppServer, Launch};
 
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let policy = NativePolicy::decode(json!({
-            "version": 1, "sandbox": "workspace-write", "approvals": "on-request",
-            "writable_roots": [], "network": {"enabled": false},
-            "commands": {"enabled": true, "rules": []},
-            "web_search": "disabled", "instructions": ""
-        })).unwrap().compile().unwrap();
         let mut config = policy.overrides.clone();
         config.push(("features.daemon_auto_start".into(), json!(false)));
         let (server, _events, init) = AppServer::start(Launch {
@@ -335,6 +337,26 @@ mod tests {
         assert!(init["userAgent"].as_str().unwrap().contains("ant-drones-policy-test"));
         assert!(result["thread"]["id"].as_str().is_some());
         policy.verify_thread("thread/start", &result).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Codex CLI on PATH"]
+    async fn supported_company_policy_opens_a_real_codex_thread() {
+        open_a_real_codex_thread(NativePolicy::decode(json!({
+            "version": 1, "sandbox": "workspace-write", "approvals": "on-request",
+            "writable_roots": [], "network": {"enabled": false},
+            "commands": {"enabled": true, "rules": []},
+            "web_search": "disabled", "instructions": ""
+        })).unwrap().compile().unwrap())
+        .await;
+    }
+
+    /// The legacy fields stay the fallback until Step 6 of Queen's `docs/codex-policy.md`, so they keep a real test.
+    /// `sandbox_outside: ask` gives `on-request`, which the managed review machine allows.
+    #[tokio::test]
+    #[ignore = "requires the Codex CLI on PATH"]
+    async fn legacy_company_policy_opens_a_real_codex_thread() {
+        open_a_real_codex_thread(CodexPolicy::checked(&company("auto", "ask")).unwrap()).await;
     }
 
     #[test]
