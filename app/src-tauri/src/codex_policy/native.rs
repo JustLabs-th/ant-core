@@ -124,7 +124,7 @@ impl NativePolicy {
             unapplied: vec![],
             sandbox,
             approval,
-            native_network: Some(self.network.enabled),
+            network: self.network.enabled,
         })
     }
 }
