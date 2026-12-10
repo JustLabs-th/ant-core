@@ -123,6 +123,7 @@ dependencies = [
 name = "ant-codex"
 version = "0.3.40"
 dependencies = [
+ "serde",
  "serde_json",
  "tokio",
 ]

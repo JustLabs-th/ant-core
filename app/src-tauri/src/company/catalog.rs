@@ -251,7 +251,7 @@ mod tests {
             }
         });
         let config = decode_policy(body.clone()).unwrap();
-        assert!(crate::codex_policy::CodexPolicy::checked(&config).is_ok());
+        assert!(crate::codex_policy::checked(&config).is_ok());
         body["codex"]["version"] = json!(2);
         assert!(decode_policy(body).unwrap_err().contains("version"));
     }

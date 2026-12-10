@@ -275,7 +275,7 @@ mod tests {
             .unwrap();
         let (models, config) = company::refresh_catalog(home.path()).await.unwrap();
         assert_eq!(models, ["fixture-model"]);
-        let policy = crate::codex_policy::CodexPolicy::checked(&config).unwrap();
+        let policy = crate::codex_policy::checked(&config).unwrap();
         let mut thread = json!({});
         policy.apply("thread/start", &mut thread).unwrap();
         assert_eq!(thread["sandbox"], "workspace-write");
