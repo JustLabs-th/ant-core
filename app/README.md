@@ -39,8 +39,9 @@ pnpm build
   (commands, patches, questions, more access) become approval cards (`ant_codex::requests`).
 - `codex_gateway.rs` is a local bridge on 127.0.0.1 that forwards Codex's model and MCP calls to ant-queen with
   a fresh access token, so the person's sign-in never enters Codex's environment.
-- `codex_policy.rs` turns the company's settings from queen into Codex's sandbox and approval policy at launch.
-  Startup requires a valid Queen policy. The app refuses to open Codex when a mandatory restriction cannot be enforced.
+- The person's Drones policy comes from queen (`/v1/client-config`, `codex`) and is applied by `ant_codex::policy`,
+  shared with ant-worker: config overrides and command rules at launch, the machine's requirements checked, and
+  every thread told the sandbox and approvals and checked. Without a policy the app does not open Codex.
 - `codex_models.rs` builds Codex's model catalog for the company's models.
 - `company/` is the sign-in to ant-queen: discovery, device sign-in, the refresh token in the system credential
   store, access tokens in memory, models and the company's settings, connectors.

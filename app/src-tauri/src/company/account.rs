@@ -11,7 +11,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::catalog::{self, client_config, models, notice, refresh_models};
+use super::catalog::{self, models, notice, refresh_models};
 use super::lock;
 use super::settings::{Config, discover, http, revoke_endpoint, unreachable};
 use super::token::{self, REFRESH, keep_tokens, oauth, refresh_expiry, secs};
@@ -106,7 +106,6 @@ pub fn status(home: &Path) -> Value {
         "models": list,
         "gateway": config.as_ref().ok().map(|c| &c.gateway),
         "notice": notice(),
-        "maxMode": client_config().map(|c| c.max_mode).filter(|m| !m.is_empty()),
     })
 }
 

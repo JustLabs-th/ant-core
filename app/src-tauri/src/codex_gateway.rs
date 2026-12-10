@@ -249,11 +249,12 @@ mod tests {
             }))
             .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"fixture-model"}]})) }))
             .route("/v1/client-config", get(|| async {
-                Json(json!({
-                    "max_mode": "default", "max_steps": 0, "sandbox": "off",
-                    "sandbox_outside": "ask", "sandbox_readable": [], "network_hosts": [],
-                    "paths": [], "deny_rules": [], "tools": {"allow": [], "deny": []}
-                }))
+                Json(json!({"codex": {
+                    "version": 1, "sandbox": "workspace-write", "approvals": "on-request",
+                    "writable_roots": [], "network": {"enabled": false},
+                    "commands": {"enabled": true, "rules": []},
+                    "web_search": "disabled", "instructions": ""
+                }}))
             }))
             .route("/v1/responses", post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
                 if body["model"] == "blocked" {
@@ -275,7 +276,7 @@ mod tests {
             .unwrap();
         let (models, config) = company::refresh_catalog(home.path()).await.unwrap();
         assert_eq!(models, ["fixture-model"]);
-        let policy = crate::codex_policy::checked(&config).unwrap();
+        let policy = config.policy().unwrap();
         let mut thread = json!({});
         policy.apply("thread/start", &mut thread).unwrap();
         assert_eq!(thread["sandbox"], "workspace-write");

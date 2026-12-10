@@ -26,8 +26,6 @@ export interface CompanyStatus {
   gateway?: string | null;
   /** What the company tells people about recording conversations. */
   notice?: string | null;
-  /** The most permissive permission mode the company allows, when it limits it. */
-  maxMode?: string | null;
 }
 
 /** A device sign-in in progress: the code the person confirms in the browser. */

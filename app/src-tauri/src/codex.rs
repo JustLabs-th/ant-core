@@ -16,7 +16,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::company;
 
 use crate::codex_gateway::{CompanyGateway, LOCAL_KEY, PROVIDER};
-use crate::codex_policy::{self, CodexPolicy};
+use ant_codex::policy::Policy;
 use crate::{home, skills};
 
 #[derive(Default)]
@@ -31,7 +31,7 @@ struct Connection {
     info: Mutex<Value>,
     gateway: Mutex<Option<CompanyGateway>>,
     /// The company's settings this session was started with; none for a separately configured Codex home.
-    policy: Option<CodexPolicy>,
+    policy: Option<Policy>,
 }
 
 static CONNECTIONS: AtomicU64 = AtomicU64::new(1000);
@@ -67,7 +67,7 @@ impl Codex {
             // Ask queen now for the person's models and the company's settings: the window may not have
             // loaded them yet, and Codex keeps what it is started with.
             let (_, company_config) = company::refresh_catalog(&ant_home).await?;
-            let policy = codex_policy::checked(&company_config)?;
+            let policy = company_config.policy()?;
             let gateway = CompanyGateway::start(ant_home.clone()).await?;
             tokio::fs::create_dir_all(&home)
                 .await

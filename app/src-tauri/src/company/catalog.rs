@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::codex_policy::NativePolicy;
+use ant_codex::policy::{NativePolicy, Policy};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -20,46 +20,24 @@ pub struct ModelInfo {
     pub images: Option<bool>,
 }
 
-/// The company's settings for the app, set by an ant-queen Owner. Empty values leave the app's defaults. Codex
-/// applies the ones it can (see `codex_policy`); the gateway enforces models, rates, budgets and logging whatever
+/// The company's settings for the app, set by an ant-queen Owner: the person's Drones policy, which Codex applies
+/// (`ant_codex::policy`), and what the app shows. The gateway enforces models, rates, budgets and logging whatever
 /// the app does. Fields ant-queen sends for other clients are ignored.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ClientConfig {
+    /// Always present once decoded (`decode_policy` refuses an answer without one).
     pub codex: Option<NativePolicy>,
     pub default_model: String,
-    pub max_mode: String,
-    pub instructions: String,
     pub notice: String,
     pub retention_days: u32,
     pub capture_encryption: bool,
-    /// Folders besides the project the person's tool set lets the agent work in (absolute paths).
-    pub paths: Vec<String>,
-    /// Whether a command may leave the sandbox: `ask` lets the person approve each one; anything else (`never`, or
-    /// nothing from an older queen) does not.
-    pub sandbox_outside: String,
-    /// The person's tool set: what it allows and denies (tool names, or rules such as `shell(git push:*)`).
-    pub tools: ClientTools,
-    /// Rules that apply to everyone, in the same form as `tools.deny`.
-    pub deny_rules: Vec<String>,
-    pub max_steps: u32,
-    pub sandbox: String,
-    pub sandbox_readable: Vec<String>,
-    pub network_hosts: Vec<String>,
-}
-
-/// A tool set's allow and deny lists, as ant-queen sends them.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct ClientTools {
-    pub allow: Vec<String>,
-    pub deny: Vec<String>,
 }
 
 impl ClientConfig {
-    /// Whether the person may approve a command that runs outside the sandbox.
-    pub fn may_run_outside_sandbox(&self) -> bool {
-        self.sandbox_outside.trim().eq_ignore_ascii_case("ask")
+    /// The person's Drones policy as Codex applies it.
+    pub fn policy(&self) -> Result<Policy, String> {
+        self.codex.as_ref().ok_or_else(no_policy_response)?.compile()
     }
 }
 
@@ -202,26 +180,21 @@ fn invalid_policy_response() -> String {
     "Queen returned an incomplete or invalid company policy. Contact your administrator to check the gateway version.".into()
 }
 
+fn no_policy_response() -> String {
+    "Queen sent no Drones policy. Update Queen, or ask its administrator to publish one on Drones Policy.".into()
+}
+
+/// Reads `/v1/client-config`. Without a Drones policy Codex does not start: Queen says why in `codex_error`, and an
+/// answer with neither is from a Queen too old for this app.
 fn decode_policy(mut body: Value) -> Result<ClientConfig, String> {
-    // Queen has a published Drones policy but could not resolve it for this person. The legacy fields beside it are
-    // for older apps; using them here would bypass the published policy.
     if let Some(error) = body.get("codex_error").and_then(Value::as_str).filter(|error| !error.is_empty()) {
         return Err(error.to_owned());
     }
-    if let Some(native) = body.as_object_mut().and_then(|object| object.remove("codex")) {
-        let codex = NativePolicy::decode(native)?;
-        let mut config: ClientConfig = serde_json::from_value(body).map_err(|_| invalid_policy_response())?;
-        config.codex = Some(codex);
-        return Ok(config);
-    }
-    // These values are explicit in Queen's contract, even when unrestricted. Missing values cannot supply permission.
-    let required = ["max_mode", "max_steps", "sandbox", "sandbox_outside", "sandbox_readable", "network_hosts", "paths", "deny_rules"];
-    if required.iter().any(|key| body.get(key).is_none())
-        || ["/tools/allow", "/tools/deny"].iter().any(|key| body.pointer(key).is_none())
-    {
-        return Err(invalid_policy_response());
-    }
-    serde_json::from_value(body).map_err(|_| invalid_policy_response())
+    let native = body.as_object_mut().and_then(|object| object.remove("codex")).ok_or_else(no_policy_response)?;
+    let codex = NativePolicy::decode(native)?;
+    let mut config: ClientConfig = serde_json::from_value(body).map_err(|_| invalid_policy_response())?;
+    config.codex = Some(codex);
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -229,50 +202,36 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn an_unresolved_published_policy_cannot_fall_back_to_legacy_fields() {
-        let body = json!({
-            "codex_error": "Queen could not resolve your Drones policy (role \"ops\" gives tools but has no published Drones policy).",
-            "max_mode": "", "max_steps": 0, "sandbox": "off", "sandbox_outside": "never", "sandbox_readable": [],
-            "network_hosts": [], "paths": [], "deny_rules": [], "tools": {"allow": [], "deny": []}
-        });
-        assert!(decode_policy(body).unwrap_err().contains("ops"));
+    fn v1() -> Value {
+        json!({
+            "version": 1, "sandbox": "workspace-write", "approvals": "on-request",
+            "writable_roots": [], "network": {"enabled": false},
+            "commands": {"enabled": true, "rules": []},
+            "web_search": "disabled", "instructions": ""
+        })
     }
 
     #[test]
-    fn native_policy_takes_precedence_and_cannot_fall_back_when_invalid() {
-        let mut body = json!({
-            "sandbox": "appcontainer",
-            "codex": {
-                "version": 1, "sandbox": "workspace-write", "approvals": "on-request",
-                "writable_roots": [], "network": {"enabled": false},
-                "commands": {"enabled": true, "rules": []},
-                "web_search": "disabled", "instructions": ""
-            }
-        });
-        let config = decode_policy(body.clone()).unwrap();
-        assert!(crate::codex_policy::checked(&config).is_ok());
-        body["codex"]["version"] = json!(2);
-        assert!(decode_policy(body).unwrap_err().contains("version"));
-    }
-
-    #[test]
-    fn policy_response_requires_explicit_permissions() {
-        let complete = json!({
-            "max_mode": "", "max_steps": 0, "sandbox": "off",
-            "sandbox_outside": "never", "sandbox_readable": [], "network_hosts": [],
-            "paths": [], "deny_rules": [], "tools": {"allow": [], "deny": []}
-        });
-        assert!(decode_policy(complete.clone()).is_ok());
-        for invalid in [json!({}), json!(null), json!([])] {
-            assert!(decode_policy(invalid).is_err());
+    fn codex_does_not_start_without_a_drones_policy() {
+        let unresolved = json!({"codex_error": "Queen could not resolve your Drones policy (role \"ops\" gives tools but has no published Drones policy)."});
+        assert!(decode_policy(unresolved).unwrap_err().contains("ops"));
+        // A Queen too old to send one, or an answer that is not one at all.
+        for answer in [json!({"default_model": "fast", "max_mode": "auto", "tools": {"allow": [], "deny": []}}), json!({}), json!(null), json!([])] {
+            assert!(decode_policy(answer.clone()).is_err(), "{answer}");
         }
-        let mut partial = complete.clone();
-        partial["tools"] = json!({"allow": []});
-        assert!(decode_policy(partial).is_err());
-        let mut malformed = complete;
-        malformed["tools"]["deny"] = json!("*");
-        assert!(decode_policy(malformed).is_err());
+    }
+
+    #[test]
+    fn the_drones_policy_is_decoded_strictly() {
+        let config = decode_policy(json!({"codex": v1(), "default_model": "fast", "notice": "Recorded."})).unwrap();
+        assert_eq!((config.default_model.as_str(), config.notice.as_str()), ("fast", "Recorded."));
+        assert_eq!(config.policy().unwrap().sandbox, "workspace-write");
+        let mut newer = v1();
+        newer["version"] = json!(2);
+        assert!(decode_policy(json!({"codex": newer})).unwrap_err().contains("version"));
+        let mut unknown = v1();
+        unknown["network"]["allowed_domains"] = json!(["example.org"]);
+        assert!(decode_policy(json!({"codex": unknown})).unwrap_err().contains("fields"));
     }
 
     #[test]
@@ -311,18 +270,5 @@ mod tests {
         *lock(&CLIENT) = Some(ClientConfig { notice: "Read the policy.".into(), ..Default::default() });
         assert_eq!(notice().as_deref(), Some("Read the policy."));
         *lock(&CLIENT) = None;
-    }
-
-    #[test]
-    fn only_ask_lets_a_command_leave_the_sandbox_and_unknown_settings_are_ignored() {
-        let said = |text: &str| serde_json::from_value::<ClientConfig>(json!({"sandbox_outside": text})).unwrap();
-        assert!(said("ask").may_run_outside_sandbox());
-        assert!(said(" Ask ").may_run_outside_sandbox());
-        for text in ["never", "", "always", "yes"] {
-            assert!(!said(text).may_run_outside_sandbox(), "{text:?} keeps commands inside");
-        }
-        let full: ClientConfig = serde_json::from_value(json!({"sandbox": "low", "deny_rules": ["x"], "tools": {"deny": ["y"]}, "max_mode": "plan"})).unwrap();
-        assert_eq!(full.max_mode, "plan");
-        assert!(!full.may_run_outside_sandbox(), "a queen that says nothing keeps commands inside");
     }
 }
