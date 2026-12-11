@@ -29,6 +29,8 @@ pub struct Setup {
     pub catalog: PathBuf,
     /// Queen's address, as enrolled.
     pub server: String,
+    /// The worker's own folder: where a session works when the person does not name a folder on this machine.
+    pub folder: PathBuf,
 }
 
 /// Starts the Codex of a session `opening` describes. A person queen gives no model, a missing catalog, or a machine
@@ -44,6 +46,7 @@ pub async fn start(setup: Arc<Setup>, opening: Opening) -> Started {
         config: session_config(&opening.policy, &setup.server, &model, &catalog),
         home,
         env: vec![(OsString::from(TOKEN_ENV), OsString::from(&opening.token))],
+        folder: Some(setup.folder.clone()),
         client: "ant-worker",
         version: env!("CARGO_PKG_VERSION"),
     };

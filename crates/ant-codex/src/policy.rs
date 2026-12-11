@@ -302,6 +302,7 @@ mod tests {
             home: home.path().to_owned(),
             config,
             env: vec![],
+            folder: None,
             client: "ant-codex-policy-test",
             version: env!("CARGO_PKG_VERSION"),
         })

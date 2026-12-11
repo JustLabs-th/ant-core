@@ -121,6 +121,8 @@ impl Codex {
             home: home.clone(),
             config: Vec::new(),
             env: Vec::new(),
+            // Drones names the folder of every thread it starts.
+            folder: None,
             client: "ant-drones",
             version: env!("CARGO_PKG_VERSION"),
         };

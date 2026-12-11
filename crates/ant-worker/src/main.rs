@@ -22,6 +22,10 @@ struct Cli {
     /// Each person's catalog of queen's models is built from it.
     #[arg(long, global = true, env = "ANT_CODEX_CATALOG")]
     catalog: Option<PathBuf>,
+    /// The worker's own folder, where a session works when the person names no folder on this machine (default:
+    /// `work` in the home). Created if missing. Several people's sessions share it.
+    #[arg(long, global = true, env = "ANT_WORKER_FOLDER")]
+    folder: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -80,7 +84,9 @@ async fn main() -> Result<()> {
             let credential = Credential::load(&home)?.reaching(machine_queen()?);
             tracing::info!(server = %credential.server, "reaching queen");
             let catalog = cli.catalog.unwrap_or_else(|| home.join("codex").join("models.json"));
-            let setup = Setup { binary: cli.codex, home: home.clone(), catalog, server: credential.server.clone() };
+            let folder = cli.folder.unwrap_or_else(|| home.join("work"));
+            std::fs::create_dir_all(&folder).with_context(|| format!("cannot create the worker's folder {}", folder.display()))?;
+            let setup = Setup { binary: cli.codex, home: home.clone(), catalog, server: credential.server.clone(), folder };
             let sessions = Sessions::new(start_codex(setup));
             link::run(credential, sessions).await
         }

@@ -24,6 +24,8 @@ pub struct Launch {
     /// Config overrides (`codex -c key=value`); they outrank the home's own `config.toml`.
     pub config: Vec<(String, Value)>,
     pub env: Vec<(OsString, OsString)>,
+    /// The folder Codex runs in, which a thread started without a `cwd` works in; `None` keeps the caller's.
+    pub folder: Option<PathBuf>,
     /// Who is connecting, as Codex's `initialize` asks.
     pub client: &'static str,
     pub version: &'static str,
@@ -65,6 +67,9 @@ impl AppServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(folder) = &launch.folder {
+            command.current_dir(folder);
+        }
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let mut child = command
@@ -211,6 +216,7 @@ mod tests {
             home: std::env::temp_dir(),
             config: Vec::new(),
             env: Vec::new(),
+            folder: None,
             client: "test",
             version: "0",
         };
