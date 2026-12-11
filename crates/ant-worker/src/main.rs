@@ -30,9 +30,10 @@ struct Cli {
 enum Command {
     /// Turn an enrollment token from the Admin UI (Workers → Add) into this machine's credential.
     Enroll {
-        /// Queen's address, for example https://ant-queen.example
+        /// Queen's address, for example https://ant-queen.example (default: the machine's queen.toml, which IT
+        /// deploys and Ant Queen exports).
         #[arg(long)]
-        server: String,
+        server: Option<String>,
         #[arg(long)]
         token: String,
     },
@@ -54,6 +55,11 @@ fn start_codex(setup: Setup) -> Start {
     Box::new(move |opening| Box::pin(launch::start(setup.clone(), opening)))
 }
 
+/// Queen's address from this machine's `queen.toml`, when IT deployed one.
+fn machine_queen() -> Result<Option<String>> {
+    ant_link::queen_file::on_this_machine().map_err(anyhow::Error::msg)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive("ant_worker=info".parse()?)).init();
@@ -61,13 +67,18 @@ async fn main() -> Result<()> {
     let home = home(cli.home)?;
     match cli.command {
         Command::Enroll { server, token } => {
+            let server = match server {
+                Some(server) => server,
+                None => machine_queen()?.context("pass --server, or deploy queen.toml (exported from Ant Queen) on this machine")?,
+            };
             let credential = enroll::enroll(&server, &token).await?;
             credential.save(&home)?;
             println!("Enrolled as {}. Run `ant-worker run` to connect.", credential.worker_id);
             Ok(())
         }
         Command::Run => {
-            let credential = Credential::load(&home)?;
+            let credential = Credential::load(&home)?.reaching(machine_queen()?);
+            tracing::info!(server = %credential.server, "reaching queen");
             let catalog = cli.catalog.unwrap_or_else(|| home.join("codex").join("models.json"));
             let setup = Setup { binary: cli.codex, home: home.clone(), catalog, server: credential.server.clone() };
             let sessions = Sessions::new(start_codex(setup));

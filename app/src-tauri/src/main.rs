@@ -24,7 +24,7 @@ fn main() {
         eprintln!("Ant Code cannot start: {e}");
         std::process::exit(1);
     });
-    company::set_defaults(company::Defaults::from_build());
+    company::set_defaults(company::Defaults::for_this_machine());
     company::use_token_store(std::sync::Arc::new(company::OsTokenStore));
     job::kill_children_on_exit();
     git_tool::add_bundled_to_path();

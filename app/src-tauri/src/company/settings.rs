@@ -1,7 +1,8 @@
-//! Where ant-queen is and how to sign in to it. The one URL fixed when the app is built is the gateway
-//! (`ANT_COMPANY_GATEWAY`, see `scripts/company.env`); the sign-in settings (issuer, client, ant-queen's own sign-in
-//! endpoints) are read from ant-queen's discovery document, so they are set in one place. `ANT_COMPANY_*` variables
-//! at run time still override what the build and ant-queen say.
+//! Where ant-queen is and how to sign in to it. The one address the app needs is the gateway: from the machine's
+//! `queen.toml`, which IT deploys and ant-queen exports (`ant_link::queen_file`), else the one fixed when the app
+//! was built (`ANT_COMPANY_GATEWAY`, see `scripts/company.env`). The sign-in settings (issuer, client, ant-queen's
+//! own sign-in endpoints) are read from ant-queen's discovery document, so they are set in one place.
+//! `ANT_COMPANY_*` variables at run time still override what the machine, the build and ant-queen say.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -10,9 +11,12 @@ use serde_json::Value;
 
 use super::lock;
 
-/// What the build fixed: the gateway above all. Environment variables (`ANT_COMPANY_*`) still win at run time.
+/// What the build fixed, the gateway above all, and the address the machine's `queen.toml` gives. Environment
+/// variables (`ANT_COMPANY_*`) still win at run time.
 #[derive(Debug, Clone, Default)]
 pub struct Defaults {
+    /// Queen's address from this machine's `queen.toml`: `None` without one, an error for one that cannot be used.
+    pub machine: Option<Result<String, String>>,
     /// `ANT_COMPANY_GATEWAY`: ant-queen, up to and including `/v1`.
     pub gateway: Option<&'static str>,
     /// `ANT_COMPANY_ISSUER`: overrides the sign-in server ant-queen names.
@@ -31,11 +35,17 @@ impl Defaults {
             issuer: option_env!("ANT_COMPANY_ISSUER"),
             client_id: option_env!("ANT_COMPANY_CLIENT_ID"),
             model: option_env!("ANT_COMPANY_MODEL"),
+            machine: None,
         }
+    }
+
+    /// What the build fixed and what this machine's `queen.toml` says.
+    pub fn for_this_machine() -> Self {
+        Self { machine: ant_link::queen_file::on_this_machine().transpose(), ..Self::from_build() }
     }
 }
 
-static DEFAULTS: Mutex<Defaults> = Mutex::new(Defaults { gateway: None, issuer: None, client_id: None, model: None });
+static DEFAULTS: Mutex<Defaults> = Mutex::new(Defaults { machine: None, gateway: None, issuer: None, client_id: None, model: None });
 
 /// Sets what this build knows; call it once at start-up, before anything else here.
 pub fn set_defaults(defaults: Defaults) {
@@ -46,6 +56,31 @@ pub fn set_defaults(defaults: Defaults) {
 fn setting(name: &str, built: fn(&Defaults) -> Option<&'static str>) -> Option<String> {
     let fallback = built(&lock(&DEFAULTS));
     std::env::var(name).ok().or_else(|| fallback.map(str::to_owned)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+const NO_GATEWAY: &str = "this app does not know where Ant Queen is: ask IT to deploy queen.toml (exported from Ant Queen) on this machine";
+
+/// Which gateway the app uses: `ANT_COMPANY_GATEWAY` at run time (a developer's override), else the machine's
+/// `queen.toml` (IT), else the one the build fixed. A `queen.toml` that cannot be used is an error, not a reason to
+/// fall back to the build's address, which may be the company's old one.
+fn pick_gateway(run_time: Option<String>, machine: Option<Result<String, String>>, built: Option<&str>) -> Result<Option<String>, String> {
+    if let Some(gateway) = run_time {
+        return Ok(Some(gateway));
+    }
+    if let Some(queen) = machine {
+        return queen.map(|queen| Some(format!("{queen}/v1")));
+    }
+    Ok(built.map(str::to_owned))
+}
+
+/// The gateway, up to and including `/v1`, without a trailing slash; `None` when nothing names one.
+fn gateway() -> Result<Option<String>, String> {
+    let (machine, built) = {
+        let defaults = lock(&DEFAULTS);
+        (defaults.machine.clone(), defaults.gateway)
+    };
+    let run_time = std::env::var("ANT_COMPANY_GATEWAY").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    Ok(pick_gateway(run_time, machine, built)?.map(|g| g.trim_end_matches('/').to_owned()))
 }
 
 #[derive(Debug, Clone)]
@@ -114,10 +149,7 @@ impl Config {
                 .or_else(|| found.as_ref().map(|f| f.client_id.clone()))
                 .unwrap_or_else(|| "ant-code".to_owned()),
             broker: found.and_then(|f| f.broker),
-            gateway: setting("ANT_COMPANY_GATEWAY", |d| d.gateway)
-                .ok_or("no ANT_COMPANY_GATEWAY: the build that made this program did not set it")?
-                .trim_end_matches('/')
-                .to_owned(),
+            gateway: gateway()?.ok_or(NO_GATEWAY)?,
             model: setting("ANT_COMPANY_MODEL", |d| d.model),
         };
         plain_url("sign-in", &c.issuer)?;
@@ -158,10 +190,10 @@ pub async fn discover() -> Result<(), String> {
     // A build that carries the issuer and client still asks ant-queen for its sign-in endpoints, but an answer it
     // cannot get is not an error: it signs in through the identity provider as before.
     let baked = setting("ANT_COMPANY_ISSUER", |d| d.issuer).zip(setting("ANT_COMPANY_CLIENT_ID", |d| d.client_id));
-    let gateway = match (setting("ANT_COMPANY_GATEWAY", |d| d.gateway), &baked) {
-        (Some(g), _) => g.trim_end_matches('/').to_owned(),
+    let gateway = match (gateway()?, &baked) {
+        (Some(g), _) => g,
         (None, Some(_)) => return Ok(()),
-        (None, None) => return Err("no ANT_COMPANY_GATEWAY: the build that made this program did not set it".to_owned()),
+        (None, None) => return Err(NO_GATEWAY.to_owned()),
     };
     let gateway = gateway.as_str();
     plain_url("gateway", gateway)?;
@@ -283,6 +315,22 @@ mod tests {
         // An unpublished revocation endpoint is fine.
         let no_revoke = json!({"device_authorization_endpoint": "https://queen.example/d", "token_endpoint": "https://queen.example/t"});
         assert!(read_broker(&no_revoke, "https://queen.example/v1").unwrap().is_some_and(|b| b.revoke.is_none()));
+    }
+
+    #[test]
+    fn the_machines_queen_file_beats_the_build_and_a_developers_variable_beats_both() {
+        let it = Some(Ok("https://queen.new".to_owned()));
+        let built = Some("https://queen.old/v1");
+        assert_eq!(pick_gateway(None, it.clone(), built), Ok(Some("https://queen.new/v1".to_owned())));
+        assert_eq!(pick_gateway(Some("http://localhost:8080/v1".into()), it, built), Ok(Some("http://localhost:8080/v1".to_owned())));
+        assert_eq!(pick_gateway(None, None, built), Ok(Some("https://queen.old/v1".to_owned())));
+        assert_eq!(pick_gateway(None, None, None), Ok(None));
+    }
+
+    #[test]
+    fn a_broken_queen_file_is_not_passed_over_for_the_builds_address() {
+        let broken = Some(Err("queen.toml cannot be used".to_owned()));
+        assert_eq!(pick_gateway(None, broken, Some("https://queen.old/v1")), Err("queen.toml cannot be used".to_owned()));
     }
 
     #[test]

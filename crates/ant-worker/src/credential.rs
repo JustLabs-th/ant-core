@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Credential {
-    /// Queen's address as given at enrollment, without a trailing slash.
+    /// Queen's address as given at enrollment, without a trailing slash. The machine's `queen.toml` moves it
+    /// (`reaching`).
     pub server: String,
     pub worker_id: String,
     pub secret: String,
@@ -39,6 +40,15 @@ impl Credential {
         let mut out = options.open(&file).with_context(|| format!("cannot write {}", file.display()))?;
         out.write_all(serde_json::to_string_pretty(self)?.as_bytes())?;
         Ok(())
+    }
+
+    /// The credential, reaching queen where the machine's `queen.toml` says, when IT deployed one: queen moved
+    /// (a new domain), and the worker keeps its identity without enrolling again.
+    pub fn reaching(self, machine: Option<String>) -> Self {
+        match machine {
+            Some(server) => Self { server, ..self },
+            None => self,
+        }
     }
 
     /// The WebSocket address of the worker endpoint (`https` becomes `wss`, `http` becomes `ws`).
@@ -80,5 +90,13 @@ mod tests {
         assert_eq!(sample("https://queen.example/").link_url().unwrap(), "wss://queen.example/v1/link/worker");
         assert_eq!(sample("http://127.0.0.1:8080").link_url().unwrap(), "ws://127.0.0.1:8080/v1/link/worker");
         assert!(sample("queen.example").link_url().is_err());
+    }
+
+    #[test]
+    fn the_machines_queen_file_moves_the_worker_without_a_new_enrollment() {
+        let enrolled = sample("https://queen.old");
+        let moved = enrolled.clone().reaching(Some("https://queen.new".into()));
+        assert_eq!((moved.server.as_str(), moved.worker_id.as_str(), moved.secret.as_str()), ("https://queen.new", enrolled.worker_id.as_str(), enrolled.secret.as_str()));
+        assert_eq!(enrolled.clone().reaching(None), enrolled);
     }
 }
