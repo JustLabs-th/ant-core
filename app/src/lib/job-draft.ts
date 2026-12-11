@@ -72,3 +72,12 @@ export function whenItRuns(job: Job): string {
   if (job.trigger === 'webhook') return 'When its webhook is called';
   return `${job.schedule} (${job.time_zone})`;
 }
+
+/** What the person is told when they press Run now, from the run queen answered with. */
+export function runStarted(run: JobRun): string {
+  if (run.status === 'skipped') return 'Not started: the previous run has not ended yet.';
+  return 'Run started on the worker. Its result appears below when it ends.';
+}
+
+/** Whether a job's runs are still being worked on, so the list is looked at again. */
+export const stillRunning = (runs: JobRun[]) => runs.some(r => r.status === 'running');

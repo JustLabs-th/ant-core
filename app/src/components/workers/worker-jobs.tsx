@@ -4,7 +4,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import { draftBody, emptyDraft, whenItRuns, type Job, type JobDraft, type JobRun } from '@/lib/job-draft';
+import { draftBody, emptyDraft, runStarted, stillRunning, whenItRuns, type Job, type JobDraft, type JobRun } from '@/lib/job-draft';
 import { createJob, deleteJob, jobRuns, listJobs, newJobSecret, runJob, setJobEnabled } from '@/lib/jobs';
 import type { Worker } from '@/lib/workers';
 
@@ -167,6 +167,8 @@ export function WorkerJobs({ workers }: { workers: Worker[] }) {
   const [opened, setOpened] = useState<string | null>(null);
   const [runs, setRuns] = useState<JobRun[]>([]);
   const [removing, setRemoving] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ job: string; text: string } | null>(null);
+  const [starting, setStarting] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -193,6 +195,32 @@ export function WorkerJobs({ workers }: { workers: Worker[] }) {
     setOpened(id);
     await act(async () => setRuns(await jobRuns(id)));
   };
+
+  // Run now answers at once; the run goes on on the worker. Say so, open its runs, and follow them until it ends.
+  const runNow = async (job: Job) => {
+    setStarting(job.id);
+    try {
+      const run = await runJob(job.id);
+      setNotice({ job: job.id, text: runStarted(run) });
+      setOpened(job.id);
+      setRuns(await jobRuns(job.id));
+      setError('');
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setStarting(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!opened || !stillRunning(runs)) return;
+    const again = setTimeout(() => {
+      jobRuns(opened)
+        .then(setRuns)
+        .catch(reason => setError(String(reason)));
+    }, 3000);
+    return () => clearTimeout(again);
+  }, [opened, runs]);
 
   const label = (id: string) => workers.find(w => w.id === id)?.label ?? id;
 
@@ -242,9 +270,9 @@ export function WorkerJobs({ workers }: { workers: Worker[] }) {
                   {job.enabled && job.next_run_at ? ` · next ${new Date(job.next_run_at).toLocaleString()}` : ''}
                 </p>
               </div>
-              <Button size="sm" variant="outline" onClick={() => void act(() => runJob(job.id))}>
+              <Button size="sm" variant="outline" disabled={starting === job.id} onClick={() => void runNow(job)}>
                 <Play aria-hidden="true" />
-                Run now
+                {starting === job.id ? 'Starting…' : 'Run now'}
               </Button>
               <Button size="sm" variant="outline" onClick={() => void act(() => setJobEnabled(job.id, !job.enabled))}>
                 {job.enabled ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
@@ -281,6 +309,11 @@ export function WorkerJobs({ workers }: { workers: Worker[] }) {
                 </Button>
               )}
             </div>
+            {notice?.job === job.id && (
+              <p role="status" className="text-xs text-muted-foreground">
+                {notice.text}
+              </p>
+            )}
             {opened === job.id && <Runs runs={runs} />}
           </li>
         ))}
