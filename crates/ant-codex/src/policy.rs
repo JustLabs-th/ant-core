@@ -158,6 +158,23 @@ pub fn opens_thread(method: &str) -> bool {
     matches!(method, "thread/start" | "thread/resume" | "thread/fork")
 }
 
+/// The Codex app-server methods a person may call on a worker, a company machine: open a thread under the policy,
+/// run and stop a turn, and list models. Everything else Codex offers its client (`command/exec` with its own
+/// `sandboxPolicy`, `fs/*`, `config/*`, `process/*`, plugins, and reading or resuming threads other people left
+/// on the machine) would reach past the sandbox and approvals the session was launched with, so it is refused.
+/// Widen this list when ant-drones or Queen's jobs need a method, after checking it cannot do that.
+const WORKER_METHODS: &[&str] = &["thread/start", "turn/start", "turn/interrupt", "model/list"];
+
+/// Refuses an app-server method a person may not call on a worker (see [`WORKER_METHODS`]).
+pub fn check_worker_method(method: &str) -> Result<(), String> {
+    if WORKER_METHODS.contains(&method) {
+        return Ok(());
+    }
+    Err(format!(
+        "{method} is not allowed on a worker: a session there may only start threads and turns under your company's policy. Ask your Queen administrator if you need it."
+    ))
+}
+
 /// The company's instructions as the block Codex is given before a project's own.
 pub fn company_instructions(text: &str) -> String {
     format!("# Company instructions\n{text}")
@@ -283,6 +300,20 @@ mod tests {
         let mut other = json!({"threadId": "t", "sandbox": "x"});
         without_overrides("thread/read", &mut other);
         assert_eq!(other["sandbox"], "x");
+    }
+
+    #[test]
+    fn a_worker_allows_only_threads_turns_and_models() {
+        for method in ["thread/start", "turn/start", "turn/interrupt", "model/list"] {
+            assert!(check_worker_method(method).is_ok(), "{method}");
+        }
+        for method in [
+            "command/exec", "fs/writeFile", "fs/readFile", "fs/remove", "config/value/write", "config/batchWrite",
+            "process/spawn", "thread/resume", "thread/read", "plugin/install", "", "THREAD/START",
+        ] {
+            let refusal = check_worker_method(method).unwrap_err();
+            assert!(refusal.contains("not allowed on a worker"), "{method}: {refusal}");
+        }
     }
 
     /// Starts the real Codex under a v1 policy, checks the machine's requirements and opens a thread under it, as

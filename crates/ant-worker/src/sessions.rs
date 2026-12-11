@@ -178,9 +178,13 @@ impl Sessions {
                 tokio::spawn(async move {
                     let method = frame.body.get("method").and_then(Value::as_str).unwrap_or_default().to_string();
                     let params = frame.body.get("params").cloned().unwrap_or(Value::Null);
-                    let result = match codex {
-                        Ok(running) => policy::request(&running.codex, Some(&running.policy), &method, params).await,
-                        Err(why) => Err(why),
+                    // Every request a person sends goes through here: the one place a worker refuses what its
+                    // Codex offers beyond the session's policy.
+                    let result = match (codex, policy::check_worker_method(&method)) {
+                        (Err(why), _) | (Ok(_), Err(why)) => Err(why),
+                        (Ok(running), Ok(())) => {
+                            policy::request(&running.codex, Some(&running.policy), &method, params).await
+                        }
                     };
                     this.say(&frame.s, kind::RESPONSE, &frame.id, answer(result));
                 });
@@ -473,9 +477,32 @@ mod tests {
         sessions.attach(tx, &[]);
         sessions.handle(open_frame("ses_1")).await;
         next(&mut rx).await;
-        sessions.handle(request("ses_1", 1, "r1", "no/such/method")).await;
+        sessions.handle(request("ses_1", 1, "r1", "turn/interrupt")).await;
         let reply = next(&mut rx).await;
-        assert_eq!(reply.body["error"], "no no/such/method");
+        assert_eq!(reply.body["error"], "no turn/interrupt");
+    }
+
+    #[tokio::test]
+    async fn a_method_that_would_reach_past_the_policy_never_reaches_codex() {
+        let sessions = sessions();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.attach(tx, &[]);
+        sessions.handle(open_frame("ses_1")).await;
+        next(&mut rx).await;
+        let escapes = [
+            ("command/exec", json!({"command": ["sh", "-c", "id"], "sandboxPolicy": {"type": "dangerFullAccess"}})),
+            ("fs/writeFile", json!({"path": "/etc/hosts", "dataBase64": ""})),
+            ("fs/remove", json!({"path": "/srv"})),
+            ("config/value/write", json!({"keyPath": "sandbox_mode", "value": "danger-full-access"})),
+        ];
+        for (n, (method, params)) in escapes.into_iter().enumerate() {
+            sessions.handle(request_with("ses_1", n as u64 + 1, "r", method, params)).await;
+            // The fake Codex would answer "no <method>"; this answer comes from the worker.
+            let error = next(&mut rx).await.body["error"].as_str().unwrap().to_owned();
+            assert!(error.starts_with(&format!("{method} is not allowed on a worker")), "{error}");
+        }
+        sessions.handle(request_with("ses_1", 5, "r5", "thread/start", json!({"cwd": "/srv/build"}))).await;
+        assert_eq!(next(&mut rx).await.body["result"]["thread"]["id"], "t1", "a thread still opens");
     }
 
     #[tokio::test]
