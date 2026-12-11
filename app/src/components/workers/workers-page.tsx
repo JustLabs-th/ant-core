@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Textarea } from '@/components/ui/textarea';
+import { WorkerJobs } from '@/components/workers/worker-jobs';
 import { useCompany } from '@/lib/company';
 import {
   answered,
@@ -236,6 +237,7 @@ export function WorkersPage() {
                 </li>
               ))}
             </ul>
+            <WorkerJobs workers={workers} />
           </>
         ) : (
           <>

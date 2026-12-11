@@ -6,6 +6,7 @@ mod account;
 mod catalog;
 pub mod commands;
 mod connectors;
+mod jobs;
 mod settings;
 mod token;
 mod workers;
