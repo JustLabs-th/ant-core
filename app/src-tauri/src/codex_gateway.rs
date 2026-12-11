@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::company;
+use ant_codex::provider::{self, STREAM_IDLE};
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -19,13 +20,6 @@ use axum::{
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
 
-pub const PROVIDER: &str = "ant-queen";
-
-/// How long a streamed answer may go without a byte. A model can think, or read a long prompt, for minutes before
-/// it says anything. Codex owns this limit (`stream_idle_timeout_ms`) and gives up first; the bridge waits a little
-/// longer, so it never cuts a stream Codex is still waiting for. Ten minutes is ant-queen's default request
-/// timeout, which no answer outlasts.
-const STREAM_IDLE: Duration = Duration::from_secs(600);
 pub const LOCAL_KEY: &str = "ANT_CODEX_BRIDGE_KEY";
 
 /// Headers a request carries to queen besides the bridge's own authorization: the body's type, and what the MCP
@@ -115,20 +109,7 @@ impl CompanyGateway {
     /// the bridge key from `LOCAL_KEY`; the bridge swaps it for a fresh company token on each request, so a session
     /// outlives the token it started with.
     pub fn codex_overrides(&self) -> Vec<(String, Value)> {
-        let provider = |key: &str| format!("model_providers.{PROVIDER}.{key}");
-        let connectors = |key: &str| format!("mcp_servers.{}.{key}", company::MCP_SERVER);
-        vec![
-            ("model_provider".to_owned(), json!(PROVIDER)),
-            ("shell_environment_policy.exclude".to_owned(), json!([LOCAL_KEY])),
-            (provider("name"), json!("Ant Queen")),
-            (provider("base_url"), json!(self.url)),
-            (provider("env_key"), json!(LOCAL_KEY)),
-            (provider("wire_api"), json!("responses")),
-            (provider("supports_websockets"), json!(false)),
-            (provider("stream_idle_timeout_ms"), json!(STREAM_IDLE.as_millis())),
-            (connectors("url"), json!(format!("{}/mcp", self.url))),
-            (connectors("bearer_token_env_var"), json!(LOCAL_KEY)),
-        ]
+        provider::queen(&self.url, LOCAL_KEY, company::MCP_SERVER)
     }
 }
 

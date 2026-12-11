@@ -3,8 +3,27 @@
 //! their entries start from a bundled entry with plain tool calls and leave out what only OpenAI's service offers.
 //! Values in, values out.
 
-use crate::company::ModelInfo;
 use serde_json::{Value, json};
+
+/// What ant-queen says about a model alias. `None` means it did not say, so the app's own default applies.
+#[derive(Debug, Clone, Default)]
+pub struct ModelInfo {
+    pub context_window: Option<u64>,
+    pub images: Option<bool>,
+}
+
+impl ModelInfo {
+    /// One entry of queen's `/v1/models`: the alias and what queen says about it.
+    pub fn read(model: &Value) -> Option<(String, ModelInfo)> {
+        Some((
+            model.get("id")?.as_str()?.to_owned(),
+            ModelInfo {
+                context_window: model.get("context_window").and_then(Value::as_u64),
+                images: model.get("images").and_then(Value::as_bool),
+            },
+        ))
+    }
+}
 
 /// The catalog entry for each of the person's models, from the bundled Codex catalog `source`.
 pub fn queen_catalog(source: &Value, models: &[(String, ModelInfo)]) -> Result<Value, String> {

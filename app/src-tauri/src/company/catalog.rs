@@ -13,12 +13,7 @@ use super::lock;
 use super::settings::{Config, discover, http, unreachable};
 use super::token::access_token;
 
-/// What ant-queen says about a model alias. `None` means it did not say, so the app's own default applies.
-#[derive(Debug, Clone, Default)]
-pub struct ModelInfo {
-    pub context_window: Option<u64>,
-    pub images: Option<bool>,
-}
+pub use ant_codex::catalog::ModelInfo;
 
 /// The company's settings for the app, set by an ant-queen Owner: the person's Drones policy, which Codex applies
 /// (`ant_codex::policy`), and what the app shows. The gateway enforces models, rates, budgets and logging whatever
@@ -56,13 +51,6 @@ pub(super) fn forget() {
 /// What ant-queen says about this model alias.
 pub fn model_info(model: &str) -> ModelInfo {
     lock(&MODEL_INFO).iter().find(|(m, _)| m == model).map(|(_, i)| i.clone()).unwrap_or_default()
-}
-
-fn read_model_info(m: &Value) -> Option<(String, ModelInfo)> {
-    Some((
-        m.get("id")?.as_str()?.to_owned(),
-        ModelInfo { context_window: m.get("context_window").and_then(Value::as_u64), images: m.get("images").and_then(Value::as_bool) },
-    ))
 }
 
 /// The company's settings, from the last successful `/v1/client-config`.
@@ -170,7 +158,7 @@ async fn fetch_models(c: &Config, token: &str, rejected: &mut bool) -> Result<Co
     }
     let body: Value = resp.json().await.map_err(|_| invalid_policy_response())?;
     let cfg = decode_policy(body)?;
-    *lock(&MODEL_INFO) = data.iter().filter_map(read_model_info).collect();
+    *lock(&MODEL_INFO) = data.iter().filter_map(ModelInfo::read).collect();
     *lock(&MODELS) = list.clone();
     *lock(&CLIENT) = Some(cfg.clone());
     Ok((list, cfg))
@@ -258,7 +246,7 @@ mod tests {
 
     #[test]
     fn reads_model_info_and_the_companys_notice() {
-        let (id, info) = read_model_info(&json!({"id": "SRT-V1", "context_window": 32768, "images": false, "thinking": true})).unwrap();
+        let (id, info) = ModelInfo::read(&json!({"id": "SRT-V1", "context_window": 32768, "images": false, "thinking": true})).unwrap();
         assert_eq!(id, "SRT-V1");
         assert_eq!((info.context_window, info.images), (Some(32768), Some(false)));
 
