@@ -46,12 +46,17 @@ const TOOLS: Record<string, { kind: StepKind; done: (arg: string) => string; liv
   todo_write: null,
 };
 
+/**
+ * True for a command that ran and ended with an exit code, whatever the code. Codex reports such a command as
+ * `failed` when the code is not 0, but that is a result (`rg` found nothing, a test failed), not an error.
+ */
+export const endedWithExitCode = (item: Pick<StepItem, 'type' | 'exitCode'>) => item.type === 'commandExecution' && item.exitCode != null;
+
 function status(item: StepItem, turnActive: boolean): WorkStep['status'] {
   if (item.status === 'inProgress') return turnActive ? 'running' : 'stopped';
+  if (item.status === 'failed' && endedWithExitCode(item)) return 'done';
   if (item.status === 'failed' || item.status === 'declined') return 'failed';
   if (item.status === 'interrupted') return 'stopped';
-  // A command that ran and exited non-zero is not a failure: `rg` finding nothing or a test run that fails is what an
-  // agent looks for. It stays "done"; the exit code is in the step's details (see `exitNote`).
   return 'done';
 }
 
