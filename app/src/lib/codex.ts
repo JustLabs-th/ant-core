@@ -5,7 +5,7 @@ import { localTransport, type CodexTransport } from '@/lib/codex-transport';
 import type { Message } from '@/components/chat/chat-view';
 import type { ConfirmationRequest } from '@/components/chat/confirmation';
 import type { PlanData } from '@/components/chat/plan';
-import { segments } from '@/lib/steps';
+import { exitNote, segments } from '@/lib/steps';
 import { commandText, turnOf } from '@/lib/command-text';
 import { mergeThreads } from '@/lib/threads';
 import type { ModelInfo, Effort } from '@/lib/models';
@@ -174,8 +174,8 @@ function renderTurns(turns: Turn[]): Message[] {
       id: item.id,
       title: item.type === 'commandExecution' ? commandText(item) || 'Command' : `File changes: ${(item.changes || []).map(change => change.path).join(', ')}`,
       code: item.type === 'commandExecution' ? commandText(item) : (item.changes || []).map(change => `--- ${change.path}\n${change.diff}`).join('\n\n'),
-      output: item.aggregatedOutput || (item.exitCode != null ? `Exit code: ${item.exitCode}` : undefined),
-      state: isActive(item.status || '') && isActive(turn.status) ? 'running' as const : failed(item.status) || (item.exitCode != null && item.exitCode !== 0) ? 'error' as const : 'completed' as const,
+      output: [item.aggregatedOutput, exitNote(item)].filter(Boolean).join('\n') || undefined,
+      state: isActive(item.status || '') && isActive(turn.status) ? 'running' as const : failed(item.status) ? 'error' as const : 'completed' as const,
       collapsed: true,
       files: item.type === 'fileChange' ? item.changes : undefined,
     }));

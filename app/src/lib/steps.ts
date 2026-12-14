@@ -50,9 +50,14 @@ function status(item: StepItem, turnActive: boolean): WorkStep['status'] {
   if (item.status === 'inProgress') return turnActive ? 'running' : 'stopped';
   if (item.status === 'failed' || item.status === 'declined') return 'failed';
   if (item.status === 'interrupted') return 'stopped';
-  if (item.exitCode != null && item.exitCode !== 0) return 'failed';
+  // A command that ran and exited non-zero is not a failure: `rg` finding nothing or a test run that fails is what an
+  // agent looks for. It stays "done"; the exit code is in the step's details (see `exitNote`).
   return 'done';
 }
+
+/** "Exit code: 1" for a command that ended with one other than 0; nothing otherwise. */
+export const exitNote = (item: Pick<StepItem, 'exitCode'>) =>
+  item.exitCode != null && item.exitCode !== 0 ? `Exit code: ${item.exitCode}` : undefined;
 
 /** The step for an item, and what to say while it runs. `null` for items that are not steps. */
 export function toStep(item: StepItem, turnActive: boolean): (WorkStep & { live: string }) | null {
@@ -61,7 +66,7 @@ export function toStep(item: StepItem, turnActive: boolean): (WorkStep & { live:
   switch (item.type) {
     case 'commandExecution': {
       const cmd = short(commandText(item) || 'a command');
-      return { ...base, kind: 'run', label: `Ran ${cmd}`, live: `Running ${cmd}`, detail: item.aggregatedOutput || error };
+      return { ...base, kind: 'run', label: `Ran ${cmd}`, live: `Running ${cmd}`, detail: [item.aggregatedOutput, exitNote(item), error].filter(Boolean).join('\n') || undefined };
     }
     case 'fileChange': {
       const paths = (item.changes || []).map(change => fileName(change.path));
