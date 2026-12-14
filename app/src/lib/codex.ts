@@ -265,7 +265,7 @@ async function inputs(text: string, files: File[]): Promise<Input[]> {
 }
 
 /** The chat's side of one Codex, which it reaches through `transport`. */
-class CodexClient {
+export class CodexClient {
   constructor(private readonly transport: CodexTransport) {}
 
   private snapshot: Snapshot = { status: isTauri() ? 'connecting' : 'browser', info: null, error: '', account: '', models: [], defaultModel: '', threads: {}, messages: {}, running: {}, loading: {}, usage: {} };
@@ -556,13 +556,14 @@ class CodexClient {
     return { models, defaultModel: data.find(model => model.isDefault)?.model || models[0]?.id || '' };
   }
 
+  /** Lists the threads in `path`; on a worker, an empty path lists all of the person's threads there. */
   loadProject = async (path: string) => {
-    if (!path) return;
+    if (!path && !this.transport.ownFolder) return;
     await this.connect();
     const listed: CodexThread[] = [];
     let cursor: string | undefined;
     do {
-      const page = await this.transport.request<{ data: CodexThread[]; nextCursor?: string | null }>('thread/list', { cwd: path, limit: 100, cursor, sortKey: 'updated_at' });
+      const page = await this.transport.request<{ data: CodexThread[]; nextCursor?: string | null }>('thread/list', { ...(path ? { cwd: path } : {}), limit: 100, cursor, sortKey: 'updated_at' });
       listed.push(...page.data);
       cursor = page.nextCursor || undefined;
     } while (cursor);
@@ -570,14 +571,15 @@ class CodexClient {
     this.update({ threads: mergeThreads(this.snapshot.threads, listed) });
   };
 
+  /** Starts a thread in `path`; on a worker, an empty path is the worker's own folder. */
   start = async (path: string, prompt = '') => {
-    if (!path) throw new Error('Choose a project folder before starting a session');
+    if (!path && !this.transport.ownFolder) throw new Error('Choose a project folder before starting a session');
     await this.connect();
     // The sandbox and approvals are the company's, set by the app for every thread.
     const result = await this.transport.request<{ thread: CodexThread }>('thread/start', {
-      cwd: path, ...(prompt ? { developerInstructions: prompt } : {}),
+      ...(path ? { cwd: path } : {}), ...(prompt ? { developerInstructions: prompt } : {}),
     });
-    if (!samePath(result.thread.cwd, path)) throw new Error(`ant opened ${result.thread.cwd}, which does not match ${path}; the message was not sent`);
+    if (path && !samePath(result.thread.cwd, path)) throw new Error(`ant opened ${result.thread.cwd}, which does not match ${path}; the message was not sent`);
     this.loaded.add(result.thread.id);
     this.turns.set(result.thread.id, []);
     this.update({ threads: { ...this.snapshot.threads, [result.thread.id]: result.thread } });
@@ -708,5 +710,7 @@ class CodexClient {
 
 /** The Codex on this computer. */
 export const codex = new CodexClient(localTransport());
+/** The snapshot of any client, for a view that shows a worker's chats as well as this computer's. */
+export function useClient(client: CodexClient) { return useSyncExternalStore(client.subscribe, client.getSnapshot); }
 export function useCodex() { return useSyncExternalStore(codex.subscribe, codex.getSnapshot); }
 if (import.meta.hot) import.meta.hot.dispose(() => codex.dispose());

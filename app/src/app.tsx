@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
-import { codex, samePath, useCodex, type Decision, type SlashCommand } from '@/lib/codex';
+import { codex, samePath, useCodex, type CodexClient, type Decision, type SlashCommand } from '@/lib/codex';
+import { placeOf, useWorkerClient, useWorkers, useWorkerSnapshots, workerClient, workerOf } from '@/lib/worker-places';
 import { pickedSkill } from '@/lib/command-text';
 import { AppSidebar, type Session } from '@/components/layout/app-sidebar';
 import { NewProjectDialog, type Project } from '@/components/dialogs/new-project-dialog';
@@ -82,6 +83,12 @@ function UpdateNotice() {
   );
 }
 
+function workerConnectionLabel(status: string, worker: string) {
+  if (status === 'ready') return `Connected to worker ${worker}`;
+  if (status === 'connecting') return `Connecting to worker ${worker}…`;
+  return `Not connected to worker ${worker}`;
+}
+
 function connectionLabel(status: string) {
   if (status === 'ready') return 'Codex connected';
   if (status === 'connecting') return 'Connecting to Codex…';
@@ -99,6 +106,8 @@ export function App() {
   const theme = useTheme();
   const engineVersion = useEngineVersion(engine.status === 'ready');
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  // A worker opened as a place (ant-queen docs/workers-in-drones.md): its chats run there, through its own client.
+  const [activeWorker, setActiveWorker] = useState<string | null>(null);
   const startingSession = useRef(false);
 
   // Dialogs and the thing each one is about.
@@ -119,64 +128,100 @@ export function App() {
     window.addEventListener('focus', sync);
     return () => window.removeEventListener('focus', sync);
   }, []);
-  const companyModels = useCompany().status.models?.join(',');
+  const companyStatus = useCompany().status;
+  const companyModels = companyStatus.models?.join(',');
+  const workers = useWorkers(!!companyStatus.signedIn);
+  const workerSnapshots = useWorkerSnapshots(workers.map(w => w.id));
+  // A worker's past chats are listed as soon as it is online, so the sidebar shows them without opening it.
+  const onlineWorkers = workers.filter(w => w.online).map(w => w.id).join(',');
+  useEffect(() => {
+    for (const id of onlineWorkers.split(',').filter(Boolean)) void workerClient(id).loadProject('').catch(() => {});
+  }, [onlineWorkers]);
+  const workerChat = useWorkerClient(activeWorker);
+  /** The client a place's chats go through: its worker's, or this computer's Codex. */
+  const clientOf = (project: Project | null | undefined): CodexClient => {
+    const worker = workerOf(project);
+    return worker ? workerClient(worker) : codex;
+  };
+  const openWorker = workers.find(w => w.id === activeWorker) ?? null;
+  /** The place the chat shows: the open worker, else the open project. */
+  const activePlace = activeWorker ? (openWorker ? placeOf(openWorker) : null) : activeProject;
+  const client = clientOf(activePlace);
+  /** The chat's snapshot: the open worker's client, or this computer's. */
+  const chat = workerChat ?? engine;
   useEffect(() => { void codex.refreshModels(); }, [companyModels]);
 
   // ant has no sign-in of its own: the API key lives in ~/.ant/settings.json.
   const needsSignIn = false;
 
-  const messages = engine.messages;
-  const sessions: Record<string, Session[]> = Object.fromEntries(
-    projects.map(project => [
+  const messages = chat.messages;
+  /** The sidebar's rows for some threads of one client. */
+  const rows = (snapshot: typeof engine, threads: typeof engine.threads[string][]): Session[] =>
+    threads
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .map(thread => ({
+        id: thread.id,
+        title: thread.name || thread.preview || 'New session',
+        // What the sidebar marks: waiting for an approval, or working.
+        status: (snapshot.messages[thread.id] ?? []).some(m => m.confirmations?.some(c => c.state === 'requested'))
+          ? ('approval' as const)
+          : snapshot.running[thread.id]
+            ? ('running' as const)
+            : undefined,
+      }));
+  const sessions: Record<string, Session[]> = Object.fromEntries([
+    ...projects.map(project => [
       project.id,
-      Object.values(engine.threads)
-        .filter(thread => samePath(thread.cwd, project.path))
-        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-        .map(thread => ({
-          id: thread.id,
-          title: thread.name || thread.preview || 'New session',
-          // What the sidebar marks: waiting for an approval, or working.
-          status: (messages[thread.id] ?? []).some(m => m.confirmations?.some(c => c.state === 'requested'))
-            ? ('approval' as const)
-            : engine.running[thread.id]
-              ? ('running' as const)
-              : undefined,
-        })),
+      rows(engine, Object.values(engine.threads).filter(thread => samePath(thread.cwd, project.path))),
     ]),
-  );
+    // On a worker every thread is the person's own, in their Codex home there.
+    ...workers.map(worker => {
+      const snapshot = workerSnapshots[worker.id];
+      return [placeOf(worker).id, snapshot ? rows(snapshot, Object.values(snapshot.threads)) : []];
+    }),
+  ]);
   const activeSession =
-    activeProject && activeSessionId
-      ? ((sessions[activeProject.id] ?? []).find(item => item.id === activeSessionId) ?? null)
+    activePlace && activeSessionId
+      ? ((sessions[activePlace.id] ?? []).find(item => item.id === activeSessionId) ?? null)
       : null;
   const activeRuns = (activeSessionId ? (messages[activeSessionId] ?? []) : []).flatMap(message => message.runs ?? []);
-  const policyNotice = activeSessionId ? engine.threads[activeSessionId]?.companyPolicyNotice : undefined;
-  const sessionRunning = !!(activeSessionId && engine.running[activeSessionId]);
+  const policyNotice = activeSessionId ? chat.threads[activeSessionId]?.companyPolicyNotice : undefined;
+  const sessionRunning = !!(activeSessionId && chat.running[activeSessionId]);
   const connectorsPage = nav.page === 'connectors';
   const schedulesPage = nav.page === 'schedules';
   const workersPage = nav.page === 'workers';
   const sidePage = connectorsPage || schedulesPage || workersPage;
 
+  /** Opens `project`: a folder on this computer, or a worker. */
+  function openPlace(project: Project) {
+    const worker = workerOf(project);
+    setActiveWorker(worker);
+    if (!worker) setActiveProjectId(project.id);
+  }
   function selectProject(project: Project) {
-    setActiveProjectId(project.id);
+    openPlace(project);
     setActiveSessionId(null);
     nav.navigate('home');
   }
   function selectSession(item: Session, project: Project) {
-    setActiveProjectId(project.id);
+    openPlace(project);
     setActiveSessionId(item.id);
     nav.navigate('home');
-    void codex.resume(item.id).catch(codex.report);
+    const place = clientOf(project);
+    void place.resume(item.id).catch(place.report);
   }
   async function startNewSession(project: Project) {
     if (startingSession.current) return;
     startingSession.current = true;
+    const place = clientOf(project);
     try {
-      const thread = await codex.start(project.path, project.prompt);
-      setActiveProjectId(project.id);
+      const thread = await place.start(project.path, project.prompt);
+      openPlace(project);
       setActiveSessionId(thread.id);
       nav.navigate('home');
     } catch (error) {
-      codex.report(error);
+      place.report(error);
+      openPlace(project);
     } finally {
       startingSession.current = false;
     }
@@ -198,12 +243,12 @@ export function App() {
           setActiveSessionId(null);
         }
       } else {
-        await codex.archive(pendingDelete.session.id);
+        await clientOf(pendingDelete.project).archive(pendingDelete.session.id);
         if (activeSessionId === pendingDelete.session.id) setActiveSessionId(null);
       }
       setPendingDelete(null);
     } catch (error) {
-      codex.report(error);
+      clientOf(pendingDelete.project).report(error);
     }
   }
   async function renamePending(name: string) {
@@ -213,19 +258,20 @@ export function App() {
         const id = pendingRename.project.id;
         setProjects(current => current.map(item => (item.id === id ? { ...item, name } : item)));
       } else {
-        await codex.rename(pendingRename.session.id, name);
+        await clientOf(pendingRename.project).rename(pendingRename.session.id, name);
       }
     } catch (error) {
-      codex.report(error);
+      clientOf(pendingRename.project).report(error);
     }
   }
-  // Commands the app runs itself; everything else after `/` goes to the engine.
+  // Commands the app runs itself; everything else after `/` goes to the engine. A worker's chat has no folder here
+  // to list commands from, and a session there may not compact.
   const appCommands: SlashCommand[] = [
     { name: 'clear', description: 'Start a new session in this project', kind: 'app' },
-    { name: 'compact', description: 'Summarize the session so far to free context', kind: 'app' },
+    ...(activeWorker ? [] : [{ name: 'compact', description: 'Summarize the session so far to free context', kind: 'app' } as const]),
   ];
   const [engineCommands, setEngineCommands] = useState<SlashCommand[]>([]);
-  const projectPath = activeProject?.path || '';
+  const projectPath = activeWorker ? '' : activeProject?.path || '';
   useEffect(() => {
     if (!projectPath || engine.status !== 'ready') return setEngineCommands([]);
     let live = true;
@@ -241,7 +287,7 @@ export function App() {
     const [, name = ''] = /^\/(\S+)/.exec(text.trim()) || [];
     switch (name) {
       case 'clear':
-        if (activeProject) void startNewSession(activeProject);
+        if (activePlace) void startNewSession(activePlace);
         return true;
       case 'compact':
         if (activeSessionId) void codex.compact(activeSessionId).catch(codex.report);
@@ -273,33 +319,35 @@ export function App() {
   }, []);
 
   async function sendMessage(text: string, files: File[]) {
-    if (!activeProject || needsSignIn) return false;
+    if (!activePlace || needsSignIn) return false;
     if (runAppCommand(text)) return true;
     try {
       let id = activeSessionId;
       if (!id) {
-        const thread = await codex.start(activeProject.path, activeProject.prompt);
+        const thread = await client.start(activePlace.path, activePlace.prompt);
         id = thread.id;
         setActiveSessionId(id);
       }
-      await codex.send(id, text, files, model.modelId, model.effort, pickedSkill(text, engineCommands));
+      await client.send(id, text, files, model.modelId, model.effort, pickedSkill(text, engineCommands));
       return true;
     } catch (error) {
-      codex.report(error);
+      client.report(error);
       return false;
     }
   }
   function resolveConfirmation(_messageId: string, confirmationId: string, decision: Decision, answer?: string) {
-    void codex.respond(confirmationId, decision, answer).catch(codex.report);
+    void client.respond(confirmationId, decision, answer).catch(client.report);
   }
   const [draft, setDraft] = useState<{ text: string; key: number } | null>(null);
   const reconnect = () => {
-    void codex.connect().catch(codex.report);
+    void client.connect().catch(client.report);
   };
   const [leftWidth, setLeftWidth, leftInitial] = usePanelWidth('ant.width.left.v1', 256, 200, 480);
   const [rightWidth, setRightWidth, rightInitial] = usePanelWidth('ant.width.right.v1', 320, 260, 640);
   // The side panel only describes a project, so with none open it stays hidden; the user's choice is kept for later.
-  const rightPanelShown = activeProject !== null && panels.rightPanelOpen;
+  // A worker's chat has no folder here to show, run a terminal in or preview.
+  const localProject = activeWorker ? null : activeProject;
+  const rightPanelShown = localProject !== null && panels.rightPanelOpen;
 
   return (
     <TooltipProvider>
@@ -307,24 +355,24 @@ export function App() {
       <SidebarProvider className="h-svh min-h-0 flex-col overflow-hidden" style={{ '--sidebar-width': `${leftWidth}px` } as React.CSSProperties}>
         <AppBar
           onNewProject={() => setNewProjectOpen(true)}
-          canCreateSession={activeProject !== null && engine.status === 'ready' && !needsSignIn}
+          canCreateSession={activePlace !== null && (activeWorker !== null || engine.status === 'ready') && !needsSignIn}
           canGoBack={nav.canGoBack}
           canGoForward={nav.canGoForward}
           onBack={nav.goBack}
           onForward={nav.goForward}
-          onNewSession={() => activeProject && startNewSession(activeProject)}
+          onNewSession={() => activePlace && startNewSession(activePlace)}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenSearch={() => setSearchOpen(true)}
           terminalOpen={panels.terminalOpen}
           onToggleTerminal={panels.toggleTerminal}
           rightPanelOpen={rightPanelShown}
-          onToggleRightPanel={activeProject ? panels.toggleRightPanel : null}
-          onOpenPreview={activeProject ? panels.openPreview : null}
-          projectPath={activeProject?.path || null}
-          onDeleteProject={activeProject ? () => setPendingDelete({ kind: 'project', project: activeProject }) : null}
-          onRenameProject={activeProject ? () => setPendingRename({ kind: 'project', project: activeProject }) : null}
+          onToggleRightPanel={localProject ? panels.toggleRightPanel : null}
+          onOpenPreview={localProject ? panels.openPreview : null}
+          projectPath={localProject?.path || null}
+          onDeleteProject={localProject ? () => setPendingDelete({ kind: 'project', project: localProject }) : null}
+          onRenameProject={localProject ? () => setPendingRename({ kind: 'project', project: localProject }) : null}
           onSaveAsSkill={
-            activeSession && (messages[activeSession.id]?.length ?? 0) > 0
+            localProject && activeSession && (messages[activeSession.id]?.length ?? 0) > 0
               ? () => setSkillDraft(buildSkillDraft(activeSession.title, messages[activeSession.id] ?? []))
               : null
           }
@@ -334,11 +382,12 @@ export function App() {
             onNavigate={nav.navigate}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenSearch={() => setSearchOpen(true)}
-            onNew={() => (activeProject ? void startNewSession(activeProject) : setNewProjectOpen(true))}
-            footerDetail={engine.models.find(m => m.id === model.modelId)?.name || model.modelId || undefined}
+            onNew={() => (activePlace ? void startNewSession(activePlace) : setNewProjectOpen(true))}
+            footerDetail={chat.models.find(m => m.id === model.modelId)?.name || model.modelId || undefined}
             projects={projects}
             sessions={sessions}
-            activeProjectId={activeProjectId}
+            workers={workers.map(worker => ({ place: placeOf(worker), online: worker.online }))}
+            activeProjectId={activeWorker ? placeOf({ id: activeWorker, label: '' }).id : activeProjectId}
             activeSessionId={activeSessionId}
             onSelectProject={selectProject}
             onSelectSession={selectSession}
@@ -351,7 +400,7 @@ export function App() {
           />
           <LeftResize width={leftWidth} onResize={setLeftWidth} initial={leftInitial} />
           <SidebarInset className="min-h-0 min-w-0">
-            {!activeProject && engine.error && (
+            {!activePlace && engine.error && (
               <div role="alert" className="border-b px-5 py-3 text-sm text-destructive">
                 {engine.error}
                 <button className="ml-3 underline" onClick={reconnect}>
@@ -367,12 +416,25 @@ export function App() {
                   <SchedulesPage projects={projects} defaultCwd={activeProject?.path} />
                 ) : workersPage ? (
                   <WorkersPage />
-                ) : activeProject ? (
+                ) : activePlace ? (
                   <ChatView
-                    title={activeSession?.title ?? activeProject.name}
-                    subtitle={policyNotice || (activeSession ? undefined : activeProject.path || undefined)}
+                    title={activeSession?.title ?? activePlace.name}
+                    subtitle={
+                      policyNotice ||
+                      (openWorker
+                        ? `On worker ${openWorker.label} · ${openWorker.online ? 'online' : 'offline'}${
+                            activeSessionId && chat.threads[activeSessionId]?.cwd ? ` · ${chat.threads[activeSessionId].cwd}` : ''
+                          }`
+                        : activeSession
+                          ? undefined
+                          : activePlace.path || undefined)
+                    }
                     detail={
-                      activeSession ? `Session in project ${activeProject.name}` : activeProject.prompt || undefined
+                      openWorker
+                        ? "Runs on the worker, under your company's Drones policy"
+                        : activeSession
+                          ? `Session in project ${activePlace.name}`
+                          : activePlace.prompt || undefined
                     }
                     messages={activeSession ? (messages[activeSession.id] ?? []) : []}
                     onSend={sendMessage}
@@ -380,22 +442,22 @@ export function App() {
                     commands={slashCommands}
                     draft={draft}
                     running={sessionRunning}
-                    loading={!!(activeSessionId && engine.loading[activeSessionId])}
+                    loading={!!(activeSessionId && chat.loading[activeSessionId])}
                     onStop={() => {
-                      if (activeSessionId) void codex.stop(activeSessionId).catch(codex.report);
+                      if (activeSessionId) void client.stop(activeSessionId).catch(client.report);
                     }}
                     connection={{
-                      status: needsSignIn ? 'signed-out' : engine.status,
-                      error: engine.error,
-                      label: connectionLabel(engine.status),
+                      status: needsSignIn ? 'signed-out' : chat.status,
+                      error: chat.error,
+                      label: openWorker ? workerConnectionLabel(chat.status, openWorker.label) : connectionLabel(chat.status),
                       onReconnect: reconnect,
-                      onDismiss: codex.clearError,
+                      onDismiss: client.clearError,
                     }}
                     controls={
                       <div className="flex items-center gap-1">
                       <ModelSelector
-                        models={needsSignIn ? [] : engine.models}
-                        disabled={needsSignIn || engine.status !== 'ready' || sessionRunning}
+                        models={needsSignIn ? [] : chat.models}
+                        disabled={needsSignIn || chat.status !== 'ready' || sessionRunning}
                         modelId={model.modelId}
                         effort={model.effort}
                         onModelChange={model.chooseModel}
@@ -416,14 +478,14 @@ export function App() {
                   width={rightWidth}
                   preview={panels.previewOpen}
                   onClose={panels.closeRightPanel}
-                  project={activeProject}
+                  project={localProject}
                   runs={activeRuns}
                   threadId={activeSessionId}
                   running={sessionRunning}
                 />
               )}
             </div>
-            {!sidePage && panels.terminalOpen && <TerminalPanel runs={activeRuns} onClose={panels.closeTerminal} />}
+            {!sidePage && localProject && panels.terminalOpen && <TerminalPanel runs={activeRuns} onClose={panels.closeTerminal} />}
           </SidebarInset>
         </div>
 

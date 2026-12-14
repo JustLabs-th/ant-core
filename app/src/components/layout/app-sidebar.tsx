@@ -64,7 +64,11 @@ function StatusMark({ status }: { status?: Session['status'] }) {
   }
   if (status === 'approval') {
     return (
-      <span className="flex size-3.5 shrink-0 items-center justify-center" aria-label="Waiting for your approval" title="Waiting for your approval">
+      <span
+        className="flex size-3.5 shrink-0 items-center justify-center"
+        aria-label="Waiting for your approval"
+        title="Waiting for your approval"
+      >
         <span className="size-2 rounded-full bg-amber-500" />
       </span>
     );
@@ -84,9 +88,11 @@ interface ProjectGroupProps {
   onDeleteSession: (session: Session, project: Project) => void;
   onRenameProject: (project: Project) => void;
   onRenameSession: (session: Session, project: Project) => void;
+  /** Set for a worker: its chats run there; it is not renamed or removed here, and says whether it is online. */
+  worker?: { online: boolean };
 }
 
-/** One project: a small muted header that folds, then its sessions as plain rows. */
+/** One project, or one worker: a small muted header that folds, then its sessions as plain rows. */
 function ProjectGroup({
   project,
   sessions,
@@ -99,13 +105,15 @@ function ProjectGroup({
   onDeleteSession,
   onRenameProject,
   onRenameSession,
+  worker,
 }: ProjectGroupProps) {
   const [expanded, setExpanded] = useState(false);
   // Always show the open session, even when it is past the first few.
   const activeIndex = sessions.findIndex(s => s.id === activeSessionId);
   const limit = Math.max(VISIBLE_SESSIONS, activeIndex + 1);
   const visible = expanded ? sessions : sessions.slice(0, limit);
-  const busy = sessions.find(s => s.status === 'approval')?.status ?? sessions.find(s => s.status === 'running')?.status;
+  const busy =
+    sessions.find(s => s.status === 'approval')?.status ?? sessions.find(s => s.status === 'running')?.status;
 
   return (
     <div className="mt-3 first:mt-1">
@@ -114,10 +122,17 @@ function ProjectGroup({
           type="button"
           aria-expanded={open}
           onClick={onToggle}
-          title={project.path || project.name}
+          title={worker ? `${project.name} · ${worker.online ? 'online' : 'offline'}` : project.path || project.name}
           className="flex min-w-0 items-center gap-1 text-xs font-medium text-sidebar-foreground/60 hover:text-sidebar-foreground"
         >
+          {worker && <Server className="size-3.5 shrink-0" aria-hidden="true" />}
           <span className="truncate">{project.name}</span>
+          {worker && (
+            <span
+              className={`size-1.5 shrink-0 rounded-full ${worker.online ? 'bg-emerald-500' : 'bg-muted-foreground/40'}`}
+              aria-label={worker.online ? 'online' : 'offline'}
+            />
+          )}
           {open ? (
             <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
           ) : (
@@ -129,40 +144,42 @@ function ProjectGroup({
         <div className="ml-auto flex items-center opacity-0 group-hover/project:opacity-100 focus-within:opacity-100">
           <button
             type="button"
-            aria-label={`New session in ${project.name}`}
-            title="New session"
+            aria-label={`${worker ? 'New chat on' : 'New session in'} ${project.name}`}
+            title={worker ? 'New chat' : 'New session'}
             onClick={() => onNewSession(project)}
             className="rounded p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
             <Plus className="size-3.5" aria-hidden="true" />
           </button>
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <button
-                  type="button"
-                  aria-label={`More options for ${project.name}`}
-                  className="rounded p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-                />
-              }
-            >
-              <Ellipsis className="size-3.5" aria-hidden="true" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="w-44">
-              <DropdownMenuItem onClick={() => window.setTimeout(() => onRenameProject(project), 0)}>
-                <Pencil aria-hidden="true" />
-                Rename project
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                className="text-destructive focus:text-destructive"
-                onClick={() => window.setTimeout(() => onDeleteProject(project), 0)}
+          {!worker && (
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-label={`More options for ${project.name}`}
+                    className="rounded p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+                  />
+                }
               >
-                <Trash2 aria-hidden="true" />
-                Remove project
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+                <Ellipsis className="size-3.5" aria-hidden="true" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="w-44">
+                <DropdownMenuItem onClick={() => window.setTimeout(() => onRenameProject(project), 0)}>
+                  <Pencil aria-hidden="true" />
+                  Rename project
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  className="text-destructive focus:text-destructive"
+                  onClick={() => window.setTimeout(() => onDeleteProject(project), 0)}
+                >
+                  <Trash2 aria-hidden="true" />
+                  Remove project
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
       </div>
       {open && (
@@ -216,7 +233,7 @@ function ProjectGroup({
               onClick={() => onNewSession(project)}
               className="px-2 py-1.5 text-left text-sm text-muted-foreground hover:text-foreground"
             >
-              Start a session
+              {worker ? 'Start a chat on this worker' : 'Start a session'}
             </button>
           )}
           {sessions.length > limit && (
@@ -242,6 +259,8 @@ interface AppSidebarProps {
   onNew: () => void;
   projects: Project[];
   sessions: Record<string, Session[]>;
+  /** The workers this person may drive, as places; their sessions are in `sessions` under the place's id. */
+  workers: { place: Project; online: boolean }[];
   activeProjectId: string | null;
   activeSessionId: string | null;
   onSelectProject: (project: Project) => void;
@@ -263,6 +282,7 @@ export function AppSidebar({
   onNew,
   projects,
   sessions,
+  workers,
   activeSessionId,
   onSelectSession,
   onNewSession,
@@ -333,6 +353,30 @@ export function AppSidebar({
             />
           ))}
         </SidebarGroup>
+        {workers.length > 0 && (
+          <SidebarGroup className="pt-0 group-data-[collapsible=icon]:hidden" aria-label="Workers">
+            <p className="mt-3 px-2 text-[11px] font-semibold tracking-wide text-sidebar-foreground/50 uppercase">
+              Workers
+            </p>
+            {workers.map(({ place, online }) => (
+              <ProjectGroup
+                key={place.id}
+                project={place}
+                worker={{ online }}
+                sessions={sessions[place.id] ?? []}
+                open={!collapsed.includes(place.id)}
+                onToggle={() => toggle(place.id)}
+                activeSessionId={activeSessionId}
+                onSelectSession={onSelectSession}
+                onNewSession={onNewSession}
+                onDeleteProject={onDeleteProject}
+                onDeleteSession={onDeleteSession}
+                onRenameProject={onRenameProject}
+                onRenameSession={onRenameSession}
+              />
+            ))}
+          </SidebarGroup>
+        )}
       </SidebarContent>
 
       <SidebarFooter className="border-t border-sidebar-border p-2">
@@ -360,10 +404,18 @@ function FooterIdentity({ detail }: { detail?: string | null }) {
   const name = profile?.name || profile?.username || profile?.email;
   const sub = profile?.department || profile?.title;
   const initials = name
-    ? name.split(/\s+/).filter(Boolean).slice(0, 2).map(w => [...w][0]).join('')
+    ? name
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map(w => [...w][0])
+        .join('')
     : 'A';
   return (
-    <div className="flex min-w-0 items-center gap-2 px-1 py-1 text-sm" title={name ? [name, sub, profile?.email].filter(Boolean).join('\n') : undefined}>
+    <div
+      className="flex min-w-0 items-center gap-2 px-1 py-1 text-sm"
+      title={name ? [name, sub, profile?.email].filter(Boolean).join('\n') : undefined}
+    >
       <Avatar className="size-7 shrink-0">
         <AvatarFallback className="bg-muted text-xs font-medium uppercase text-foreground">{initials}</AvatarFallback>
       </Avatar>

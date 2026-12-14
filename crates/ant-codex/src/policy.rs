@@ -159,8 +159,8 @@ pub fn opens_thread(method: &str) -> bool {
 }
 
 /// The Codex app-server methods a person may call on a worker, a company machine: open a thread under the policy
-/// (start, or resume one of their own), list and read their threads, run and stop a turn, list models and read the
-/// account. A person's threads are the ones in their own Codex home on the worker, and `thread/resume` takes a thread
+/// (start, or resume one of their own), list, read, rename and archive their threads, run and stop a turn, list
+/// models and read the account. A person's threads are the ones in their own Codex home on the worker, and `thread/resume` takes a thread
 /// id, not a path, and opens it under the policy like `thread/start` (`apply`, `verify_thread`). Everything else
 /// Codex offers its client (`command/exec` with its own `sandboxPolicy`, `fs/*`, `config/*`, `process/*`, plugins)
 /// would reach past the sandbox and approvals the session was launched with, so it is refused. Widen this list when
@@ -170,6 +170,8 @@ const WORKER_METHODS: &[&str] = &[
     "thread/resume",
     "thread/list",
     "thread/read",
+    "thread/name/set",
+    "thread/archive",
     "turn/start",
     "turn/interrupt",
     "model/list",
@@ -316,8 +318,8 @@ mod tests {
     #[test]
     fn a_worker_allows_only_threads_turns_and_models() {
         for method in [
-            "thread/start", "thread/resume", "thread/list", "thread/read", "turn/start", "turn/interrupt", "model/list",
-            "account/read",
+            "thread/start", "thread/resume", "thread/list", "thread/read", "thread/name/set", "thread/archive", "turn/start",
+            "turn/interrupt", "model/list", "account/read",
         ] {
             assert!(check_worker_method(method).is_ok(), "{method}");
         }

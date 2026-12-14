@@ -23,6 +23,8 @@ export interface EngineListener {
  * (ant-queen `docs/workers-in-drones.md`). The chat client does not know which; it asks and listens through this.
  */
 export interface CodexTransport {
+  /** The other end has a folder of its own (a worker's), so a thread may start without one. */
+  readonly ownFolder: boolean;
   /** Starts Codex, or reaches it again, and says what it is. */
   connect(): Promise<EngineInfo>;
   /** Stops this connection to Codex. */
@@ -48,6 +50,7 @@ export function localTransport(): CodexTransport {
   let current: number | undefined;
   const mine = (connectionId: number) => connectionId === current;
   return {
+    ownFolder: false,
     connect: async () => {
       const info = await invoke<EngineInfo>('codex_connect');
       current = info.connectionId;
@@ -89,6 +92,7 @@ export function workerTransport(worker: string): CodexTransport {
     return session;
   };
   return {
+    ownFolder: true,
     connect: async () => {
       const opened = await invoke<{ session: string; server: { userAgent?: string } }>('worker_connect', { worker });
       session = opened.session;
