@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { CalendarClock, Pause, Play, Plus, Trash2, Webhook } from 'lucide-react';
+import { CalendarClock, Pause, Pencil, Play, Plus, Trash2, Webhook } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import { draftBody, emptyDraft, runStarted, stillRunning, whenItRuns, type Job, type JobDraft, type JobRun } from '@/lib/job-draft';
-import { createJob, deleteJob, jobRuns, listJobs, newJobSecret, runJob, setJobEnabled } from '@/lib/jobs';
+import { draftBody, draftOf, editBody, emptyDraft, runStarted, stillRunning, whenItRuns, type Job, type JobDraft, type JobRun } from '@/lib/job-draft';
+import { createJob, deleteJob, jobRuns, listJobs, newJobSecret, runJob, setJobEnabled, updateJob } from '@/lib/jobs';
 import type { Worker } from '@/lib/workers';
 
 const selectClass = 'h-9 rounded-md border bg-transparent px-2 text-sm';
@@ -37,8 +37,19 @@ function Secret({ secret, hook, onDone }: { secret: string; hook?: string; onDon
   );
 }
 
-function NewJob({ workers, onMade, onCancel }: { workers: Worker[]; onMade: (made: { job: Job; secret?: string }) => void; onCancel: () => void }) {
-  const [draft, setDraft] = useState<JobDraft>(emptyDraft(workers[0]?.id));
+/** Makes a job, or edits `editing`: then the worker and the trigger stay as they are. */
+function JobForm({
+  workers,
+  editing,
+  onMade,
+  onCancel,
+}: {
+  workers: Worker[];
+  editing?: Job;
+  onMade: (made: { job: Job; secret?: string }) => void;
+  onCancel: () => void;
+}) {
+  const [draft, setDraft] = useState<JobDraft>(editing ? draftOf(editing) : emptyDraft(workers[0]?.id));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const set = (change: Partial<JobDraft>) => setDraft(current => ({ ...current, ...change }));
@@ -47,7 +58,7 @@ function NewJob({ workers, onMade, onCancel }: { workers: Worker[]; onMade: (mad
     setBusy(true);
     setError('');
     try {
-      onMade(await createJob(draftBody(draft)));
+      onMade(editing ? { job: await updateJob(editing.id, editBody(draft)) } : await createJob(draftBody(draft)));
     } catch (reason) {
       setError(String(reason));
     } finally {
@@ -63,13 +74,13 @@ function NewJob({ workers, onMade, onCancel }: { workers: Worker[]; onMade: (mad
         void save();
       }}
     >
-      <h3 className="text-sm font-semibold">New job</h3>
+      <h3 className="text-sm font-semibold">{editing ? `Edit ${editing.name}` : 'New job'}</h3>
       <div className="grid gap-4 md:grid-cols-2">
         <Field label="Name">
           <Input value={draft.name} onChange={e => set({ name: e.target.value })} placeholder="Morning build report" required />
         </Field>
         <Field label="Worker">
-          <select className={selectClass} value={draft.workerId} onChange={e => set({ workerId: e.target.value })}>
+          <select className={selectClass} value={draft.workerId} disabled={!!editing} onChange={e => set({ workerId: e.target.value })}>
             {workers.map(w => (
               <option key={w.id} value={w.id}>
                 {w.label} ({w.id})
@@ -77,8 +88,13 @@ function NewJob({ workers, onMade, onCancel }: { workers: Worker[]; onMade: (mad
             ))}
           </select>
         </Field>
-        <Field label="Runs">
-          <select className={selectClass} value={draft.trigger} onChange={e => set({ trigger: e.target.value as JobDraft['trigger'] })}>
+        <Field label="Runs" hint={editing ? 'To change the worker or how it runs, remove the job and make it again.' : undefined}>
+          <select
+            className={selectClass}
+            value={draft.trigger}
+            disabled={!!editing}
+            onChange={e => set({ trigger: e.target.value as JobDraft['trigger'] })}
+          >
             <option value="schedule">On a schedule</option>
             <option value="webhook">When another system calls its webhook</option>
           </select>
@@ -128,7 +144,7 @@ function NewJob({ workers, onMade, onCancel }: { workers: Worker[]; onMade: (mad
       )}
       <div className="flex gap-2">
         <Button type="submit" size="sm" disabled={busy || !draft.workerId}>
-          {busy ? 'Making…' : 'Make job'}
+          {busy ? 'Saving…' : editing ? 'Save changes' : 'Make job'}
         </Button>
         <Button type="button" size="sm" variant="outline" onClick={onCancel}>
           Cancel
@@ -163,6 +179,7 @@ export function WorkerJobs({ workers }: { workers: Worker[] }) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [error, setError] = useState('');
   const [making, setMaking] = useState(false);
+  const [editing, setEditing] = useState<Job | null>(null);
   const [secret, setSecret] = useState<{ secret: string; hook?: string } | null>(null);
   const [opened, setOpened] = useState<string | null>(null);
   const [runs, setRuns] = useState<JobRun[]>([]);
@@ -233,7 +250,7 @@ export function WorkerJobs({ workers }: { workers: Worker[] }) {
           </h2>
           <p className="text-sm text-muted-foreground">Work your Ant Queen sends a worker by itself, as you, on a schedule or a webhook.</p>
         </div>
-        {!making && (
+        {!making && !editing && (
           <Button size="sm" variant="outline" disabled={workers.length === 0} onClick={() => setMaking(true)}>
             <Plus aria-hidden="true" />
             New job
@@ -246,12 +263,18 @@ export function WorkerJobs({ workers }: { workers: Worker[] }) {
         </p>
       )}
       {secret && <Secret secret={secret.secret} hook={secret.hook} onDone={() => setSecret(null)} />}
-      {making && (
-        <NewJob
+      {(making || editing) && (
+        <JobForm
+          key={editing?.id ?? 'new'}
           workers={workers}
-          onCancel={() => setMaking(false)}
+          editing={editing ?? undefined}
+          onCancel={() => {
+            setMaking(false);
+            setEditing(null);
+          }}
           onMade={made => {
             setMaking(false);
+            setEditing(null);
             if (made.secret) setSecret({ secret: made.secret, hook: made.job.hook });
             void load();
           }}
@@ -277,6 +300,17 @@ export function WorkerJobs({ workers }: { workers: Worker[] }) {
               <Button size="sm" variant="outline" onClick={() => void act(() => setJobEnabled(job.id, !job.enabled))}>
                 {job.enabled ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
                 {job.enabled ? 'Pause' : 'Resume'}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setMaking(false);
+                  setEditing(job);
+                }}
+              >
+                <Pencil aria-hidden="true" />
+                Edit
               </Button>
               <Button size="sm" variant="ghost" onClick={() => void showRuns(job.id)}>
                 {opened === job.id ? 'Hide runs' : 'Runs'}

@@ -9,6 +9,9 @@ export interface JobDraft {
   folder: string;
   timeLimitMinutes: string;
   notify: 'never' | 'failure' | 'always';
+  /** Not on the form; an edit carries them over unchanged. */
+  description: string;
+  model: string;
 }
 
 export const emptyDraft = (workerId = ''): JobDraft => ({
@@ -21,6 +24,23 @@ export const emptyDraft = (workerId = ''): JobDraft => ({
   folder: '',
   timeLimitMinutes: '30',
   notify: 'failure',
+  description: '',
+  model: '',
+});
+
+/** The form for editing `job`, as it is now. */
+export const draftOf = (job: Job): JobDraft => ({
+  name: job.name,
+  workerId: job.worker_id,
+  trigger: job.trigger,
+  schedule: job.schedule,
+  timeZone: job.time_zone,
+  prompt: job.prompt,
+  folder: job.folder,
+  timeLimitMinutes: String(job.time_limit_minutes),
+  notify: job.notify as JobDraft['notify'],
+  description: job.description,
+  model: job.model,
 });
 
 /** The body to send. Queen checks the job and says what is wrong; this only shapes it. */
@@ -38,10 +58,18 @@ export function draftBody(d: JobDraft) {
   };
 }
 
+/** What an edit sends: everything the owner may change. The worker and the trigger stay as they are. */
+export function editBody(d: JobDraft) {
+  const { worker_id: _worker, trigger: _trigger, ...rest } = draftBody(d);
+  return { ...rest, description: d.description, model: d.model };
+}
+
 /** A job as queen lists it. */
 export interface Job {
   id: string;
   name: string;
+  description: string;
+  model: string;
   worker_id: string;
   trigger: 'schedule' | 'webhook';
   schedule: string;
