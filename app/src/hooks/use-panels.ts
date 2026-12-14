@@ -1,32 +1,19 @@
 import { useState } from 'react';
+import { initialPanelState, reducePanelState, type PanelAction } from '@/lib/layout-state';
 
-/**
- * Whether the terminal and the side panel are showing. The side panel starts open on the session
- * overview; a preview (opened by the user or the agent) takes its place until it is closed.
- */
-export function usePanels() {
-  const [terminalOpen, setTerminalOpen] = useState(false);
-  const [rightPanelOpen, setRightPanelOpen] = useState(true);
-  const [previewOpen, setPreviewOpen] = useState(false);
-
+/** Wide and compact views remember their own preferences. Compact starts with the chat visible. */
+export function usePanels(compact = false) {
+  const [wide, setWide] = useState(() => initialPanelState(false));
+  const [narrow, setNarrow] = useState(() => initialPanelState(true));
+  const state = compact ? narrow : wide;
+  const set = compact ? setNarrow : setWide;
+  const dispatch = (action: PanelAction) => set(current => reducePanelState(current, action));
   return {
-    terminalOpen,
-    toggleTerminal: () => setTerminalOpen(open => !open),
-    closeTerminal: () => setTerminalOpen(false),
-    rightPanelOpen,
-    previewOpen,
-    toggleRightPanel: () => {
-      setRightPanelOpen(open => !open);
-      setPreviewOpen(false);
-    },
-    /** Closing a preview brings the overview back; closing the overview hides the panel. */
-    closeRightPanel: () => {
-      if (previewOpen) setPreviewOpen(false);
-      else setRightPanelOpen(false);
-    },
-    openPreview: () => {
-      setPreviewOpen(true);
-      setRightPanelOpen(true);
-    },
+    ...state,
+    toggleTerminal: () => dispatch('toggle-terminal'),
+    closeTerminal: () => dispatch('close-terminal'),
+    toggleRightPanel: () => dispatch('toggle-right'),
+    closeRightPanel: () => dispatch('close-right'),
+    openPreview: () => dispatch('open-preview'),
   };
 }

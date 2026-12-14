@@ -30,6 +30,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { useModelChoice } from '@/hooks/use-model-choice';
 import { usePageHistory } from '@/hooks/use-page-history';
 import { usePanels } from '@/hooks/use-panels';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { useProjects } from '@/hooks/use-projects';
 import { useSearchShortcut } from '@/hooks/use-search-shortcut';
 import { checkForUpdate, installUpdate, useUpdate } from '@/lib/updates';
@@ -100,7 +101,8 @@ function connectionLabel(status: string) {
 export function App() {
   const engine = useCodex();
   const nav = usePageHistory();
-  const panels = usePanels();
+  const compact = useIsMobile();
+  const panels = usePanels(compact);
   const { projects, setProjects, activeProjectId, setActiveProjectId, activeProject } = useProjects(engine);
   const model = useModelChoice(engine.models, engine.defaultModel);
   const theme = useTheme();
@@ -228,7 +230,7 @@ export function App() {
   }
   function createProject(project: Project) {
     setProjects(current => [project, ...current]);
-    setActiveProjectId(project.id);
+    openPlace(project);
     setActiveSessionId(null);
     nav.navigate('home');
   }
@@ -347,7 +349,8 @@ export function App() {
   // The side panel only describes a project, so with none open it stays hidden; the user's choice is kept for later.
   // A worker's chat has no folder here to show, run a terminal in or preview.
   const localProject = activeWorker ? null : activeProject;
-  const rightPanelShown = localProject !== null && panels.rightPanelOpen;
+  const rightPanelShown = !sidePage && localProject !== null && panels.rightPanelOpen;
+  const localToolsAvailable = !sidePage && localProject !== null;
 
   return (
     <TooltipProvider>
@@ -363,22 +366,23 @@ export function App() {
           onNewSession={() => activePlace && startNewSession(activePlace)}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenSearch={() => setSearchOpen(true)}
-          terminalOpen={panels.terminalOpen}
-          onToggleTerminal={panels.toggleTerminal}
+          terminalOpen={localToolsAvailable && panels.terminalOpen}
+          onToggleTerminal={localToolsAvailable ? panels.toggleTerminal : null}
           rightPanelOpen={rightPanelShown}
-          onToggleRightPanel={localProject ? panels.toggleRightPanel : null}
-          onOpenPreview={localProject ? panels.openPreview : null}
-          projectPath={localProject?.path || null}
-          onDeleteProject={localProject ? () => setPendingDelete({ kind: 'project', project: localProject }) : null}
-          onRenameProject={localProject ? () => setPendingRename({ kind: 'project', project: localProject }) : null}
+          onToggleRightPanel={localToolsAvailable ? panels.toggleRightPanel : null}
+          onOpenPreview={localToolsAvailable ? panels.openPreview : null}
+          projectPath={localToolsAvailable ? localProject?.path || null : null}
+          onDeleteProject={localToolsAvailable && localProject ? () => setPendingDelete({ kind: 'project', project: localProject }) : null}
+          onRenameProject={localToolsAvailable && localProject ? () => setPendingRename({ kind: 'project', project: localProject }) : null}
           onSaveAsSkill={
-            localProject && activeSession && (messages[activeSession.id]?.length ?? 0) > 0
+            localToolsAvailable && localProject && activeSession && (messages[activeSession.id]?.length ?? 0) > 0
               ? () => setSkillDraft(buildSkillDraft(activeSession.title, messages[activeSession.id] ?? []))
               : null
           }
         />
         <div className="flex min-h-0 flex-1">
           <AppSidebar
+            activePage={nav.page}
             onNavigate={nav.navigate}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenSearch={() => setSearchOpen(true)}
@@ -409,7 +413,7 @@ export function App() {
               </div>
             )}
             <div className="flex min-h-0 min-w-0 flex-1">
-              <main className="flex min-h-0 min-w-0 flex-1 flex-col" aria-labelledby="page-title">
+              <main className={`${compact && rightPanelShown ? 'hidden' : 'flex'} min-h-0 min-w-0 flex-1 flex-col`} aria-labelledby="page-title">
                 {connectorsPage ? (
                   <ConnectorsPage engineReady={engine.status === 'ready'} cwd={activeProject?.path || undefined} />
                 ) : schedulesPage ? (
@@ -470,12 +474,13 @@ export function App() {
                   <NoProject onCreate={() => setNewProjectOpen(true)} />
                 )}
               </main>
-              {!sidePage && rightPanelShown && (
+              {!compact && rightPanelShown && (
                 <ResizeHandle width={rightWidth} onResize={setRightWidth} initial={rightInitial} edge="left" label="Resize side panel" />
               )}
               {!sidePage && rightPanelShown && (
                 <RightPanel
                   width={rightWidth}
+                  compact={compact}
                   preview={panels.previewOpen}
                   onClose={panels.closeRightPanel}
                   project={localProject}
@@ -485,7 +490,7 @@ export function App() {
                 />
               )}
             </div>
-            {!sidePage && localProject && panels.terminalOpen && <TerminalPanel runs={activeRuns} onClose={panels.closeTerminal} />}
+            {!sidePage && localProject && panels.terminalOpen && !(compact && rightPanelShown) && <TerminalPanel runs={activeRuns} onClose={panels.closeTerminal} />}
           </SidebarInset>
         </div>
 

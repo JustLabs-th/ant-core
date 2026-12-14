@@ -17,20 +17,21 @@ interface RightPanelProps {
   running?: boolean;
   /** Width in pixels (the person can drag it). */
   width?: number;
+  compact?: boolean;
 }
 
 /** The side of the chat: the session overview, replaced by the preview while one is open. */
-export function RightPanel({ preview, onClose, project, runs, threadId, running, width = 320 }: RightPanelProps) {
+export function RightPanel({ preview, onClose, project, runs, threadId, running, width = 320, compact = false }: RightPanelProps) {
   return (
     <aside
       aria-label={preview ? 'Preview' : 'Session overview'}
-      style={{ width }}
-      className="flex shrink-0 flex-col border-l bg-background"
+      style={compact ? undefined : { width }}
+      className={compact ? 'flex min-w-0 flex-1 flex-col bg-background' : 'flex shrink-0 flex-col border-l bg-background'}
     >
-      {preview && (
+      {(preview || compact) && (
         <div className="flex h-9 items-center justify-between border-b px-3">
-          <h2 className="text-sm font-medium">Preview</h2>
-          <Button variant="ghost" size="icon-xs" aria-label="Close preview" onClick={onClose}>
+          <h2 className="text-sm font-medium">{preview ? 'Preview' : 'Session overview'}</h2>
+          <Button variant="ghost" size="icon-xs" aria-label={preview ? 'Close preview' : 'Back to chat'} onClick={onClose}>
             <XIcon aria-hidden="true" />
           </Button>
         </div>
