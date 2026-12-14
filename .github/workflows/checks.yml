@@ -1,0 +1,123 @@
+name: Core checks
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    name: Rust engine and worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable
+      - run: rustup component add clippy
+      - run: cargo test --locked -p ant-codex -p ant-link -p ant-worker
+      - run: cargo clippy --locked -p ant-codex -p ant-link -p ant-worker --all-targets
+      - run: cargo build --locked -p ant-worker
+
+  desktop:
+    name: Desktop checks (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable
+      - run: corepack prepare pnpm@11.25.0 --activate
+      - run: pnpm install --frozen-lockfile
+        working-directory: app
+      - run: pnpm check
+        working-directory: app
+      - run: pnpm test
+        working-directory: app
+      - run: pnpm build
+        working-directory: app
+      - run: rustup update stable
+      - run: rustup default stable
+      - name: Stage empty installer resource for development build only
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force app/src-tauri/git | Out-Null
+          Set-Content app/src-tauri/git/ci-placeholder.txt "CI only; not an installer"
+      - run: cargo test --locked -p ant-app
+      - run: cargo build --locked -p ant-app
+
+  queen-integration:
+    name: Queen + real worker integration
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: gateway
+          POSTGRES_PASSWORD: gateway
+          POSTGRES_DB: gateway_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U gateway -d gateway_test"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://gateway:gateway@localhost:5432/gateway_test?sslmode=disable
+      QUEEN_REF: c827f5d990a0f87053be9ebb13106cff8217ade1
+    steps:
+      - name: Require cross-repository read credential
+        env:
+          QUEEN_READ_TOKEN: ${{ secrets.QUEEN_READ_TOKEN }}
+        shell: bash
+        run: |
+          if [[ -z "$QUEEN_READ_TOKEN" ]]; then
+            echo "::error::Configure QUEEN_READ_TOKEN (read-only contents access to ant-queen). Integration is not verified."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: JustLabs-th/ant-queen
+          ref: ${{ env.QUEEN_REF }}
+          token: ${{ secrets.QUEEN_READ_TOKEN }}
+          path: queen
+          persist-credentials: false
+      - name: Record exact source revisions
+        run: |
+          git -C core rev-parse HEAD
+          git -C queen rev-parse HEAD
+          test "$(git -C queen rev-parse HEAD)" = "$QUEEN_REF"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: queen/go.mod
+          cache-dependency-path: queen/go.sum
+      - run: rustup update stable && rustup default stable
+      - run: cargo build --locked -p ant-worker
+        working-directory: core
+      - name: Exercise real worker against Queen's disposable test fixture
+        working-directory: queen
+        shell: bash
+        env:
+          ANT_WORKER_BIN: ${{ github.workspace }}/core/target/debug/ant-worker
+        run: |
+          set -euo pipefail
+          test -x "$ANT_WORKER_BIN"
+          test -n "$TEST_DATABASE_URL"
+          go test -race -count=1 -timeout=5m -json ./tests/integration -run '^TestTheRealWorkerEnrollsConnectsAndAnswers$' | tee "$RUNNER_TEMP/queen-worker-test.jsonl"
+          jq -es 'any(.[]; .Test == "TestTheRealWorkerEnrollsConnectsAndAnswers" and .Action == "pass")' "$RUNNER_TEMP/queen-worker-test.jsonl"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: queen-worker-test
+          path: ${{ runner.temp }}/queen-worker-test.jsonl
+          if-no-files-found: ignore
