@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
-import { invoke, isTauri } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { isTauri } from '@tauri-apps/api/core';
+import type { UnlistenFn } from '@tauri-apps/api/event';
+import { localTransport, type CodexTransport } from '@/lib/codex-transport';
 import type { Message } from '@/components/chat/chat-view';
 import type { ConfirmationRequest } from '@/components/chat/confirmation';
 import type { PlanData } from '@/components/chat/plan';
@@ -121,7 +122,7 @@ function statusText(turn: Turn): string {
     default: return 'Working';
   }
 }
-interface RpcMessage {
+export interface RpcMessage {
   id?: string | number; method: string;
   params: {
     threadId?: string; turnId?: string; itemId?: string; delta?: string; summaryIndex?: number;
@@ -132,7 +133,6 @@ interface RpcMessage {
     question?: string; options?: { label: string; description?: string }[]; multiSelect?: boolean;
   };
 }
-interface Envelope { connectionId: number; message: RpcMessage }
 interface LiveModel {
   id: string; model: string; displayName: string; isDefault: boolean; provider?: string;
   defaultReasoningEffort: string; supportedReasoningEfforts: { reasoningEffort: string }[];
@@ -155,7 +155,6 @@ export function samePath(left: string, right: string) {
   return normalize(left) === normalize(right);
 }
 
-const rpc = <T>(method: string, params: unknown = {}) => invoke<T>('codex_request', { method, params });
 const isActive = (status: string) => status === 'inProgress';
 const failed = (status?: string) => ['failed', 'declined', 'interrupted'].includes(status || '');
 
@@ -265,7 +264,10 @@ async function inputs(text: string, files: File[]): Promise<Input[]> {
   return result;
 }
 
+/** The chat's side of one Codex, which it reaches through `transport`. */
 class CodexClient {
+  constructor(private readonly transport: CodexTransport) {}
+
   private snapshot: Snapshot = { status: isTauri() ? 'connecting' : 'browser', info: null, error: '', account: '', models: [], defaultModel: '', threads: {}, messages: {}, running: {}, loading: {}, usage: {} };
   private listeners = new Set<() => void>();
   private unlisten: UnlistenFn[] = [];
@@ -434,7 +436,7 @@ class CodexClient {
   /** Custom commands and skills that `/name` runs in this folder. */
   commands = async (cwd: string): Promise<SlashCommand[]> => {
     await this.connect();
-    return (await rpc<{ data: SlashCommand[] }>('command/list', { cwd })).data;
+    return (await this.transport.request<{ data: SlashCommand[] }>('command/list', { cwd })).data;
   };
 
   /** MCP servers the engine knows, with their connection and sign-in state. */
@@ -443,7 +445,7 @@ class CodexClient {
     const servers: McpServer[] = [];
     let cursor: string | undefined;
     do {
-      const page = await rpc<{ data: RawMcpServer[]; nextCursor?: string | null }>('mcpServerStatus/list', { cursor, limit: 100, detail: 'toolsAndAuthOnly' });
+      const page = await this.transport.request<{ data: RawMcpServer[]; nextCursor?: string | null }>('mcpServerStatus/list', { cursor, limit: 100, detail: 'toolsAndAuthOnly' });
       servers.push(...page.data.map(server => ({
         name: server.name,
         status: server.runtimeStatus || 'notStarted',
@@ -460,7 +462,7 @@ class CodexClient {
   /** Reloads the MCP configuration so servers added or changed in the engine's config are picked up. */
   reloadMcp = async (): Promise<void> => {
     await this.connect();
-    await rpc('config/mcpServer/reload');
+    await this.transport.request('config/mcpServer/reload');
   };
 
   /** Connectors (apps) the engine offers; empty when the account has none. */
@@ -469,7 +471,7 @@ class CodexClient {
     const apps: Connector[] = [];
     let cursor: string | undefined;
     do {
-      const page = await rpc<{ data: RawApp[]; nextCursor?: string | null }>('app/list', { cursor, limit: 100 });
+      const page = await this.transport.request<{ data: RawApp[]; nextCursor?: string | null }>('app/list', { cursor, limit: 100 });
       apps.push(...page.data.map(app => ({ id: app.id, name: app.name, description: app.description || undefined, logoUrl: app.logoUrl || undefined, connected: app.isAccessible, enabled: app.isEnabled })));
       cursor = page.nextCursor || undefined;
     } while (cursor);
@@ -478,7 +480,7 @@ class CodexClient {
 
   /** Stops the engine and starts it again, so a changed gateway sign-in takes effect. */
   restart = async (): Promise<EngineInfo> => {
-    await invoke('codex_disconnect');
+    await this.transport.disconnect();
     // The old connection is gone: forget it so connect() starts a new one instead of reusing it.
     this.loaded.clear();
     this.approvals.clear();
@@ -497,36 +499,30 @@ class CodexClient {
     this.update({ status: 'connecting', error: '' });
     try {
       if (!this.unlisten.length) {
-        this.unlisten.push(await listen<Envelope>('codex-event', e => {
-          if (e.payload.connectionId === this.snapshot.info?.connectionId) this.event(e.payload.message);
-        }));
-        this.unlisten.push(await listen<Envelope>('codex-approval', e => {
-          if (e.payload.connectionId === this.snapshot.info?.connectionId) this.approval(e.payload.message);
-        }));
-        this.unlisten.push(await listen<Envelope>('codex-unsupported', e => {
-          if (e.payload.connectionId === this.snapshot.info?.connectionId) this.report(`Ant Code does not support ${e.payload.message.method} yet`);
-        }));
-        this.unlisten.push(await listen<{ connectionId: number }>('codex-disconnected', e => {
-          if (e.payload.connectionId === this.snapshot.info?.connectionId) {
+        this.unlisten = await this.transport.listen({
+          event: this.event,
+          approval: this.approval,
+          unsupported: message => this.report(`Ant Code does not support ${message.method} yet`),
+          disconnected: () => {
             for (const threadId of Object.keys(this.snapshot.running)) {
               const turn = this.turn(threadId, this.snapshot.running[threadId]);
               turn.status = 'failed'; turn.error = { message: 'ant disconnected' }; this.publish(threadId);
             }
             this.loaded.clear();
             this.update({ status: 'error', running: {}, error: 'ant disconnected. Press Reconnect to continue.' });
-          }
-        }));
+          },
+        });
       }
       const previousId = this.snapshot.info?.connectionId;
-      const info = await invoke<EngineInfo>('codex_connect');
+      const info = await this.transport.connect();
       this.update({ info });
       if (previousId !== info.connectionId) { this.loaded.clear(); this.approvals.clear(); this.update({ running: {} }); }
       const [account, catalog] = await Promise.all([
-        rpc<{ account: { email?: string; type?: string } | null }>('account/read', { refreshToken: false }),
+        this.transport.request<{ account: { email?: string; type?: string } | null }>('account/read', { refreshToken: false }),
         this.catalog(),
       ]);
       this.update({ status: 'ready', account: account.account?.email || account.account?.type || 'ant settings', models: catalog.models, defaultModel: catalog.defaultModel });
-      const pending = await invoke<RpcMessage[]>('codex_pending');
+      const pending = await this.transport.pending();
       pending.forEach(this.approval);
       return info;
     } catch (error) { this.update({ status: 'error', error: String(error) }); throw error; }
@@ -546,7 +542,7 @@ class CodexClient {
     const data: LiveModel[] = [];
     let cursor: string | undefined;
     do {
-      const page = await rpc<{ data: LiveModel[]; nextCursor?: string | null }>('model/list', { cursor, limit: 100 });
+      const page = await this.transport.request<{ data: LiveModel[]; nextCursor?: string | null }>('model/list', { cursor, limit: 100 });
       data.push(...page.data); cursor = page.nextCursor || undefined;
     } while (cursor);
     const valid = new Set<string>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
@@ -564,7 +560,7 @@ class CodexClient {
     const listed: CodexThread[] = [];
     let cursor: string | undefined;
     do {
-      const page = await rpc<{ data: CodexThread[]; nextCursor?: string | null }>('thread/list', { cwd: path, limit: 100, cursor, sortKey: 'updated_at' });
+      const page = await this.transport.request<{ data: CodexThread[]; nextCursor?: string | null }>('thread/list', { cwd: path, limit: 100, cursor, sortKey: 'updated_at' });
       listed.push(...page.data);
       cursor = page.nextCursor || undefined;
     } while (cursor);
@@ -576,7 +572,7 @@ class CodexClient {
     if (!path) throw new Error('Choose a project folder before starting a session');
     await this.connect();
     // The sandbox and approvals are the company's, set by the app for every thread.
-    const result = await rpc<{ thread: CodexThread }>('thread/start', {
+    const result = await this.transport.request<{ thread: CodexThread }>('thread/start', {
       cwd: path, ...(prompt ? { developerInstructions: prompt } : {}),
     });
     if (!samePath(result.thread.cwd, path)) throw new Error(`ant opened ${result.thread.cwd}, which does not match ${path}; the message was not sent`);
@@ -602,14 +598,14 @@ class CodexClient {
     try {
       let thread: CodexThread;
       try {
-        thread = (await rpc<{ thread: CodexThread }>('thread/resume', { threadId })).thread;
+        thread = (await this.transport.request<{ thread: CodexThread }>('thread/resume', { threadId })).thread;
         this.readOnly.delete(threadId);
       } catch (error) {
         // A chat made under another provider (OpenAI vs the company gateway) cannot be continued
         // here, but its history can still be read.
         const message = String(error);
         if (!/modelProviderMismatch|current provider/.test(message)) throw error;
-        thread = (await rpc<{ thread: CodexThread }>('thread/read', { threadId, includeTurns: true })).thread;
+        thread = (await this.transport.request<{ thread: CodexThread }>('thread/read', { threadId, includeTurns: true })).thread;
         this.readOnly.set(threadId, message.match(/This chat uses [^,]+/)?.[0] || 'This chat uses another provider');
         this.turns.set(threadId, (thread.turns || []).map(turn => ({ ...turn, items: turn.items || [] })));
         this.update({ threads: mergeThreads(this.snapshot.threads, [thread]) });
@@ -624,7 +620,7 @@ class CodexClient {
       const queued = this.buffered.get(threadId) || [];
       this.buffered.delete(threadId);
       queued.forEach(this.event);
-      (await invoke<RpcMessage[]>('codex_pending')).filter(request => request.params.threadId === threadId).forEach(this.approval);
+      (await this.transport.pending()).filter(request => request.params.threadId === threadId).forEach(this.approval);
       this.publish(threadId);
     } finally {
       this.buffered.delete(threadId);
@@ -642,7 +638,7 @@ class CodexClient {
     if (skill) input.push({ type: 'skill', name: skill.name, path: skill.path });
     this.running(threadId, 'starting');
     try {
-      const accepted = rpc<{ turn: WireTurn }>('turn/start', {
+      const accepted = this.transport.request<{ turn: WireTurn }>('turn/start', {
         threadId, input,
         ...(this.snapshot.models.some(m => m.id === model) ? { model, effort } : {}),
       });
@@ -659,13 +655,13 @@ class CodexClient {
   stop = async (threadId: string) => {
     if (this.starting.has(threadId)) await this.starting.get(threadId);
     const turnId = this.snapshot.running[threadId];
-    if (turnId && turnId !== 'starting') await rpc('turn/interrupt', { threadId, turnId });
+    if (turnId && turnId !== 'starting') await this.transport.request('turn/interrupt', { threadId, turnId });
   };
   respond = async (key: string, decision: Decision, answer?: string) => {
     const request = this.approvals.get(key);
     if (!request) throw new Error('This approval request has expired');
     const approved = decision !== 'deny';
-    await invoke('codex_respond', { id: request.id, decision: decision === 'always' ? 'acceptForSession' : approved ? 'accept' : 'decline', answer: answer ?? null });
+    await this.transport.respond(request.id, decision === 'always' ? 'acceptForSession' : approved ? 'accept' : 'decline', answer ?? null);
     this.approvals.delete(key);
     const { threadId, turnId } = request.params;
     const turn = this.turn(threadId!, turnId!);
@@ -679,27 +675,27 @@ class CodexClient {
     await this.resume(threadId);
     const readOnly = this.readOnly.get(threadId);
     if (readOnly) throw new Error(`${readOnly}, so it cannot be compacted here`);
-    await rpc('thread/compact/start', { threadId });
+    await this.transport.request('thread/compact/start', { threadId });
   };
-  goal = (threadId: string) => rpc<{ goal: { objective: string; status: string } | null }>('thread/goal/get', { threadId });
+  goal = (threadId: string) => this.transport.request<{ goal: { objective: string; status: string } | null }>('thread/goal/get', { threadId });
   setGoal = async (threadId: string, objective: string) => {
     await this.resume(threadId);
     if (this.readOnly.has(threadId)) throw new Error('This session cannot be continued with the current provider.');
-    await rpc('thread/goal/set', { threadId, objective, origin: 'user' });
+    await this.transport.request('thread/goal/set', { threadId, objective, origin: 'user' });
   };
   clearGoal = async (threadId: string) => {
     await this.resume(threadId);
     if (this.readOnly.has(threadId)) throw new Error('This session cannot be continued with the current provider.');
-    await rpc('thread/goal/clear', { threadId, origin: 'user' });
+    await this.transport.request('thread/goal/clear', { threadId, origin: 'user' });
   };
   rename = async (threadId: string, name: string) => {
-    await rpc('thread/name/set', { threadId, name });
+    await this.transport.request('thread/name/set', { threadId, name });
     const thread = this.snapshot.threads[threadId];
     if (thread) this.update({ threads: { ...this.snapshot.threads, [threadId]: { ...thread, name } } });
   };
   archive = async (threadId: string) => {
     if (this.snapshot.running[threadId]) throw new Error('Stop the session before removing it from the list');
-    await rpc('thread/archive', { threadId });
+    await this.transport.request('thread/archive', { threadId });
     const threads = { ...this.snapshot.threads }; delete threads[threadId];
     const messages = { ...this.snapshot.messages }; delete messages[threadId];
     this.turns.delete(threadId); this.loaded.delete(threadId);
@@ -708,6 +704,7 @@ class CodexClient {
   dispose = () => { this.unlisten.forEach(fn => fn()); if (this.flushTimer) clearTimeout(this.flushTimer); };
 }
 
-export const codex = new CodexClient();
+/** The Codex on this computer. */
+export const codex = new CodexClient(localTransport());
 export function useCodex() { return useSyncExternalStore(codex.subscribe, codex.getSnapshot); }
 if (import.meta.hot) import.meta.hot.dispose(() => codex.dispose());
