@@ -1,7 +1,7 @@
 // Run with `pnpm test` (Node's test runner; Node strips the types).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { draftBody, draftOf, editBody, emptyDraft, runStarted, stillRunning, whenItRuns } from '../src/lib/job-draft.ts';
+import { draftBody, draftOf, editBody, emptyDraft, hookUrl, runStarted, stillRunning, whenItRuns } from '../src/lib/job-draft.ts';
 
 test('a scheduled job is sent trimmed, with its schedule and time zone', () => {
   const d = { ...emptyDraft('wk_1'), name: ' Morning ', prompt: ' Report. ', folder: ' /srv/build ', timeLimitMinutes: '10' };
@@ -54,4 +54,12 @@ test('an edit starts from the job as it is and sends what the owner may change, 
     description: 'Daily',
     model: 'fast',
   });
+});
+
+test('the address a webhook is called at is the gateway and the job path', () => {
+  assert.equal(hookUrl('https://queen.example/v1', '/v1/jobs/job_1/hook'), 'https://queen.example/v1/jobs/job_1/hook');
+  assert.equal(hookUrl('https://queen.example/v1/', '/v1/jobs/job_1/hook'), 'https://queen.example/v1/jobs/job_1/hook');
+  assert.equal(hookUrl(null, '/v1/jobs/job_1/hook'), '/v1/jobs/job_1/hook', 'without a gateway, the path alone');
+  assert.equal(hookUrl('https://queen.example/v1', undefined), '');
+  assert.equal(emptyDraft('wk_1', 'Europe/London').timeZone, 'Europe/London');
 });

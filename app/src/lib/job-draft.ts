@@ -14,12 +14,12 @@ export interface JobDraft {
   model: string;
 }
 
-export const emptyDraft = (workerId = ''): JobDraft => ({
+export const emptyDraft = (workerId = '', timeZone = 'Asia/Bangkok'): JobDraft => ({
   name: '',
   workerId,
   trigger: 'schedule',
   schedule: '0 8 * * 1-5',
-  timeZone: 'Asia/Bangkok',
+  timeZone,
   prompt: '',
   folder: '',
   timeLimitMinutes: '30',
@@ -109,3 +109,10 @@ export function runStarted(run: JobRun): string {
 
 /** Whether a job's runs are still being worked on, so the list is looked at again. */
 export const stillRunning = (runs: JobRun[]) => runs.some(r => r.status === 'running');
+
+/** The address another system calls to start a webhook job: queen's gateway (`https://…/v1`) and the job's path. */
+export function hookUrl(gateway: string | null | undefined, hook: string | undefined): string {
+  if (!hook) return '';
+  const base = (gateway ?? '').replace(/\/+$/, '').replace(/\/v1$/, '');
+  return `${base}${hook}`;
+}

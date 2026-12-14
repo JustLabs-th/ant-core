@@ -14,6 +14,7 @@ import {
   Server,
   Settings,
   Trash2,
+  Workflow,
 } from 'lucide-react';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import {
@@ -36,7 +37,7 @@ import {
 } from '@/components/ui/sidebar';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 
-export type Page = 'home' | 'connectors' | 'schedules' | 'workers';
+export type Page = 'home' | 'connectors' | 'schedules' | 'workers' | 'jobs';
 
 export interface Session {
   id: string;
@@ -316,6 +317,7 @@ export function AppSidebar({
     { label: 'Add project', icon: FolderPlus, onClick: onNewProject },
     { label: 'Connectors', icon: Plug, onClick: () => navigate('connectors') },
     { label: 'Scheduled', icon: CalendarClock, onClick: () => navigate('schedules') },
+    { label: 'Worker jobs', icon: Workflow, onClick: () => navigate('jobs') },
     { label: 'Workers', icon: Server, onClick: () => navigate('workers') },
   ];
 

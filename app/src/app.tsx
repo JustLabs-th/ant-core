@@ -11,6 +11,7 @@ import { ChatView } from '@/components/chat/chat-view';
 import { ConnectorsPage } from '@/components/connectors/connectors-page';
 import { SchedulesPage, type ScheduleFire } from '@/components/schedules/schedules-page';
 import { WorkersPage } from '@/components/workers/workers-page';
+import { JobsPage } from '@/components/jobs/jobs-page';
 import { listen } from '@tauri-apps/api/event';
 import { refreshCompany, useCompany } from '@/lib/company';
 import { SaveSkillDialog } from '@/components/dialogs/save-skill-dialog';
@@ -190,7 +191,8 @@ export function App() {
   const connectorsPage = nav.page === 'connectors';
   const schedulesPage = nav.page === 'schedules';
   const workersPage = nav.page === 'workers';
-  const sidePage = connectorsPage || schedulesPage || workersPage;
+  const jobsPage = nav.page === 'jobs';
+  const sidePage = connectorsPage || schedulesPage || workersPage || jobsPage;
 
   /** Opens `project`: a folder on this computer, or a worker. */
   function openPlace(project: Project) {
@@ -416,6 +418,8 @@ export function App() {
                   <SchedulesPage projects={projects} defaultCwd={activeProject?.path} />
                 ) : workersPage ? (
                   <WorkersPage />
+                ) : jobsPage ? (
+                  <JobsPage workers={workers} />
                 ) : activePlace ? (
                   <ChatView
                     title={activeSession?.title ?? activePlace.name}
