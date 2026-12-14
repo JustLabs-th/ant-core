@@ -136,7 +136,7 @@ impl WorkerLinks {
 
     /// The person's answer to a question (an approval card) Codex asked in `session`.
     pub fn answer(&self, session: &str, question: Value, decision: &str, text: Option<&str>) -> Result<(), String> {
-        let (connection, _) = self.remote(session)?;
+        let connection = lock(&self.sessions).get(session).map(|r| r.connection.clone()).ok_or("This session on the worker has ended.")?;
         connection.answer(session, question, decision, text)
     }
 

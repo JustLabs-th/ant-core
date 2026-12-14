@@ -181,6 +181,11 @@ async fn the_chat_opens_a_session_and_sends_its_own_requests() {
     assert_eq!((request.body["method"].as_str(), request.body["params"].clone()), (Some("thread/start"), json!({"cwd": "/srv"})));
     assert!(links.turn("ses_1", "hi").await.unwrap_err().contains("no thread of its own"), "the chat's session has no thread of the page's kind");
 
+    // A question Codex asks in the chat's session is answered like any other: the answer needs no thread of its own.
+    links.answer("ses_1", json!(7), "accept", None).unwrap();
+    let answer = fake_queen::next(&mut sent).await;
+    assert_eq!((answer.t.as_str(), answer.body), ("answer", json!({"id": 7, "decision": "accept"})));
+
     links.close("ses_1");
     assert!(links.request("ses_1", "thread/list", json!({})).await.unwrap_err().contains("ended"));
 }
