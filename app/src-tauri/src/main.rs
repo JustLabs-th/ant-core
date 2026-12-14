@@ -67,6 +67,7 @@ fn main() {
             company::commands::company_connector_disconnect,
             company::commands::jobs_list,
             company::commands::jobs_create,
+            company::commands::jobs_update,
             company::commands::jobs_run,
             company::commands::jobs_set_enabled,
             company::commands::jobs_delete,

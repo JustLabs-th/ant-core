@@ -90,6 +90,12 @@ pub async fn jobs_create(job: Value) -> Result<Value, String> {
     jobs_call(&crate::home::ant_home()?, Method::POST, "", Some(job)).await
 }
 
+/// Changes what a job does and when; queen checks it as it does a new one. The worker and trigger stay.
+#[tauri::command]
+pub async fn jobs_update(id: String, job: Value) -> Result<Value, String> {
+    jobs_call(&crate::home::ant_home()?, Method::PUT, &format!("/{}", segment(&id)?), Some(job)).await
+}
+
 /// Runs a job now; queen answers with the run, which goes on there.
 #[tauri::command]
 pub async fn jobs_run(id: String) -> Result<Value, String> {
