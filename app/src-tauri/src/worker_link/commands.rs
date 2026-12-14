@@ -55,26 +55,6 @@ pub async fn worker_request(links: State<'_, WorkerLinks>, session: String, meth
     links.request(&session, &method, params).await
 }
 
-/// Opens a session on `worker`, in the folder `cwd` on that machine when given.
-#[tauri::command]
-pub async fn worker_open(app: AppHandle, links: State<'_, WorkerLinks>, worker: String, cwd: Option<String>) -> Result<Value, String> {
-    discover().await?;
-    let gateway = Config::load()?.gateway;
-    let token = access_token(&crate::home::ant_home()?).await?;
-    let url = control_url(&gateway, &worker)?;
-    links.open(&url, &token, &worker, cwd.as_deref(), to_window(app)).await
-}
-
-#[tauri::command]
-pub async fn worker_turn(links: State<'_, WorkerLinks>, session: String, text: String) -> Result<Value, String> {
-    links.turn(&session, &text).await
-}
-
-#[tauri::command]
-pub async fn worker_interrupt(links: State<'_, WorkerLinks>, session: String, turn: String) -> Result<(), String> {
-    links.interrupt(&session, &turn).await
-}
-
 /// `id` is the question's own id, as the `question` event gave it.
 #[tauri::command]
 pub fn worker_answer(links: State<'_, WorkerLinks>, session: String, id: Value, decision: String, answer: Option<String>) -> Result<(), String> {

@@ -1,8 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { EngineInfo, RpcMessage } from '@/lib/codex';
-import { routeNotice } from '@/lib/worker-notice';
-import type { WorkerNotice } from '@/lib/worker-turns';
+import { routeNotice, type WorkerNotice } from '@/lib/worker-notice';
 
 /** What the chat hears from a Codex, unasked. */
 export interface EngineListener {

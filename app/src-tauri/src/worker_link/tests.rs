@@ -11,21 +11,6 @@ fn the_control_url_is_the_gateway_as_a_websocket_naming_the_worker() {
 }
 
 #[test]
-fn a_thread_gets_only_the_folder_the_person_named() {
-    assert_eq!(thread_params(Some(" /srv/app ")), json!({"cwd": "/srv/app"}));
-    assert_eq!(thread_params(Some("  ")), json!({}));
-    assert_eq!(thread_params(None), json!({}));
-}
-
-#[test]
-fn a_turn_carries_the_text_in_the_sessions_thread() {
-    assert_eq!(
-        turn_params("t1", "hello"),
-        json!({"threadId": "t1", "input": [{"type": "text", "text": "hello", "text_elements": []}]})
-    );
-}
-
-#[test]
 fn the_window_hears_events_questions_and_endings_only() {
     let ended = Heard::Ended { session: "s".into(), reason: "gone".into() };
     assert_eq!(commands::notice(&ended), Some(json!({"session": "s", "kind": "ended", "reason": "gone"})));
@@ -113,7 +98,7 @@ mod fake_queen {
 }
 
 #[tokio::test]
-async fn a_person_runs_a_turn_on_a_worker_through_queen() {
+async fn a_turn_runs_on_a_worker_through_queen_and_its_question_is_answered() {
     let (url, mut sent) = fake_queen::start().await;
     let (heard_tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
     let listener: Listener = std::sync::Arc::new(move |h| {
@@ -121,23 +106,25 @@ async fn a_person_runs_a_turn_on_a_worker_through_queen() {
     });
     let links = WorkerLinks::default();
 
-    let opened = links.open(&url, fake_queen::TOKEN, "wk_1", Some("/srv/app"), listener).await.unwrap();
+    let opened = links.connect(&url, fake_queen::TOKEN, "wk_1", listener).await.unwrap();
     assert_eq!(opened["session"], "ses_1");
     assert_eq!(opened["online"], true);
-    assert_eq!(opened["thread"]["id"], "t1");
     assert_eq!(opened["server"]["userAgent"], "fake-codex/1");
     let hello = fake_queen::next(&mut sent).await;
     assert_eq!(hello.body, json!({"versions": {"min": 1, "max": 1}}));
     assert_eq!(fake_queen::next(&mut sent).await.t, "open");
+    let started = links.request("ses_1", "thread/start", json!({"cwd": "/srv/app"})).await.unwrap();
+    assert_eq!(started["thread"]["id"], "t1");
     let thread = fake_queen::next(&mut sent).await;
     assert_eq!((thread.n, thread.a), (1, 1));
     assert_eq!(thread.body["params"], json!({"cwd": "/srv/app"}));
 
-    let turn = links.turn("ses_1", "Say hello").await.unwrap();
+    let turn_params = json!({"threadId": "t1", "input": [{"type": "text", "text": "Say hello", "text_elements": []}]});
+    let turn = links.request("ses_1", "turn/start", turn_params.clone()).await.unwrap();
     assert_eq!(turn["turn"]["id"], "u1");
     let request = fake_queen::next(&mut sent).await;
     assert_eq!((request.n, request.a), (2, 2));
-    assert_eq!(request.body["params"], turn_params("t1", "Say hello"));
+    assert_eq!(request.body["params"], turn_params);
     assert_eq!(fake_queen::next(&mut sent).await.t, "pong", "queen's ping is answered");
 
     match fake_queen::next(&mut heard).await {
@@ -161,7 +148,7 @@ async fn a_person_runs_a_turn_on_a_worker_through_queen() {
     links.close("ses_1");
     let close = fake_queen::next(&mut sent).await;
     assert_eq!((close.t.as_str(), close.n), ("close", 4));
-    assert!(links.turn("ses_1", "again").await.is_err(), "a closed session takes no more turns");
+    assert!(links.request("ses_1", "turn/start", json!({})).await.is_err(), "a closed session takes no more requests");
 }
 
 #[tokio::test]
@@ -179,13 +166,6 @@ async fn the_chat_opens_a_session_and_sends_its_own_requests() {
     assert_eq!(started["thread"]["id"], "t1");
     let request = fake_queen::next(&mut sent).await;
     assert_eq!((request.body["method"].as_str(), request.body["params"].clone()), (Some("thread/start"), json!({"cwd": "/srv"})));
-    assert!(links.turn("ses_1", "hi").await.unwrap_err().contains("no thread of its own"), "the chat's session has no thread of the page's kind");
-
-    // A question Codex asks in the chat's session is answered like any other: the answer needs no thread of its own.
-    links.answer("ses_1", json!(7), "accept", None).unwrap();
-    let answer = fake_queen::next(&mut sent).await;
-    assert_eq!((answer.t.as_str(), answer.body), ("answer", json!({"id": 7, "decision": "accept"})));
-
     links.close("ses_1");
     assert!(links.request("ses_1", "thread/list", json!({})).await.unwrap_err().contains("ended"));
 }
@@ -194,7 +174,7 @@ async fn the_chat_opens_a_session_and_sends_its_own_requests() {
 async fn queen_refusing_the_token_says_why() {
     let (url, _sent) = fake_queen::start().await;
     let listener: Listener = std::sync::Arc::new(|_| {});
-    let refused = WorkerLinks::default().open(&url, "tok-wrong", "wk_1", None, listener).await.unwrap_err();
+    let refused = WorkerLinks::default().connect(&url, "tok-wrong", "wk_1", listener).await.unwrap_err();
     assert_eq!(refused, "ant-queen refused (HTTP 401): this token is not valid");
 }
 
@@ -217,13 +197,15 @@ async fn real_queen_relays_a_turn_from_this_app_to_a_worker() {
         let _ = heard_tx.send(h);
     });
     let links = WorkerLinks::default();
-    let opened = links.open(&control_url(&gateway, &worker).unwrap(), &token, &worker, None, listener).await.unwrap();
+    let opened = links.connect(&control_url(&gateway, &worker).unwrap(), &token, &worker, listener).await.unwrap();
     let session = opened["session"].as_str().unwrap().to_owned();
     assert_eq!(opened["online"], true);
     assert_eq!(opened["server"]["userAgent"], "test-app-server/1");
-    assert_eq!(opened["thread"]["id"], "test-thread");
+    let thread = links.request(&session, "thread/start", json!({})).await.unwrap();
+    assert_eq!(thread["thread"]["id"], "test-thread");
 
-    assert_eq!(links.turn(&session, "Say hello").await.unwrap()["turn"]["id"], "test-turn");
+    let turn_params = json!({"threadId": "test-thread", "input": [{"type": "text", "text": "Say hello", "text_elements": []}]});
+    assert_eq!(links.request(&session, "turn/start", turn_params).await.unwrap()["turn"]["id"], "test-turn");
     let (mut said, mut completed) = (String::new(), false);
     while !completed {
         match fake_queen::next(&mut heard).await {
@@ -234,5 +216,5 @@ async fn real_queen_relays_a_turn_from_this_app_to_a_worker() {
     }
     assert_eq!(said, "Hello!");
     links.close(&session);
-    assert!(links.turn(&session, "again").await.is_err());
+    assert!(links.request(&session, "turn/start", json!({})).await.is_err());
 }

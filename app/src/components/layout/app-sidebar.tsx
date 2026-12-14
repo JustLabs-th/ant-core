@@ -37,7 +37,7 @@ import {
 } from '@/components/ui/sidebar';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 
-export type Page = 'home' | 'connectors' | 'schedules' | 'workers' | 'jobs';
+export type Page = 'home' | 'connectors' | 'schedules' | 'jobs';
 
 export interface Session {
   id: string;
@@ -318,7 +318,6 @@ export function AppSidebar({
     { label: 'Connectors', icon: Plug, onClick: () => navigate('connectors') },
     { label: 'Scheduled', icon: CalendarClock, onClick: () => navigate('schedules') },
     { label: 'Worker jobs', icon: Workflow, onClick: () => navigate('jobs') },
-    { label: 'Workers', icon: Server, onClick: () => navigate('workers') },
   ];
 
   return (

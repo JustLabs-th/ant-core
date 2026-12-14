@@ -80,9 +80,6 @@ fn main() {
             worker_link::commands::worker_list,
             worker_link::commands::worker_connect,
             worker_link::commands::worker_request,
-            worker_link::commands::worker_open,
-            worker_link::commands::worker_turn,
-            worker_link::commands::worker_interrupt,
             worker_link::commands::worker_answer,
             worker_link::commands::worker_close,
         ])

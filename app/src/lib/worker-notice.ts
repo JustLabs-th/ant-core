@@ -1,6 +1,12 @@
 import type { RpcMessage } from '@/lib/codex';
 import type { EngineListener } from '@/lib/codex-transport';
-import type { WorkerNotice } from '@/lib/worker-turns';
+
+/** One thing the worker or ant-queen said about a session (see `worker_link::commands::notice`). */
+export type WorkerNotice =
+  | { session: string; kind: 'event'; body: { method?: string; params?: Record<string, any> } }
+  | { session: string; kind: 'question'; body: { id: string | number; method?: string; params?: Record<string, any> } }
+  | { session: string; kind: 'ended'; reason: string }
+  | { session: string; kind: 'refused'; message: string };
 
 /**
  * Hands what a worker said in `session` to the chat, as the Codex on this computer would say it: a notification as an
