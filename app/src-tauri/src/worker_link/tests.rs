@@ -165,6 +165,27 @@ async fn a_person_runs_a_turn_on_a_worker_through_queen() {
 }
 
 #[tokio::test]
+async fn the_chat_opens_a_session_and_sends_its_own_requests() {
+    let (url, mut sent) = fake_queen::start().await;
+    let listener: Listener = std::sync::Arc::new(|_| {});
+    let links = WorkerLinks::default();
+
+    let opened = links.connect(&url, fake_queen::TOKEN, "wk_1", listener).await.unwrap();
+    assert_eq!(opened, json!({"session": "ses_1", "worker": "wk_1", "online": true, "server": {"userAgent": "fake-codex/1"}}));
+    fake_queen::next(&mut sent).await;
+    assert_eq!(fake_queen::next(&mut sent).await.t, "open", "a session opens, and no thread starts by itself");
+
+    let started = links.request("ses_1", "thread/start", json!({"cwd": "/srv"})).await.unwrap();
+    assert_eq!(started["thread"]["id"], "t1");
+    let request = fake_queen::next(&mut sent).await;
+    assert_eq!((request.body["method"].as_str(), request.body["params"].clone()), (Some("thread/start"), json!({"cwd": "/srv"})));
+    assert!(links.turn("ses_1", "hi").await.unwrap_err().contains("no thread of its own"), "the chat's session has no thread of the page's kind");
+
+    links.close("ses_1");
+    assert!(links.request("ses_1", "thread/list", json!({})).await.unwrap_err().contains("ended"));
+}
+
+#[tokio::test]
 async fn queen_refusing_the_token_says_why() {
     let (url, _sent) = fake_queen::start().await;
     let listener: Listener = std::sync::Arc::new(|_| {});

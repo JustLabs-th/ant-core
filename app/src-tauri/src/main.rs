@@ -78,6 +78,8 @@ fn main() {
             schedule::schedule_remove,
             schedule::schedule_run_now,
             worker_link::commands::worker_list,
+            worker_link::commands::worker_connect,
+            worker_link::commands::worker_request,
             worker_link::commands::worker_open,
             worker_link::commands::worker_turn,
             worker_link::commands::worker_interrupt,

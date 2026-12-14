@@ -503,14 +503,16 @@ class CodexClient {
           event: this.event,
           approval: this.approval,
           unsupported: message => this.report(`Ant Code does not support ${message.method} yet`),
-          disconnected: () => {
+          disconnected: reason => {
+            const why = reason ? `ant disconnected: ${reason}` : 'ant disconnected';
             for (const threadId of Object.keys(this.snapshot.running)) {
               const turn = this.turn(threadId, this.snapshot.running[threadId]);
-              turn.status = 'failed'; turn.error = { message: 'ant disconnected' }; this.publish(threadId);
+              turn.status = 'failed'; turn.error = { message: why }; this.publish(threadId);
             }
             this.loaded.clear();
-            this.update({ status: 'error', running: {}, error: 'ant disconnected. Press Reconnect to continue.' });
+            this.update({ status: 'error', running: {}, error: `${why}. Press Reconnect to continue.` });
           },
+          refused: why => this.report(why),
         });
       }
       const previousId = this.snapshot.info?.connectionId;

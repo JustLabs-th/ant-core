@@ -41,10 +41,11 @@ pub fn turn_params(thread: &str, text: &str) -> Value {
     json!({"threadId": thread, "input": [{"type": "text", "text": text, "text_elements": []}]})
 }
 
-/// A session open on a worker: the connection it travels on and its Codex thread.
+/// A session open on a worker: the connection it travels on and, for one the Workers page opened, its one Codex
+/// thread. A session the chat opened (`connect`) has none of its own: the chat sends its threads' requests itself.
 struct Remote {
     connection: Arc<Connection>,
-    thread: String,
+    thread: Option<String>,
 }
 
 /// The person's control connections (one per worker) and the sessions open on them.
@@ -75,7 +76,7 @@ impl WorkerLinks {
             connection.close(&session);
             return Err("The worker's Codex started no thread.".to_owned());
         };
-        lock(&self.sessions).insert(session.clone(), Remote { connection: connection.clone(), thread: thread_id });
+        lock(&self.sessions).insert(session.clone(), Remote { connection: connection.clone(), thread: Some(thread_id) });
         Ok(json!({
             "session": session,
             "worker": worker,
@@ -83,6 +84,21 @@ impl WorkerLinks {
             "thread": thread["thread"],
             "server": started["server"],
         }))
+    }
+
+    /// Opens a session on `worker` for the chat, which then sends its own requests (`request`): the worker starts a
+    /// Codex for it under the person's policy. Returns `{session, worker, online, server}`.
+    pub async fn connect(&self, url: &str, token: &str, worker: &str, listener: Listener) -> Result<Value, String> {
+        let connection = self.connection(url, token, worker, listener).await?;
+        let (session, started) = connection.open().await?;
+        lock(&self.sessions).insert(session.clone(), Remote { connection: connection.clone(), thread: None });
+        Ok(json!({"session": session, "worker": worker, "online": connection.worker_online, "server": started["server"]}))
+    }
+
+    /// Sends a Codex request into `session`. The worker refuses a method a session there may not call.
+    pub async fn request(&self, session: &str, method: &str, params: Value) -> Result<Value, String> {
+        let connection = lock(&self.sessions).get(session).map(|r| r.connection.clone()).ok_or("This session on the worker has ended.")?;
+        connection.request(session, method, params).await
     }
 
     /// The live connection to `worker`, dialling a new one when there is none.
@@ -99,7 +115,8 @@ impl WorkerLinks {
     fn remote(&self, session: &str) -> Result<(Arc<Connection>, String), String> {
         let sessions = lock(&self.sessions);
         let remote = sessions.get(session).ok_or("This session on the worker has ended.")?;
-        Ok((remote.connection.clone(), remote.thread.clone()))
+        let thread = remote.thread.clone().ok_or("This session has no thread of its own.")?;
+        Ok((remote.connection.clone(), thread))
     }
 
     /// Starts a turn; its progress arrives as events. Returns Codex's answer (`{turn}`).

@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { EngineInfo, RpcMessage } from '@/lib/codex';
+import { routeNotice } from '@/lib/worker-notice';
+import type { WorkerNotice } from '@/lib/worker-turns';
 
 /** What the chat hears from a Codex, unasked. */
 export interface EngineListener {
@@ -10,8 +12,10 @@ export interface EngineListener {
   approval: (message: RpcMessage) => void;
   /** A request the app does not know how to answer. */
   unsupported: (message: RpcMessage) => void;
-  /** The connection to this Codex ended. */
-  disconnected: () => void;
+  /** The connection to this Codex ended, and why when the other end said. */
+  disconnected: (reason?: string) => void;
+  /** The other end refused something the chat sent. */
+  refused: (why: string) => void;
 }
 
 /**
@@ -73,3 +77,44 @@ export function localTransport(): CodexTransport {
   };
 }
 
+/**
+ * A Codex on a worker, through a session ant-queen relays (ant-queen `docs/workers-in-drones.md`). The worker starts
+ * that Codex for the person under their company's policy, and refuses the methods a session there may not call.
+ */
+export function workerTransport(worker: string): CodexTransport {
+  let session: string | undefined;
+  let connections = 0;
+  const live = () => {
+    if (!session) throw new Error('The session on the worker is not open. Press Reconnect.');
+    return session;
+  };
+  return {
+    connect: async () => {
+      const opened = await invoke<{ session: string; server: { userAgent?: string } }>('worker_connect', { worker });
+      session = opened.session;
+      connections += 1;
+      return {
+        connectionId: connections,
+        engine: 'codex',
+        binary: `worker ${worker}`,
+        company: true,
+        cwd: '',
+        server: opened.server,
+      };
+    },
+    disconnect: async () => {
+      if (session) await invoke('worker_close', { session });
+      session = undefined;
+    },
+    request: <T>(method: string, params: unknown = {}) =>
+      invoke<T>('worker_request', { session: live(), method, params }),
+    respond: async (id, decision, answer) => {
+      await invoke('worker_answer', { session: live(), id, decision, answer });
+    },
+    // A worker's questions come back with the session's replay when it is reached again.
+    pending: async () => [],
+    listen: async listener => [
+      await listen<WorkerNotice>('worker-link', e => routeNotice(e.payload, session, listener)),
+    ],
+  };
+}

@@ -158,12 +158,23 @@ pub fn opens_thread(method: &str) -> bool {
     matches!(method, "thread/start" | "thread/resume" | "thread/fork")
 }
 
-/// The Codex app-server methods a person may call on a worker, a company machine: open a thread under the policy,
-/// run and stop a turn, and list models. Everything else Codex offers its client (`command/exec` with its own
-/// `sandboxPolicy`, `fs/*`, `config/*`, `process/*`, plugins, and reading or resuming threads other people left
-/// on the machine) would reach past the sandbox and approvals the session was launched with, so it is refused.
-/// Widen this list when ant-drones or Queen's jobs need a method, after checking it cannot do that.
-const WORKER_METHODS: &[&str] = &["thread/start", "turn/start", "turn/interrupt", "model/list"];
+/// The Codex app-server methods a person may call on a worker, a company machine: open a thread under the policy
+/// (start, or resume one of their own), list and read their threads, run and stop a turn, list models and read the
+/// account. A person's threads are the ones in their own Codex home on the worker, and `thread/resume` takes a thread
+/// id, not a path, and opens it under the policy like `thread/start` (`apply`, `verify_thread`). Everything else
+/// Codex offers its client (`command/exec` with its own `sandboxPolicy`, `fs/*`, `config/*`, `process/*`, plugins)
+/// would reach past the sandbox and approvals the session was launched with, so it is refused. Widen this list when
+/// ant-drones or Queen's jobs need a method, after checking it cannot do that.
+const WORKER_METHODS: &[&str] = &[
+    "thread/start",
+    "thread/resume",
+    "thread/list",
+    "thread/read",
+    "turn/start",
+    "turn/interrupt",
+    "model/list",
+    "account/read",
+];
 
 /// Refuses an app-server method a person may not call on a worker (see [`WORKER_METHODS`]).
 pub fn check_worker_method(method: &str) -> Result<(), String> {
@@ -304,12 +315,15 @@ mod tests {
 
     #[test]
     fn a_worker_allows_only_threads_turns_and_models() {
-        for method in ["thread/start", "turn/start", "turn/interrupt", "model/list"] {
+        for method in [
+            "thread/start", "thread/resume", "thread/list", "thread/read", "turn/start", "turn/interrupt", "model/list",
+            "account/read",
+        ] {
             assert!(check_worker_method(method).is_ok(), "{method}");
         }
         for method in [
             "command/exec", "fs/writeFile", "fs/readFile", "fs/remove", "config/value/write", "config/batchWrite",
-            "process/spawn", "thread/resume", "thread/read", "plugin/install", "", "THREAD/START",
+            "process/spawn", "plugin/install", "thread/shellCommand", "", "THREAD/START",
         ] {
             let refusal = check_worker_method(method).unwrap_err();
             assert!(refusal.contains("not allowed on a worker"), "{method}: {refusal}");

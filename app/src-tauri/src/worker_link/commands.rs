@@ -39,6 +39,22 @@ pub async fn worker_list() -> Result<Value, String> {
     drivable_workers(&crate::home::ant_home()?).await
 }
 
+/// Opens a session on `worker` for the chat, which sends its own requests into it (`worker_request`).
+#[tauri::command]
+pub async fn worker_connect(app: AppHandle, links: State<'_, WorkerLinks>, worker: String) -> Result<Value, String> {
+    discover().await?;
+    let gateway = Config::load()?.gateway;
+    let token = access_token(&crate::home::ant_home()?).await?;
+    let url = control_url(&gateway, &worker)?;
+    links.connect(&url, &token, &worker, to_window(app)).await
+}
+
+/// Sends a Codex request into a worker session the chat opened.
+#[tauri::command]
+pub async fn worker_request(links: State<'_, WorkerLinks>, session: String, method: String, params: Value) -> Result<Value, String> {
+    links.request(&session, &method, params).await
+}
+
 /// Opens a session on `worker`, in the folder `cwd` on that machine when given.
 #[tauri::command]
 pub async fn worker_open(app: AppHandle, links: State<'_, WorkerLinks>, worker: String, cwd: Option<String>) -> Result<Value, String> {
