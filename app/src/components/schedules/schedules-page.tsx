@@ -5,6 +5,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { ScheduleFields, field } from '@/components/schedules/schedule-fields';
+import { describeWhen, fromSchedule, toSchedule, type When } from '@/lib/schedule';
 
 /** A task as stored: its skill (description, prompt) and its schedule. */
 export interface Task {
@@ -31,99 +33,10 @@ export interface ScheduleFire {
   prompt: string;
 }
 
-const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
-/** The schedule as the form shows it. */
-type When =
-  | { kind: 'daily'; time: string }
-  | { kind: 'weekdays'; time: string }
-  | { kind: 'weekly'; days: number[]; time: string }
-  | { kind: 'hourly'; minute: number }
-  | { kind: 'minutes'; minutes: number }
-  | { kind: 'cron'; cron: string }
-  | { kind: 'once'; at: string }
-  | { kind: 'manual' };
-
-const pad = (n: number) => String(n).padStart(2, '0');
-const hm = (time: string) => {
-  const [h = '9', m = '0'] = time.split(':');
-  return { h: Number(h), m: Number(m) };
-};
-
-function toSchedule(w: When): { cron: string | null; fireAt: string | null } {
-  switch (w.kind) {
-    case 'daily': {
-      const { h, m } = hm(w.time);
-      return { cron: `${m} ${h} * * *`, fireAt: null };
-    }
-    case 'weekdays': {
-      const { h, m } = hm(w.time);
-      return { cron: `${m} ${h} * * 1-5`, fireAt: null };
-    }
-    case 'weekly': {
-      const { h, m } = hm(w.time);
-      return { cron: `${m} ${h} * * ${[...w.days].sort().join(',') || '1'}`, fireAt: null };
-    }
-    case 'hourly':
-      return { cron: `${w.minute} * * * *`, fireAt: null };
-    case 'minutes':
-      return { cron: `*/${w.minutes} * * * *`, fireAt: null };
-    case 'cron':
-      return { cron: w.cron.trim(), fireAt: null };
-    case 'once':
-      return { cron: null, fireAt: w.at ? new Date(w.at).toISOString() : null };
-    case 'manual':
-      return { cron: null, fireAt: null };
-  }
-}
-
-/** Reads a stored schedule back into the form; anything unusual stays as cron. */
-function fromSchedule(t: Pick<Task, 'cron' | 'fireAt'>): When {
-  if (t.fireAt) {
-    const d = new Date(t.fireAt);
-    return { kind: 'once', at: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}` };
-  }
-  if (!t.cron) return { kind: 'manual' };
-  const [min, hour, dom, mon, dow] = t.cron.trim().split(/\s+/);
-  const num = (s?: string) => (s !== undefined && /^\d+$/.test(s) ? Number(s) : null);
-  const minute = num(min);
-  const every = /^\*\/(\d+)$/.exec(min ?? '');
-  if (every && hour === '*' && dom === '*' && mon === '*' && dow === '*') return { kind: 'minutes', minutes: Number(every[1]) };
-  if (minute !== null && hour === '*' && dom === '*' && mon === '*' && dow === '*') return { kind: 'hourly', minute };
-  const h = num(hour);
-  if (minute !== null && h !== null && dom === '*' && mon === '*') {
-    const time = `${pad(h)}:${pad(minute)}`;
-    if (dow === '*') return { kind: 'daily', time };
-    if (dow === '1-5') return { kind: 'weekdays', time };
-    if (dow && /^[0-6](,[0-6])*$/.test(dow)) return { kind: 'weekly', days: dow.split(',').map(Number), time };
-  }
-  return { kind: 'cron', cron: t.cron };
-}
-
-function describe(t: Task): string {
-  const w = fromSchedule(t);
-  switch (w.kind) {
-    case 'daily':
-      return `Every day at ${w.time}`;
-    case 'weekdays':
-      return `Weekdays at ${w.time}`;
-    case 'weekly':
-      return `${w.days.map(d => DAYS[d]).join(', ')} at ${w.time}`;
-    case 'hourly':
-      return `Every hour at :${pad(w.minute)}`;
-    case 'minutes':
-      return `Every ${w.minutes} minutes`;
-    case 'cron':
-      return `cron ${w.cron}`;
-    case 'once':
-      return `Once, ${new Date(w.at).toLocaleString()}`;
-    case 'manual':
-      return 'Run by hand';
-  }
-}
+/** A task's schedule in a few words. */
+const describe = (t: Task) => describeWhen(fromSchedule(t));
 
 const when = (secs?: number | null) => (secs ? new Date(secs * 1000).toLocaleString() : '—');
-const field = 'h-9 rounded-md border bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-ring/50 dark:bg-input/30';
 
 function Editor({ initial, projects, onSaved, onCancel }: { initial: Task; projects: Project[]; onSaved: (list: Task[]) => void; onCancel: () => void }) {
   const [t, setT] = useState(initial);
@@ -133,25 +46,6 @@ function Editor({ initial, projects, onSaved, onCancel }: { initial: Task; proje
   const set = (change: Partial<Task>) => {
     setT(current => ({ ...current, ...change }));
     setError('');
-  };
-  const time = 'time' in w ? w.time : '09:00';
-  const setKind = (kind: When['kind']) => {
-    setError('');
-    setW(
-      kind === 'daily' || kind === 'weekdays'
-        ? { kind, time }
-        : kind === 'weekly'
-          ? { kind, days: [1], time }
-          : kind === 'hourly'
-            ? { kind, minute: 0 }
-            : kind === 'minutes'
-              ? { kind, minutes: 30 }
-              : kind === 'cron'
-                ? { kind, cron: toSchedule(w).cron || '0 9 * * *' }
-                : kind === 'once'
-                  ? { kind, at: '' }
-                  : { kind },
-    );
   };
   async function save() {
     setBusy(true);
@@ -203,69 +97,13 @@ function Editor({ initial, projects, onSaved, onCancel }: { initial: Task; proje
         />
         <span className="text-xs text-muted-foreground">Saved as the task's own skill (SKILL.md). Each run starts with no memory of earlier runs.</span>
       </label>
-      <div className="flex flex-wrap items-end gap-3 text-sm">
-        <label className="flex flex-col gap-1.5">
-          When
-          <select aria-label="When" className={field} value={w.kind} onChange={e => setKind(e.target.value as When['kind'])}>
-            <option value="daily">Every day</option>
-            <option value="weekdays">Weekdays</option>
-            <option value="weekly">On some days</option>
-            <option value="hourly">Every hour</option>
-            <option value="minutes">Every N minutes</option>
-            <option value="cron">Custom (cron)</option>
-            <option value="once">Once</option>
-            <option value="manual">Only when I run it</option>
-          </select>
-        </label>
-        {(w.kind === 'daily' || w.kind === 'weekdays' || w.kind === 'weekly') && (
-          <label className="flex flex-col gap-1.5">
-            Time
-            <Input type="time" className="w-32" aria-label="Time" value={w.time} onChange={e => setW({ ...w, time: e.target.value })} />
-          </label>
-        )}
-        {w.kind === 'hourly' && (
-          <label className="flex flex-col gap-1.5">
-            Minute past
-            <Input type="number" min={0} max={59} className="w-24" aria-label="Minute" value={w.minute} onChange={e => setW({ ...w, minute: Number(e.target.value) })} />
-          </label>
-        )}
-        {w.kind === 'minutes' && (
-          <label className="flex flex-col gap-1.5">
-            Minutes
-            <select aria-label="Minutes" className={field} value={w.minutes} onChange={e => setW({ ...w, minutes: Number(e.target.value) })}>
-              {[5, 10, 15, 20, 30].map(n => (
-                <option key={n} value={n}>
-                  {n}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-        {w.kind === 'cron' && (
-          <label className="flex flex-col gap-1.5">
-            Cron (local time)
-            <Input className="w-44 font-mono" aria-label="Cron" value={w.cron} onChange={e => setW({ ...w, cron: e.target.value })} placeholder="0 9 * * 1-5" spellCheck={false} />
-          </label>
-        )}
-        {w.kind === 'once' && (
-          <label className="flex flex-col gap-1.5">
-            Date and time
-            <Input type="datetime-local" className="w-56" aria-label="Date and time" value={w.at} onChange={e => setW({ ...w, at: e.target.value })} />
-          </label>
-        )}
-      </div>
-      {w.kind === 'weekly' && (
-        <div className="flex flex-wrap gap-1" role="group" aria-label="Days">
-          {[1, 2, 3, 4, 5, 6, 0].map(d => {
-            const on = w.days.includes(d);
-            return (
-              <Button key={d} type="button" size="sm" variant={on ? 'default' : 'outline'} aria-pressed={on} onClick={() => setW({ ...w, days: on ? w.days.filter(x => x !== d) : [...w.days, d] })}>
-                {DAYS[d]}
-              </Button>
-            );
-          })}
-        </div>
-      )}
+      <ScheduleFields
+        when={w}
+        onChange={next => {
+          setW(next);
+          setError('');
+        }}
+      />
       <div className="flex items-center gap-2">
         <Button type="submit" disabled={busy}>
           {busy ? <LoaderCircle className="animate-spin" aria-hidden="true" /> : <CheckIcon aria-hidden="true" />}
