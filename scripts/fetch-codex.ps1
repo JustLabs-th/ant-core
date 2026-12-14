@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
-$version = "0.173.0"
+$version = "0.175.0"
 $archiveName = "codex-package-x86_64-pc-windows-msvc.tar.gz"
-$sha256 = "898c1f28feb61d663993a101c2f63c6880fa8922e87e0933cfa3e88f7479f9c0"
+$sha256 = "d573b2f9ccf380d05a1628b2e17c991230e7efa7064c6899c98653c019a51886"
 $tag = "rust-v$version"
 $root = Split-Path $PSScriptRoot -Parent
 $resources = [IO.Path]::GetFullPath((Join-Path $root "app/src-tauri"))
