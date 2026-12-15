@@ -3,6 +3,7 @@ import { CheckIcon, GraduationCapIcon, FolderIcon, LaptopIcon, TerminalIcon, XIc
 import type { SandboxRunData } from '@/components/chat/sandbox-run';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { formatTokens } from '@/components/chat/turn-activity';
+import { contextMetrics } from '@/lib/model-choice';
 import { runCounts } from '@/lib/activity-state';
 import { WorkspaceFiles } from '@/components/panels/workspace-files';
 import { ReviewButton } from '@/components/panels/code-review';
@@ -40,18 +41,12 @@ function ContextBox({ threadId, running }: { threadId: string | null; running: b
 
 /** How much of the model's window the chat fills, as the engine counts it. */
 export function ContextView({ usage, running, compacting, onCompact }: { usage?: ThreadUsage; running: boolean; compacting: boolean; onCompact: () => void }) {
-  const window = usage?.window ?? null;
-  // The size of the latest request is about what the next one starts from.
-  const used = usage?.last.total ?? 0;
-  const fresh = Math.max(0, (usage?.last.input ?? 0) - (usage?.last.cached ?? 0));
+  const { window, used, free, percent, fresh, cached, output, reasoning } = contextMetrics(usage);
   const rows = [
     { key: 'input', label: 'Input (new)', value: fresh, color: 'bg-blue-500' },
-    { key: 'cached', label: 'Cached input', value: usage?.last.cached ?? 0, color: 'bg-emerald-500' },
-    { key: 'output', label: 'Output', value: usage?.last.output ?? 0, color: 'bg-amber-500' },
-    ...((usage?.last.reasoning ?? 0) > 0 ? [{ key: 'reasoning', label: 'Reasoning', value: usage!.last.reasoning, color: 'bg-violet-500' }] : []),
+    { key: 'cached', label: 'Cached input', value: cached, color: 'bg-emerald-500' },
+    { key: 'output', label: 'Output (reported)', value: output, color: 'bg-amber-500' },
   ];
-  const free = window ? Math.max(0, window - used) : null;
-  const percent = window ? Math.min(100, Math.round((used / window) * 100)) : null;
   const share = (value: number) => (window ? `${((value / window) * 100).toFixed(1)}%` : '');
 
   return (
@@ -71,7 +66,7 @@ export function ContextView({ usage, running, compacting, onCompact }: { usage?:
             aria-valuenow={percent ?? undefined}
           >
             {window &&
-              rows.map(row => <div key={row.key} className={row.color} style={{ width: `${Math.min(100, (row.value / window) * 100)}%` }} />)}
+              <div className="bg-primary" style={{ width: `${percent ?? 0}%` }} />}
           </div>
           {usage.stale && (
             <p className="text-xs text-muted-foreground">Compacted. The figures below are from before; they update after the next message.</p>
@@ -94,6 +89,8 @@ export function ContextView({ usage, running, compacting, onCompact }: { usage?:
               </li>
             )}
           </ul>
+          {reasoning > 0 && <p className="text-xs text-muted-foreground">Thinking tokens (reported separately): {formatTokens(reasoning)}</p>}
+          <p className="text-xs text-muted-foreground">Session total: {formatTokens(usage.total.total)} tokens · latest call above</p>
           <button
             type="button"
             onClick={onCompact}

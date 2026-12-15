@@ -17,6 +17,7 @@ import { SaveSkillDialog } from '@/components/dialogs/save-skill-dialog';
 import { ConfirmDeleteDialog, type ItemTarget } from '@/components/dialogs/confirm-delete-dialog';
 import { buildSkillDraft, type SkillDraft } from '@/lib/skills';
 import { ModelSelector } from '@/components/chat/model-selector';
+import { ContextIndicator } from '@/components/chat/context-indicator';
 import { RenameDialog } from '@/components/dialogs/rename-dialog';
 import { SearchDialog } from '@/components/dialogs/search-dialog';
 import { SettingsDialog } from '@/components/dialogs/settings-dialog';
@@ -107,7 +108,7 @@ export function App() {
   const compact = useIsMobile();
   const panels = usePanels(compact);
   const { projects, setProjects, activeProjectId, setActiveProjectId, activeProject } = useProjects(engine);
-  const model = useModelChoice(engine.models, engine.defaultModel);
+  const localModel = useModelChoice(engine.models, engine.defaultModel);
   const theme = useTheme();
   const engineVersion = useEngineVersion(engine.status === 'ready');
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -165,6 +166,8 @@ export function App() {
   const client = activeWorker ? workerClient(activeWorker) : codex;
   /** The chat's snapshot: the open worker's client, or this computer's. */
   const chat = workerChat ?? engine;
+  const remoteModel = useModelChoice(activeWorker ? chat.models : [], activeWorker ? chat.defaultModel : '', activeWorker ? `worker:${activeWorker}` : 'none');
+  const model = activeWorker ? remoteModel : localModel;
   const remoteAvailable = !activeWorker || canUseWorker(activeWorker);
   const remoteState = workerDisplayState(openWorker ?? undefined, !!companyStatus.signedIn, discovery.error, discovery.checked, chat.status);
   useEffect(() => { void codex.refreshModels(); }, [companyModels]);
@@ -336,7 +339,7 @@ export function App() {
       const project = projects.find(p => samePath(p.path, s.cwd));
       const thread = await codex.start(s.cwd, project?.prompt || '');
       await codex.rename(thread.id, `${s.name} · ${new Date().toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}`).catch(() => {});
-      await codex.send(thread.id, s.prompt, [], model.modelId, model.effort);
+      await codex.send(thread.id, s.prompt, [], localModel.modelId, localModel.effort);
     } catch (error) {
       codex.report(`Scheduled task ${s.name} could not start: ${String(error)}`);
     }
@@ -509,15 +512,17 @@ export function App() {
                       onDismiss: client.clearError,
                     }}
                     controls={
-                      <div className="flex items-center gap-1">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1">
                       <ModelSelector
                         models={needsSignIn ? [] : chat.models}
+                        source={openWorker ? `Worker: ${openWorker.label}` : 'Local engine'}
                         disabled={needsSignIn || !remoteAvailable || recovering || chat.status !== 'ready' || sessionRunning}
                         modelId={model.modelId}
                         effort={model.effort}
                         onModelChange={model.chooseModel}
                         onEffortChange={model.setEffort}
                       />
+                      <ContextIndicator usage={activeSessionId ? chat.usage[activeSessionId] : undefined} />
                       </div>
                     }
                   />

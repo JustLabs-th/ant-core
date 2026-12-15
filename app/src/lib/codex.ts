@@ -14,6 +14,7 @@ import { runStateFromWork } from '@/lib/activity-state';
 import { commandText, turnOf } from '@/lib/command-text';
 import { mergeThreads } from '@/lib/threads';
 import type { ModelInfo, Effort } from '@/lib/models';
+import { normalizeCatalog, turnModelOptions } from '@/lib/model-choice';
 
 export interface EngineInfo { connectionId: number; engine?: 'codex'; binary: string; company?: boolean; cwd: string; server: { userAgent?: string } }
 export interface McpServer {
@@ -140,7 +141,7 @@ export interface RpcMessage {
 }
 interface LiveModel {
   id: string; model: string; displayName: string; isDefault: boolean; provider?: string;
-  defaultReasoningEffort: string; supportedReasoningEfforts: { reasoningEffort: string }[];
+  defaultReasoningEffort?: string; supportedReasoningEfforts?: { reasoningEffort: string }[];
 }
 interface Snapshot {
   status: 'browser' | 'connecting' | 'ready' | 'error';
@@ -557,13 +558,7 @@ export class CodexClient {
       const page = await this.transport.request<{ data: LiveModel[]; nextCursor?: string | null }>('model/list', { cursor, limit: 100 });
       data.push(...page.data); cursor = page.nextCursor || undefined;
     } while (cursor);
-    const valid = new Set<string>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-    const models: ModelInfo[] = data.map(model => ({
-      id: model.id, name: model.displayName || model.model, family: model.provider || model.model.split('-').slice(0, 2).join('-').toUpperCase(),
-      defaultEffort: (valid.has(model.defaultReasoningEffort) ? model.defaultReasoningEffort : 'medium') as Effort,
-      efforts: model.supportedReasoningEfforts.map(option => option.reasoningEffort).filter(e => valid.has(e)) as Effort[],
-    }));
-    return { models, defaultModel: data.find(model => model.isDefault)?.model || models[0]?.id || '' };
+    return normalizeCatalog(data);
   }
 
   /** Lists the threads in `path`; on a worker, an empty path lists all of the person's threads there. */
@@ -643,18 +638,19 @@ export class CodexClient {
   };
 
   /** Sends a message; `skill` is the skill a `/name` at its start picked, sent along so Codex loads it. */
-  send = async (threadId: string, text: string, files: File[], model: string, effort: Effort, skill?: { name: string; path: string }) => {
+  send = async (threadId: string, text: string, files: File[], model: string, effort: Effort | undefined, skill?: { name: string; path: string }) => {
     await this.resume(threadId);
     const readOnly = this.readOnly.get(threadId);
     if (readOnly) throw new Error(`${readOnly}, so it cannot continue here. Sign out of the gateway and back in to switch provider, or start a new session to keep going.`);
     if (this.snapshot.running[threadId]) throw new Error('This session is still running');
     const input = await inputs(text, files);
     if (skill) input.push({ type: 'skill', name: skill.name, path: skill.path });
+    const modelOptions = turnModelOptions(this.snapshot.models, model, effort);
     this.running(threadId, 'starting');
     try {
       const accepted = this.transport.request<{ turn: WireTurn }>('turn/start', {
         threadId, input,
-        ...(this.snapshot.models.some(m => m.id === model) ? { model, effort } : {}),
+        ...modelOptions,
       });
       this.starting.set(threadId, accepted);
       const result = await accepted;
