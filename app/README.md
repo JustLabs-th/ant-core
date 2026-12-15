@@ -42,7 +42,7 @@ pnpm build
 - The person's Drones policy comes from queen (`/v1/client-config`, `codex`) and is applied by `ant_codex::policy`,
   shared with ant-worker: config overrides and command rules at launch, the machine's requirements checked, and
   every thread told the sandbox and approvals and checked. Without a policy the app does not open Codex.
-- `codex_models.rs` builds Codex's model catalog for the company's models.
+- `src/lib/model-choice.ts` validates the live engine catalog and thinking effort; `company/catalog.rs` and `ant-codex` handle company model configuration.
 - `company/` is the sign-in to ant-queen: discovery, device sign-in, the refresh token in the system credential
   store, access tokens in memory, models and the company's settings, connectors.
 - `schedule.rs` runs scheduled prompts; `skills.rs` keeps skills in `.agents/skills`; `lessons.rs` keeps lessons

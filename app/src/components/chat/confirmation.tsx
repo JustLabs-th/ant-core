@@ -10,7 +10,7 @@ export interface ConfirmationRequest {
   id: string;
   /** The command the assistant wants to run. */
   command: string;
-  state: 'requested' | 'approved' | 'denied' | 'resolved';
+  state: 'requested' | 'approved' | 'denied' | 'resolved' | 'expired';
   kind?: 'command' | 'files' | 'question' | 'permissions';
   /** Recorded only after the response transport succeeds. */
   decision?: 'approve' | 'always' | 'deny';

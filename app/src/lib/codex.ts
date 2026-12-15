@@ -1,7 +1,7 @@
 import { samePath } from '@/lib/workspace';
 export { samePath } from '@/lib/workspace';
 import { MAX_ATTACHMENT_BYTES } from '@/lib/chat-input';
-import { approvalKind, canRememberApproval } from '@/lib/approval-state';
+import { approvalKind, canRememberApproval, expirePendingApprovals } from '@/lib/approval-state';
 import { useSyncExternalStore } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import type { UnlistenFn } from '@tauri-apps/api/event';
@@ -280,6 +280,7 @@ export class CodexClient {
   private buffered = new Map<string, RpcMessage[]>();
   private approvals = new Map<string, RpcMessage>();
   private responding = new Map<string, RpcMessage>();
+  private approvalGeneration = 0;
   private dirty = new Set<string>();
   private renderedTurns = new ProjectionCache<Turn, Message>(renderTurn);
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -485,12 +486,31 @@ export class CodexClient {
     return apps;
   };
 
+  /** Invalidate locally pending decisions when the transport has ended. */
+  private expireApprovals() {
+    this.approvalGeneration++;
+    this.approvals.clear();
+    this.responding.clear();
+    for (const [threadId, turns] of this.turns) {
+      let changed = false;
+      for (const turn of turns) {
+        const next = expirePendingApprovals(turn.approvals);
+        if (next !== turn.approvals) {
+          this.renderedTurns.invalidate(turn);
+          turn.approvals = next;
+          changed = true;
+        }
+      }
+      if (changed) this.publish(threadId);
+    }
+  }
+
   /** Stops the engine and starts it again, so a changed gateway sign-in takes effect. */
   restart = async (): Promise<EngineInfo> => {
     await this.transport.disconnect();
     // The old connection is gone: forget it so connect() starts a new one instead of reusing it.
     this.loaded.clear();
-    this.approvals.clear();
+    this.expireApprovals();
     this.update({ status: 'connecting', info: null, running: {}, error: '' });
     return this.connect();
   };
@@ -517,18 +537,7 @@ export class CodexClient {
               turn.status = 'failed'; turn.error = { message: why }; this.publish(threadId);
             }
             this.loaded.clear();
-            for (const [threadId, turns] of this.turns) {
-              let changed = false;
-              for (const turn of turns) {
-                if (turn.approvals?.some(approval => approval.state === 'requested')) {
-                  this.renderedTurns.invalidate(turn);
-                  turn.approvals = turn.approvals.map(approval => approval.state === 'requested' ? { ...approval, state: 'resolved' } : approval);
-                  changed = true;
-                }
-              }
-              if (changed) this.publish(threadId);
-            }
-            this.approvals.clear();
+            this.expireApprovals();
             this.update({ status: 'error', running: {}, error: `${why}. Press Reconnect to continue.` });
           },
           refused: why => this.report(why),
@@ -683,9 +692,11 @@ export class CodexClient {
     if (decision === 'always' && !canRememberApproval({ kind: approvalKind(request.method), remember: request.params.remember ?? undefined })) throw new Error('Session approval is not available for this request');
     if (this.responding.has(key)) throw new Error('A decision is already being submitted');
     this.responding.set(key, request);
+    const generation = this.approvalGeneration;
     const approved = decision !== 'deny';
     try {
       await this.transport.respond(request.id, decision === 'always' ? 'acceptForSession' : approved ? 'accept' : 'decline', answer ?? null);
+      if (generation !== this.approvalGeneration) return;
       const current = this.approvals.get(key);
       // A new request may reuse a wire ID after reconnect; never remove it or mark it answered.
       if (current && current !== request) return;
