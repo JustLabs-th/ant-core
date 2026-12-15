@@ -1,5 +1,6 @@
 // Only the isolated CI/dev WebView2 launched by desktop-smoke.ps1 is inspected.
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
 
 const port = Number(process.env.ANT_SMOKE_CDP_PORT);
 assert.ok(Number.isInteger(port) && port > 0 && port < 65536, 'Missing local CDP port');
@@ -61,6 +62,7 @@ try {
     await pause(500);
   }
   assert.ok(ready, 'React root or Tauri IPC did not initialize');
+  const uiReadyMs = Date.now() - Number(process.env.ANT_SMOKE_STARTED_AT);
   const result = await evaluate(`(async () => {
     const invoke = (command, args) => window.__TAURI_INTERNALS__.invoke(command, args);
     const company = await invoke('company_status');
@@ -72,7 +74,16 @@ try {
     await invoke('codex_disconnect');
     let disconnected = false;
     try { await invoke('engine_version'); } catch { disconnected = true; }
+    const reconnectStart = performance.now();
     const second = await invoke('codex_connect');
+    const reconnectMs = performance.now() - reconnectStart;
+    const rpcSamples = [];
+    for(let i=0;i<55;i++) {
+      const started=performance.now();
+      const reply=await invoke('codex_request',{method:'model/list',params:{limit:1}});
+      if(!Array.isArray(reply.data)) throw new Error('Invalid model list');
+      if(i>=5) rpcSamples.push(performance.now()-started);
+    }
     let staleApprovalRejected = false;
     try {
       await invoke('codex_respond',{connectionId:first.connectionId,id:987654,decision:'decline',answer:null});
@@ -82,12 +93,18 @@ try {
       engine:first.engine, version, models:Array.isArray(models.data), approvals:Array.isArray(pending),
       threadCreated:typeof thread.thread?.id === 'string', disconnected,
       reconnected:second.connectionId !== first.connectionId && second.engine === 'codex',
-      staleApprovalRejected };
+      staleApprovalRejected, reconnectMs, rpcSamples };
   })()`);
   assert.equal(result.local,true,'Unexpected company mode');
   assert.equal(result.engine,'codex');
   assert.match(result.version,/0\.175\.0/);
   for (const field of ['models','approvals','threadCreated','disconnected','reconnected','staleApprovalRejected']) assert.equal(result[field],true,field);
+  const report = {kind:'desktop_local_ipc',ui_observed_ready_ms:uiReadyMs,reconnect_ms:result.reconnectMs,model_list_ms:result.rpcSamples};
+  assert.ok(Number.isFinite(uiReadyMs) && uiReadyMs >= 0);
+  assert.equal(result.rpcSamples.length,50);
+  assert.ok(result.rpcSamples.every(n=>Number.isFinite(n)&&n>=0));
+  if(process.env.ANT_DESKTOP_BENCHMARK_OUTPUT) writeFileSync(process.env.ANT_DESKTOP_BENCHMARK_OUTPUT,JSON.stringify(report,null,2));
+  console.log('ANT_BENCHMARK '+JSON.stringify(report));
   console.log('PASS: rendered desktop, native IPC, Codex version/catalog/thread start, disconnect/reconnect, stale approval rejection');
 } finally {
   for (const entry of pending.values()) clearTimeout(entry.timer);
