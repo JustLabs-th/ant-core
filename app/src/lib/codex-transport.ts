@@ -38,6 +38,18 @@ export interface CodexTransport {
   listen(listener: EngineListener): Promise<UnlistenFn[]>;
 }
 
+/** If setup partially fails, remove every listener that was installed. */
+async function listenTogether(tasks: Promise<UnlistenFn>[]): Promise<UnlistenFn[]> {
+  const settled = await Promise.allSettled(tasks);
+  const installed = settled.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
+  const failed = settled.find(result => result.status === 'rejected');
+  if (failed?.status === 'rejected') {
+    installed.forEach(stop => stop());
+    throw failed.reason;
+  }
+  return installed;
+}
+
 interface Envelope {
   connectionId: number;
   message: RpcMessage;
@@ -56,6 +68,7 @@ export function localTransport(): CodexTransport {
       return info;
     },
     disconnect: async () => {
+      current = undefined;
       await invoke('codex_disconnect');
     },
     request: <T>(method: string, params: unknown = {}) => invoke<T>('codex_request', { method, params }),
@@ -64,7 +77,7 @@ export function localTransport(): CodexTransport {
     },
     pending: () => invoke<RpcMessage[]>('codex_pending'),
     listen: async listener =>
-      Promise.all([
+      listenTogether([
         listen<Envelope>('codex-event', e => mine(e.payload.connectionId) && listener.event(e.payload.message)),
         listen<Envelope>('codex-approval', e => mine(e.payload.connectionId) && listener.approval(e.payload.message)),
         listen<Envelope>(
@@ -73,7 +86,7 @@ export function localTransport(): CodexTransport {
         ),
         listen<{ connectionId: number }>(
           'codex-disconnected',
-          e => mine(e.payload.connectionId) && listener.disconnected(),
+          e => { if (mine(e.payload.connectionId)) { current = undefined; listener.disconnected(); } },
         ),
       ]),
   };
@@ -106,8 +119,9 @@ export function workerTransport(worker: string): CodexTransport {
       };
     },
     disconnect: async () => {
-      if (session) await invoke('worker_close', { session });
+      const closing = session;
       session = undefined;
+      if (closing) await invoke('worker_close', { session: closing });
     },
     request: <T>(method: string, params: unknown = {}) =>
       invoke<T>('worker_request', { session: live(), method, params }),
@@ -117,7 +131,11 @@ export function workerTransport(worker: string): CodexTransport {
     // A worker's questions come back with the session's replay when it is reached again.
     pending: async () => [],
     listen: async listener => [
-      await listen<WorkerNotice>('worker-link', e => routeNotice(e.payload, session, listener)),
+      await listen<WorkerNotice>('worker-link', e => {
+        const receiving = session;
+        if (e.payload.kind === 'ended' && e.payload.session === receiving) session = undefined;
+        routeNotice(e.payload, receiving, listener);
+      }),
     ],
   };
 }
