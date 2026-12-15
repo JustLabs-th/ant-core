@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { ArrowUpIcon, FileIcon, PlusIcon, SquareIcon, XIcon } from 'lucide-react';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from '@/components/ui/input-group';
 import type { SlashCommand } from '@/lib/codex';
+import { mergeAttachments } from '@/lib/chat-input';
 
 interface PromptInputProps {
   onSend: (text: string, files: File[]) => void | boolean | Promise<boolean | void>;
@@ -43,6 +44,21 @@ export function PromptInput({
 }: PromptInputProps) {
   const [text, setText] = useState('');
   const [files, setFiles] = useState<File[]>([]);
+  const [attachmentNotice, setAttachmentNotice] = useState('');
+  const [submitError, setSubmitError] = useState('');
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
+  const submitLock = useRef(false);
+  const currentFiles = useRef<File[]>([]);
+  function updateFiles(next: File[]) {
+    currentFiles.current = next;
+    setFiles(next);
+  }
+  function addFiles(incoming: File[]) {
+    const result = mergeAttachments(currentFiles.current, incoming);
+    updateFiles(result.files);
+    setAttachmentNotice(result.notices.join(' · '));
+  }
   const formRef = useRef<HTMLFormElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -70,22 +86,33 @@ export function PromptInput({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canSend) return;
+    if (!canSend || submitLock.current) return;
+    submitLock.current = true;
+    setSubmitError('');
     setSubmitting(true);
     const sentText = text;
     const sentFiles = files;
     try {
-      const accepted = await onSend(text.trim(), files);
+      const accepted = await onSend(text.trim(), sentFiles);
       if (accepted !== false) {
         setText(current => (current === sentText ? '' : current));
-        setFiles(current => (current === sentFiles ? [] : current));
+        // Keep attachments added while the request was being accepted.
+        updateFiles(currentFiles.current.filter(file => !sentFiles.includes(file)));
+        setAttachmentNotice('');
+      } else {
+        setSubmitError('Message not sent. Your draft is still here.');
       }
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : 'Message not sent. Try again.');
     } finally {
+      submitLock.current = false;
       setSubmitting(false);
     }
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    // Do not intercept Thai or other IME composition, including slash-menu navigation.
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (matches.length > 0) {
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
@@ -117,7 +144,7 @@ export function PromptInput({
 
   function handleFiles(event: ChangeEvent<HTMLInputElement>) {
     const picked = Array.from(event.target.files ?? []);
-    if (picked.length > 0) setFiles(current => [...current, ...picked]);
+    if (picked.length > 0 && !disabled) addFiles(picked);
     event.target.value = '';
   }
 
@@ -127,8 +154,9 @@ export function PromptInput({
       .filter(item => item.kind === 'file')
       .map(item => item.getAsFile())
       .filter((file): file is File => !!file);
-    if (pasted.length === 0) return;
-    event.preventDefault();
+    if (pasted.length === 0 || disabled) return;
+    // Preserve ordinary text when the clipboard includes both text and files.
+    if (!event.clipboardData.getData('text/plain')) event.preventDefault();
     const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
     const named = pasted.map((file, i) =>
       // Screenshots arrive as "image.png"; give each its own name.
@@ -136,11 +164,39 @@ export function PromptInput({
         ? file
         : new File([file], `pasted-${stamp}${pasted.length > 1 ? `-${i + 1}` : ''}.${file.type.split('/')[1] || 'png'}`, { type: file.type }),
     );
-    setFiles(current => [...current, ...named]);
+    addFiles(named);
   }
 
+  function hasFiles(event: DragEvent<HTMLFormElement>) {
+    return Array.from(event.dataTransfer.types).includes('Files');
+  }
   return (
-    <form ref={formRef} onSubmit={handleSubmit} className="relative">
+    <form ref={formRef} onSubmit={handleSubmit} className="relative"
+      onDragEnter={event => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        dragDepth.current++;
+        if (!disabled) setDragging(true);
+      }}
+      onDragOver={event => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = disabled ? 'none' : 'copy';
+      }}
+      onDragLeave={event => {
+        if (!hasFiles(event)) return;
+        dragDepth.current = Math.max(0, dragDepth.current - 1);
+        if (!dragDepth.current) setDragging(false);
+      }}
+      onDrop={event => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        dragDepth.current = 0;
+        setDragging(false);
+        if (!disabled) addFiles(Array.from(event.dataTransfer.files));
+      }}
+    >
+      {dragging && <div className="pointer-events-none absolute inset-0 z-30 grid place-items-center rounded-2xl border-2 border-dashed border-primary bg-background/95 text-sm font-medium">Drop files to attach</div>}
       {matches.length > 0 && (
         <ul
           id="slash-menu"
@@ -170,21 +226,21 @@ export function PromptInput({
           ))}
         </ul>
       )}
-      <input ref={inputRef} type="file" multiple tabIndex={-1} className="sr-only" onChange={handleFiles} />
+      <input ref={inputRef} type="file" multiple disabled={disabled} tabIndex={-1} className="sr-only" onChange={handleFiles} />
       <InputGroup className="glow-ring rounded-2xl border-border/60 bg-background/55 shadow-lg backdrop-blur-lg transition-colors has-[[data-slot=input-group-control]:focus-visible]:border-border/60 has-[[data-slot=input-group-control]:focus-visible]:ring-0 has-disabled:bg-background/55 has-disabled:opacity-100 dark:bg-background/55 dark:has-disabled:bg-background/55">
         {files.length > 0 && (
-          <InputGroupAddon align="block-start" className="flex-wrap gap-1.5">
+          <InputGroupAddon align="block-start" className="max-h-28 flex-wrap gap-1.5 overflow-y-auto">
             {files.map((file, index) => (
               <span
                 key={`${file.name}-${index}`}
                 className="flex max-w-48 items-center gap-1.5 rounded-lg border bg-muted/50 py-1 pr-1 pl-2 text-xs text-foreground"
               >
                 {file.type.startsWith('image/') ? <Thumb file={file} /> : <FileIcon className="size-3.5 shrink-0" aria-hidden="true" />}
-                <span className="truncate">{file.name}</span>
+                <span className="truncate" title={file.name}>{file.name}</span>
                 <button
                   type="button"
                   aria-label={`Remove ${file.name}`}
-                  onClick={() => setFiles(current => current.filter((_, i) => i !== index))}
+                  onClick={() => { updateFiles(currentFiles.current.filter((_, i) => i !== index)); setAttachmentNotice(''); }}
                   className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                 >
                   <XIcon className="size-3" aria-hidden="true" />
@@ -195,23 +251,24 @@ export function PromptInput({
         )}
         <InputGroupTextarea
           aria-label="Message"
-          className="min-h-14 p-3"
+          className="min-h-14 max-h-[30svh] overflow-y-auto p-3"
           onChange={event => {
             setText(event.target.value);
+            setSubmitError('');
             setMenuClosed(false);
             setHighlight(0);
           }}
           aria-expanded={matches.length > 0}
-          aria-controls="slash-menu"
+          aria-controls={matches.length ? "slash-menu" : undefined}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           placeholder={placeholder}
           value={text}
         />
-        <InputGroupAddon align="block-end">
+        <InputGroupAddon align="block-end" className="flex-wrap">
           <InputGroupButton
             type="button"
-            aria-label="Attach files"
+            aria-label="Attach files" title="Attach images or UTF-8 text files (up to 10 MB each)"
             className="rounded-full"
             disabled={disabled}
             onClick={() => inputRef.current?.click()}
@@ -246,6 +303,9 @@ export function PromptInput({
           )}
         </InputGroupAddon>
       </InputGroup>
+      {attachmentNotice && <p role="status" className="mt-1 break-words text-xs text-destructive">{attachmentNotice}</p>}
+      {submitError && <p role="alert" className="mt-1 break-words text-xs text-destructive">{submitError}</p>}
+      <p className="mt-1 text-center text-[11px] text-muted-foreground">Enter to send · Shift+Enter for a new line</p>
     </form>
   );
 }

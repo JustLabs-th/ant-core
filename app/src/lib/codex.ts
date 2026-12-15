@@ -1,3 +1,4 @@
+import { MAX_ATTACHMENT_BYTES } from '@/lib/chat-input';
 import { useSyncExternalStore } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import type { UnlistenFn } from '@tauri-apps/api/event';
@@ -250,7 +251,7 @@ async function imageUrl(file: File): Promise<string> {
 async function inputs(text: string, files: File[]): Promise<Input[]> {
   const result: Input[] = [{ type: 'text', text }];
   for (const file of files) {
-    if (file.size > 10 * 1024 * 1024) throw new Error(`${file.name}: files up to 10 MB are supported`);
+    if (file.size > MAX_ATTACHMENT_BYTES) throw new Error(`${file.name}: files up to 10 MB are supported`);
     if (file.type.startsWith('image/')) {
       result.push({ type: 'image', url: await imageUrl(file) });
     } else {
