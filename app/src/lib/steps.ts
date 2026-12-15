@@ -52,7 +52,7 @@ const TOOLS: Record<string, { kind: StepKind; done: (arg: string) => string; liv
  */
 export const endedWithExitCode = (item: Pick<StepItem, 'type' | 'exitCode'>) => item.type === 'commandExecution' && item.exitCode != null;
 
-function status(item: StepItem, turnActive: boolean): WorkStep['status'] {
+export function workStatus(item: StepItem, turnActive: boolean): WorkStep['status'] {
   if (item.status === 'inProgress') return turnActive ? 'running' : 'stopped';
   if (item.status === 'failed' && endedWithExitCode(item)) return 'done';
   if (item.status === 'failed' || item.status === 'declined') return 'failed';
@@ -66,7 +66,7 @@ export const exitNote = (item: Pick<StepItem, 'exitCode'>) =>
 
 /** The step for an item, and what to say while it runs. `null` for items that are not steps. */
 export function toStep(item: StepItem, turnActive: boolean): (WorkStep & { live: string }) | null {
-  const base = { id: item.id, status: status(item, turnActive) };
+  const base = { id: item.id, status: workStatus(item, turnActive) };
   const error = item.error?.message;
   switch (item.type) {
     case 'commandExecution': {
@@ -144,6 +144,7 @@ export function segments(items: StepItem[], turnActive: boolean): { segments: Se
     if (step.status === 'running') live = step.live;
     const last = out[out.length - 1];
     const { live: _live, ...plain } = step;
+    if (plain.status === 'running') plain.label = step.live;
     if (last?.kind === 'work') last.steps.push(plain);
     else out.push({ kind: 'work', id: `w-${item.id}`, steps: [plain] });
   }
