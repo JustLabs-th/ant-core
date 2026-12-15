@@ -16,6 +16,7 @@ import { mergeThreads } from '@/lib/threads';
 import type { ModelInfo, Effort } from '@/lib/models';
 import { normalizeCatalog, turnModelOptions } from '@/lib/model-choice';
 import { notifyError } from '@/lib/notifications';
+import { ProjectionCache } from '@/lib/render-performance';
 
 export interface EngineInfo { connectionId: number; engine?: 'codex'; binary: string; company?: boolean; cwd: string; server: { userAgent?: string } }
 export interface McpServer {
@@ -159,8 +160,7 @@ const isActive = (status: string) => status === 'inProgress';
 const failed = (status?: string) => ['failed', 'declined', 'interrupted'].includes(status || '');
 
 /** Render only model-provided reasoning summaries, never raw reasoning content. */
-function renderTurns(turns: Turn[]): Message[] {
-  return turns.flatMap(turn => {
+function renderTurn(turn: Turn): Message[] {
     const users: Message[] = turn.items.filter(item => item.type === 'userMessage').map(item => {
       const content = item.content || [];
       return {
@@ -213,7 +213,6 @@ function renderTurns(turns: Turn[]): Message[] {
     // A compaction has no text of its own: say it happened.
     if (compaction && !assistant.segments?.some(s => s.kind === 'text')) assistant.segments = [...(assistant.segments || []), { kind: 'text', id: `compact-${turn.id}`, text: 'Context compacted.' }];
     return [...users, ...(shown ? [assistant] : [])];
-  });
 }
 
 const ENGINE_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
@@ -282,6 +281,7 @@ export class CodexClient {
   private approvals = new Map<string, RpcMessage>();
   private responding = new Map<string, RpcMessage>();
   private dirty = new Set<string>();
+  private renderedTurns = new ProjectionCache<Turn, Message>(renderTurn);
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
 
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
@@ -300,7 +300,10 @@ export class CodexClient {
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       const messages = { ...this.snapshot.messages };
-      for (const id of this.dirty) messages[id] = renderTurns(this.turns.get(id) || []);
+      for (const id of this.dirty) {
+        const turns = this.turns.get(id);
+        if (turns) messages[id] = this.renderedTurns.project(turns);
+      }
       this.dirty.clear();
       this.update({ messages });
     }, 16);
@@ -310,6 +313,8 @@ export class CodexClient {
     let turn = turns.find(item => item.id === turnId);
     if (!turn) { turn = { id: turnId, status: 'inProgress', items: [] }; turns.push(turn); }
     this.turns.set(threadId, turns);
+    // Every caller receives a mutable turn; invalidate before the caller modifies it.
+    this.renderedTurns.invalidate(turn);
     return turn;
   }
   private running(threadId: string, turnId: string | null) {
@@ -516,6 +521,7 @@ export class CodexClient {
               let changed = false;
               for (const turn of turns) {
                 if (turn.approvals?.some(approval => approval.state === 'requested')) {
+                  this.renderedTurns.invalidate(turn);
                   turn.approvals = turn.approvals.map(approval => approval.state === 'requested' ? { ...approval, state: 'resolved' } : approval);
                   changed = true;
                 }
@@ -721,7 +727,7 @@ export class CodexClient {
     await this.transport.request('thread/archive', { threadId });
     const threads = { ...this.snapshot.threads }; delete threads[threadId];
     const messages = { ...this.snapshot.messages }; delete messages[threadId];
-    this.turns.delete(threadId); this.loaded.delete(threadId);
+    this.turns.delete(threadId); this.loaded.delete(threadId); this.dirty.delete(threadId);
     this.update({ threads, messages });
   };
   dispose = () => { this.unlisten.forEach(fn => fn()); if (this.flushTimer) clearTimeout(this.flushTimer); };

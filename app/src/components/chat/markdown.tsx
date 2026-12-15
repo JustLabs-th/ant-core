@@ -1,5 +1,6 @@
 import {
   isValidElement,
+  memo,
   lazy,
   Suspense,
   useState,
@@ -146,7 +147,7 @@ const components: Components = {
   input: props => <input {...(props as ComponentProps<'input'>)} className="mr-2 align-middle" />,
 };
 
-export function Markdown({ children }: { children: string }) {
+export const Markdown = memo(function Markdown({ children }: { children: string }) {
   return (
     <div className="min-w-0 text-sm [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
       <ReactMarkdown
@@ -158,4 +159,4 @@ export function Markdown({ children }: { children: string }) {
       </ReactMarkdown>
     </div>
   );
-}
+});
