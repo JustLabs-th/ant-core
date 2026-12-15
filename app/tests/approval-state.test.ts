@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { approvalKind, approvalKey, approvalTitle, canRememberApproval, approvalOutcome } from '../src/lib/approval-state.ts';
+import { approvalKind, approvalKey, approvalTitle, canRememberApproval, approvalOutcome, expirePendingApprovals } from '../src/lib/approval-state.ts';
 test('permission requests are distinct and do not offer session-wide access', () => {
   assert.equal(approvalKind('item/permissions/requestApproval'), 'permissions');
   assert.equal(approvalKind('item/fileChange/requestApproval'), 'files');
@@ -21,4 +21,13 @@ test('history distinguishes confirmed decisions from engine resolution', () => {
   assert.equal(approvalOutcome({state:'approved',kind:'permissions',decision:'approve'}), 'Approved for turn');
   assert.equal(approvalOutcome({state:'denied',kind:'question'}), 'Skipped');
   assert.equal(approvalOutcome({state:'approved'}), 'Approved');
+});
+
+test('connection loss expires unanswered cards but preserves decisions', () => {
+  const requests = [{ id: '1', command: 'test', state: 'requested' as const }, { id: '2', command: 'build', state: 'approved' as const }];
+  const next = expirePendingApprovals(requests)!;
+  assert.equal(next[0].state, 'expired');
+  assert.equal(next[1], requests[1]);
+  assert.equal(approvalOutcome(next[0]), 'Connection ended · decision not confirmed');
+  assert.equal(expirePendingApprovals(next), next);
 });

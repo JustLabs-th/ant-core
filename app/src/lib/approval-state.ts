@@ -21,9 +21,16 @@ export function approvalTitle(kind?: ConfirmationRequest['kind']): string {
 export function approvalOutcome(request: Pick<ConfirmationRequest, 'kind' | 'state' | 'decision' | 'answer'>): string {
   if (request.state === 'requested') return 'Waiting';
   if (request.state === 'resolved') return 'Resolved by engine';
+  if (request.state === 'expired') return 'Connection ended · decision not confirmed';
   if (request.kind === 'question') return request.state === 'approved' ? 'Answered' : 'Skipped';
   if (request.state === 'denied') return 'Denied';
   if (request.decision === 'always') return 'Approved for session';
   if (request.decision === 'approve') return request.kind === 'permissions' ? 'Approved for turn' : 'Approved once';
   return 'Approved';
+}
+
+/** A connection boundary invalidates outstanding cards, not already recorded decisions. */
+export function expirePendingApprovals(requests?: ConfirmationRequest[]): ConfirmationRequest[] | undefined {
+  if (!requests?.some(request => request.state === 'requested')) return requests;
+  return requests.map(request => request.state === 'requested' ? { ...request, state: 'expired' } : request);
 }

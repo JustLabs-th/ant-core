@@ -1,0 +1,54 @@
+name: Native checks
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    name: Rust engine and worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable
+      - run: rustup component add clippy
+      - run: cargo test --locked -p ant-codex -p ant-link -p ant-worker
+      - run: cargo clippy --locked -p ant-codex -p ant-link -p ant-worker --all-targets
+      - run: cargo build --locked -p ant-worker
+
+  desktop:
+    name: Desktop checks (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable
+      - run: corepack prepare pnpm@11.25.0 --activate
+      - run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org/
+        working-directory: app
+      - run: pnpm check
+        working-directory: app
+      - run: pnpm test
+        working-directory: app
+      - run: pnpm build
+        working-directory: app
+      - run: rustup update stable
+      - run: rustup default stable
+      - name: Stage empty installer resource for development build only
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force app/src-tauri/git | Out-Null
+          Set-Content app/src-tauri/git/ci-placeholder.txt "CI only; not an installer"
+      - run: cargo test --locked -p ant-app
+      - run: cargo build --locked -p ant-app
+
