@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CalendarClock, CheckIcon, LoaderCircle, PencilIcon, PlayIcon, PlusIcon, Trash2Icon } from 'lucide-react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { Button } from '@/components/ui/button';
@@ -7,6 +7,7 @@ import type { Project } from '@/components/dialogs/new-project-dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { ScheduleFields, field } from '@/components/schedules/schedule-fields';
 import { describeWhen, fromSchedule, toSchedule, type When } from '@/lib/schedule';
+import { validateWhen, filterTasks } from '@/lib/job-dashboard';
 
 /** A task as stored: its skill (description, prompt) and its schedule. */
 export interface Task {
@@ -42,18 +43,24 @@ function Editor({ initial, projects, onSaved, onCancel }: { initial: Task; proje
   const [t, setT] = useState(initial);
   const [w, setW] = useState<When>(() => fromSchedule(initial));
   const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
   const [error, setError] = useState('');
   const set = (change: Partial<Task>) => {
     setT(current => ({ ...current, ...change }));
     setError('');
   };
   async function save() {
+    if (lock.current) return;
+    const problem = !t.title.trim() || !t.prompt.trim() || !t.cwd ? 'Name, project and prompt are required.' : validateWhen(w);
+    if (problem) { setError(problem); return; }
+    lock.current = true;
     setBusy(true);
     try {
       onSaved(await invoke<Task[]>('schedule_save', { task: { ...t, ...toSchedule(w), enabled: w.kind === 'once' ? true : t.enabled } }));
     } catch (e) {
       setError(String(e));
     } finally {
+      lock.current = false;
       setBusy(false);
     }
   }
@@ -109,7 +116,7 @@ function Editor({ initial, projects, onSaved, onCancel }: { initial: Task; proje
           {busy ? <LoaderCircle className="animate-spin" aria-hidden="true" /> : <CheckIcon aria-hidden="true" />}
           {initial.id ? 'Save task' : 'Add task'}
         </Button>
-        <Button type="button" variant="ghost" onClick={onCancel}>
+        <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>
           Cancel
         </Button>
       </div>
@@ -128,12 +135,28 @@ export function SchedulesPage({ projects, defaultCwd }: { projects: Project[]; d
   const [editing, setEditing] = useState<Task | null>(null);
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
+  const [query, setQuery] = useState('');
+  const [onlyEnabled, setOnlyEnabled] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
+  const [revision, setRevision] = useState(0);
 
   useEffect(() => {
-    if (isTauri()) invoke<Task[]>('schedules_list').then(setList, e => setError(String(e)));
-  }, []);
+    if (!isTauri() || editing) return;
+    let live = true;
+    const refresh = () => {
+      if (lock.current) return;
+      invoke<Task[]>('schedules_list').then(next => { if (live && !lock.current) setList(next); }, e => { if (live) setError(String(e)); });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 30000);
+    return () => { live = false; window.clearInterval(timer); };
+  }, [revision, editing]);
 
   async function act(command: string, args: Record<string, unknown>, done?: string) {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
     setError('');
     setNote('');
     try {
@@ -141,6 +164,9 @@ export function SchedulesPage({ projects, defaultCwd }: { projects: Project[]; d
       if (done) setNote(done);
     } catch (e) {
       setError(String(e));
+    } finally {
+      lock.current = false;
+      setBusy(false);
     }
   }
   const blank = (): Task => ({
@@ -189,19 +215,28 @@ export function SchedulesPage({ projects, defaultCwd }: { projects: Project[]; d
         )}
         {projects.length === 0 && <p className="text-sm text-muted-foreground">Add a project first: each task runs in one.</p>}
 
+        <section className="rounded-lg border p-3 text-xs text-muted-foreground" aria-label="Schedule summary">
+          <p>{list?.length ?? '—'} tasks · {(list ?? []).filter(t => t.enabled).length} enabled</p>
+          <p>Schedule timezone: {Intl.DateTimeFormat().resolvedOptions().timeZone}. Last dispatch is not proof of successful execution.</p>
+        </section>
+        <div className="flex flex-wrap items-center gap-2">
+          <Input value={query} onChange={event => setQuery(event.target.value)} aria-label="Search scheduled tasks" placeholder="Search tasks..." className="w-full sm:w-64" />
+          <label className="flex items-center gap-1 text-xs"><input type="checkbox" checked={onlyEnabled} onChange={event => setOnlyEnabled(event.target.checked)} />Enabled only</label>
+          <Button variant="outline" size="sm" disabled={busy || !!editing || !isTauri()} onClick={() => { setError(''); setRevision(n => n + 1); }}>Refresh</Button>
+        </div>
         <ul className="flex flex-col gap-2" aria-label="Tasks">
-          {(list ?? []).map(t =>
+          {filterTasks(list ?? [], query, onlyEnabled, editing?.id).map(t =>
             editing?.id === t.id ? (
               <li key={t.id}>
                 <Editor initial={editing} projects={projects} onSaved={saved('Saved.')} onCancel={() => setEditing(null)} />
               </li>
             ) : (
-              <li key={t.id} className="flex items-center gap-3 rounded-xl border px-4 py-3" data-schedule-id={t.id}>
+              <li key={t.id} className="flex flex-wrap items-center gap-3 rounded-xl border px-4 py-3" data-schedule-id={t.id}>
                 <input
                   type="checkbox"
                   aria-label={`${t.enabled ? 'Turn off' : 'Turn on'} ${t.title}`}
                   checked={t.enabled}
-                  disabled={!t.cron && !t.fireAt}
+                  disabled={busy || !!editing || (!t.cron && !t.fireAt) || (!!t.fireAt && !!t.lastRun)}
                   onChange={() => void act('schedule_save', { task: { ...t, enabled: !t.enabled } })}
                 />
                 <div className="min-w-0 flex-1">
@@ -211,17 +246,17 @@ export function SchedulesPage({ projects, defaultCwd }: { projects: Project[]; d
                     {describe(t)} · {projectName(t.cwd)}
                   </div>
                   <div className="text-xs text-muted-foreground" title={t.skillPath ?? undefined}>
-                    Next: {t.enabled ? when(t.nextRun) : 'off'} · Last: {when(t.lastRun)}
+                    Next: {t.enabled ? when(t.nextRun) : 'off'} · Last scheduled dispatch: {when(t.lastRun)}
                   </div>
                 </div>
-                <Button size="sm" variant="outline" aria-label={`Run ${t.title} now`} onClick={() => void act('schedule_run_now', { id: t.id }, `Started ${t.title}. It shows in the sidebar.`)}>
+                <Button size="sm" variant="outline" disabled={busy || !!editing} aria-label={`Run ${t.title} now`} onClick={() => void act('schedule_run_now', { id: t.id }, `Dispatched ${t.title}. Check its session in the sidebar for the result.`)}>
                   <PlayIcon aria-hidden="true" />
                   Run now
                 </Button>
-                <Button size="sm" variant="ghost" aria-label={`Edit ${t.title}`} onClick={() => setEditing(t)}>
+                <Button size="sm" variant="ghost" disabled={busy || !!editing} aria-label={`Edit ${t.title}`} onClick={() => setEditing(t)}>
                   <PencilIcon aria-hidden="true" />
                 </Button>
-                <Button size="sm" variant="ghost" aria-label={`Remove ${t.title}`} onClick={() => window.confirm(`Remove the task ${t.title} and its skill?`) && void act('schedule_remove', { id: t.id })}>
+                <Button size="sm" variant="ghost" disabled={busy || !!editing} aria-label={`Remove ${t.title}`} onClick={() => window.confirm(`Remove the task ${t.title} and its skill?`) && void act('schedule_remove', { id: t.id })}>
                   <Trash2Icon aria-hidden="true" />
                 </Button>
               </li>
@@ -235,7 +270,7 @@ export function SchedulesPage({ projects, defaultCwd }: { projects: Project[]; d
         ) : (
           isTauri() &&
           projects.length > 0 && (
-            <Button variant="outline" onClick={() => setEditing(blank())}>
+            <Button variant="outline" disabled={busy || !!editing} onClick={() => setEditing(blank())}>
               <PlusIcon aria-hidden="true" />
               New task
             </Button>
