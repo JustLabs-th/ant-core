@@ -16,6 +16,7 @@ import { LiveLine, WorkGroup, type Segment } from '@/components/chat/work-log';
 import type { TokenBreakdown, Decision, SlashCommand } from '@/lib/codex';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { isNearChatEnd } from '@/lib/chat-input';
+import { activityCounts, activitySummary } from '@/lib/activity-state';
 
 export interface Message {
   /** The turn in order: text, and the steps taken between pieces of text. */
@@ -108,7 +109,7 @@ function CopyMessageButton({ text }: { text: string }) {
  * folds into one "Worked for …" line.
  */
 function TurnBody({ segments, running, elapsedMs }: { segments: Segment[]; running: boolean; elapsedMs?: number }) {
-  const [open, setOpen] = useState(false);
+  const [override, setOverride] = useState<boolean | null>(null);
   const shown = segments.filter(s => s.kind !== 'thinking');
   const render = (s: Segment) =>
     s.kind === 'text' ? <Markdown key={s.id}>{s.text}</Markdown> : s.kind === 'work' ? <WorkGroup key={s.id} steps={s.steps} /> : null;
@@ -116,17 +117,20 @@ function TurnBody({ segments, running, elapsedMs }: { segments: Segment[]; runni
   const lastText = shown.map(s => s.kind).lastIndexOf('text');
   const final = lastText >= 0 ? shown.slice(lastText) : [];
   const before = lastText >= 0 ? shown.slice(0, lastText) : shown;
+  const counts = activityCounts(before.flatMap(segment => segment.kind === 'work' ? segment.steps : []));
+  const open = override ?? (counts.failed > 0 || counts.stopped > 0 || lastText < 0);
   return (
     <>
       {before.length > 0 && (
         <div className="flex min-w-0 flex-col gap-2 text-sm text-muted-foreground">
           <button
             type="button"
-            onClick={() => setOpen(value => !value)}
+            onClick={() => setOverride(!open)}
             aria-expanded={open}
             className="flex w-fit items-center gap-1 py-0.5 hover:text-foreground"
           >
             {elapsedMs !== undefined ? `Worked for ${words(elapsedMs)}` : 'Worked'}
+            {counts.total > 0 && <span className={counts.failed ? 'text-xs text-destructive' : 'text-xs'}>· {activitySummary(counts)}</span>}
             <ChevronRightIcon className={`size-3.5 transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden="true" />
           </button>
           {open && <div className="ml-1 flex flex-col gap-2 border-l pl-3">{before.map(render)}</div>}
@@ -258,6 +262,7 @@ export function ChatView({
                           <LiveLine
                             text={message.live || message.activity || 'Working'}
                             startedMs={message.startedMs}
+                            tokens={message.tokens}
                             detail={message.segments.flatMap(s => (s.kind === 'thinking' && s.running ? [s.text] : []))[0]}
                           />
                         )}

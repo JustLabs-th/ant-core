@@ -1,8 +1,9 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { CheckIcon, GraduationCapIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
+import { CheckIcon, GraduationCapIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, CircleStopIcon, type LucideIcon } from 'lucide-react';
 import type { SandboxRunData } from '@/components/chat/sandbox-run';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { formatTokens } from '@/components/chat/turn-activity';
+import { runCounts } from '@/lib/activity-state';
 import { useChanges } from '@/lib/changes';
 import { codex, useCodex, type ThreadUsage } from '@/lib/codex';
 import { EditTextDialog } from '@/components/dialogs/edit-text-dialog';
@@ -194,6 +195,7 @@ function TaskState({ state }: { state: SandboxRunData['state'] }) {
       />
     );
   }
+  if (state === 'stopped') return <CircleStopIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label="Stopped" />;
   if (state === 'error') return <XIcon className="size-3.5 shrink-0 text-destructive" aria-label="Failed" />;
   return <CheckIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label="Finished" />;
 }
@@ -230,7 +232,8 @@ export function SessionOverview({
   const added = folder.files ? folder.added : reported.added;
   const removed = folder.files ? folder.removed : reported.removed;
   const running = runs.filter(run => run.state === 'running');
-  const finished = runs.length - running.length;
+  const counts = runCounts(runs);
+  const problems = runs.filter(run => run.state === 'error' || run.state === 'stopped');
 
   return (
     <ScrollArea className="h-full">
@@ -267,7 +270,10 @@ export function SessionOverview({
             {run.title}
           </Row>
         ))}
-        {finished > 0 && <Row icon={CheckIcon}>{finished} finished</Row>}
+        {problems.slice(-5).map(run => <Row key={run.id} icon={TerminalIcon} trailing={<TaskState state={run.state} />}>{run.title}</Row>)}
+        {counts.completed > 0 && <Row icon={CheckIcon}>{counts.completed} completed</Row>}
+        {counts.error > 0 && <Row icon={XIcon} tone="text-destructive">{counts.error} execution errors</Row>}
+        {counts.stopped > 0 && <Row icon={CircleStopIcon}>{counts.stopped} stopped</Row>}
       </Section>
     </ScrollArea>
   );

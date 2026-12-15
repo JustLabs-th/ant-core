@@ -6,7 +6,8 @@ import { localTransport, type CodexTransport } from '@/lib/codex-transport';
 import type { Message } from '@/components/chat/chat-view';
 import type { ConfirmationRequest } from '@/components/chat/confirmation';
 import type { PlanData } from '@/components/chat/plan';
-import { endedWithExitCode, exitNote, segments } from '@/lib/steps';
+import { exitNote, segments, workStatus } from '@/lib/steps';
+import { runStateFromWork } from '@/lib/activity-state';
 import { commandText, turnOf } from '@/lib/command-text';
 import { mergeThreads } from '@/lib/threads';
 import type { ModelInfo, Effort } from '@/lib/models';
@@ -175,8 +176,8 @@ function renderTurns(turns: Turn[]): Message[] {
       id: item.id,
       title: item.type === 'commandExecution' ? commandText(item) || 'Command' : `File changes: ${(item.changes || []).map(change => change.path).join(', ')}`,
       code: item.type === 'commandExecution' ? commandText(item) : (item.changes || []).map(change => `--- ${change.path}\n${change.diff}`).join('\n\n'),
-      output: [item.aggregatedOutput, exitNote(item)].filter(Boolean).join('\n') || undefined,
-      state: isActive(item.status || '') && isActive(turn.status) ? 'running' as const : failed(item.status) && !endedWithExitCode(item) ? 'error' as const : 'completed' as const,
+      output: [item.aggregatedOutput, exitNote(item), item.error?.message].filter(Boolean).join('\n') || undefined,
+      state: runStateFromWork(workStatus(item, isActive(turn.status))),
       collapsed: true,
       files: item.type === 'fileChange' ? item.changes : undefined,
     }));
@@ -210,7 +211,7 @@ function renderTurns(turns: Turn[]): Message[] {
       confirmations: turn.approvals,
       errors: turn.error ? [turn.error.message] : undefined,
     };
-    const shown = assistant.text || compaction || (assistant.segments?.length ?? 0) > 0 || isActive(turn.status) || turn.plan || turn.error || turn.approvals?.length;
+    const shown = assistant.text || compaction || (assistant.segments?.length ?? 0) > 0 || isActive(turn.status) || turn.plan || turn.error || turn.approvals?.length || assistant.outcome === 'failed' || assistant.outcome === 'interrupted';
     // A compaction has no text of its own: say it happened.
     if (compaction && !assistant.segments?.some(s => s.kind === 'text')) assistant.segments = [...(assistant.segments || []), { kind: 'text', id: `compact-${turn.id}`, text: 'Context compacted.' }];
     return [...users, ...(shown ? [assistant] : [])];
