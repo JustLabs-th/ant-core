@@ -2,6 +2,7 @@ import { useCallback, useEffect, useReducer, useState, useSyncExternalStore } fr
 import { CodexClient } from '@/lib/codex';
 import { workerTransport } from '@/lib/codex-transport';
 import { listWorkers, type Worker } from '@/lib/workers';
+import { notifyError } from '@/lib/notifications';
 
 export { placeOf, workerOf } from '@/lib/place';
 
@@ -37,7 +38,10 @@ export function useWorkers(signedIn: boolean) {
         const list = await listWorkers();
         if (live) setState({ workers: list, loading: false, error: '', checked: true });
       } catch (error) {
-        if (live) setState(previous => ({ ...previous, loading: false, error: String(error) || 'Worker discovery failed', checked: true }));
+        if (live) {
+          notifyError('Worker discovery', error);
+          setState(previous => ({ ...previous, loading: false, error: String(error) || 'Worker discovery failed', checked: true }));
+        }
       } finally {
         inFlight = false;
       }
