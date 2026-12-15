@@ -4,6 +4,7 @@ import { ArrowDownIcon, CheckIcon, ChevronRightIcon, CopyIcon, FileIcon } from '
 import { ChainOfThought, type ChainStep } from '@/components/chat/chain-of-thought';
 import { type ConfirmationRequest } from '@/components/chat/confirmation';
 import { ConfirmationQueue } from '@/components/chat/confirmation-queue';
+import { Confirmation } from '@/components/chat/confirmation';
 import { Plan, type PlanData } from '@/components/chat/plan';
 import { Markdown } from '@/components/chat/markdown';
 import { PromptInput } from '@/components/chat/prompt-input';
@@ -68,7 +69,7 @@ interface ChatViewProps {
   messages: Message[];
   onSend: (text: string, files: File[]) => void | boolean | Promise<boolean | void>;
   controls?: ReactNode;
-  onResolveConfirmation: (messageId: string, confirmationId: string, decision: Decision, answer?: string) => void;
+  onResolveConfirmation: (messageId: string, confirmationId: string, decision: Decision, answer?: string) => void | Promise<void>;
   /** Text to put back in the box. */
   draft?: { text: string; key: number } | null;
   connection?: { status: string; error: string; label: string; onReconnect: () => void; onDismiss: () => void };
@@ -330,6 +331,12 @@ export function ChatView({
                     </>
                     )}
                   </div>
+                  {message.confirmations?.some(request => request.state !== 'requested') && (
+                    <details className="w-full rounded-md border px-2 py-1 text-xs text-muted-foreground">
+                      <summary className="cursor-pointer">Approval history · {message.confirmations.filter(request => request.state !== 'requested').length}</summary>
+                      <div className="mt-2 flex flex-col gap-1 break-all">{message.confirmations.filter(request => request.state !== 'requested').map(request => <Confirmation key={request.id} request={request} onApprove={() => undefined} onDeny={() => undefined} />)}</div>
+                    </details>
+                  )}
                   <div className="flex items-center gap-0.5">
                     {message.text && !message.running && <CopyMessageButton text={message.text} />}
                     {message.role === 'assistant' && message.runs && <ReviewButton files={collectReviewFiles(message.runs)} compact />}
@@ -355,7 +362,7 @@ export function ChatView({
         <div className="mx-auto w-full max-w-3xl px-3 pt-3 pb-2 sm:px-6">
           <div className="max-h-[32svh] overflow-y-auto">
           {notice}
-          <ConfirmationQueue items={pendingConfirmations} onResolve={onResolveConfirmation} />
+          <ConfirmationQueue items={pendingConfirmations} onResolve={onResolveConfirmation} disabled={!!connection && connection.status !== 'ready'} />
           </div>
           <PromptInput
             onSend={onSend}

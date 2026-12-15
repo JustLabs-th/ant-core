@@ -1,6 +1,7 @@
 import { samePath } from '@/lib/workspace';
 export { samePath } from '@/lib/workspace';
 import { MAX_ATTACHMENT_BYTES } from '@/lib/chat-input';
+import { approvalKind, canRememberApproval } from '@/lib/approval-state';
 import { useSyncExternalStore } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import type { UnlistenFn } from '@tauri-apps/api/event';
@@ -277,6 +278,7 @@ export class CodexClient {
   private starting = new Map<string, Promise<{ turn: WireTurn }>>();
   private buffered = new Map<string, RpcMessage[]>();
   private approvals = new Map<string, RpcMessage>();
+  private responding = new Map<string, RpcMessage>();
   private dirty = new Set<string>();
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -422,7 +424,7 @@ export class CodexClient {
     const changes = item?.changes?.map(change => `--- ${change.path}\n${change.diff}`).join('\n\n');
     const confirmation: ConfirmationRequest = {
       id: key, command: p.command || item?.command || changes || 'File changes', state: 'requested',
-      kind: message.method === 'item/fileChange/requestApproval' ? 'files' : 'command',
+      kind: approvalKind(message.method),
       reason: p.reason, cwd: p.cwd || this.snapshot.threads[p.threadId]?.cwd, remember: p.remember || undefined,
     };
     turn.approvals = [...(turn.approvals || []).filter(a => a.id !== key), confirmation];
@@ -658,16 +660,27 @@ export class CodexClient {
     const turnId = this.snapshot.running[threadId];
     if (turnId && turnId !== 'starting') await this.transport.request('turn/interrupt', { threadId, turnId });
   };
-  respond = async (key: string, decision: Decision, answer?: string) => {
+  respond = async (key: string, decision: Decision, answer?: string, expected?: { threadId: string | null; messageId: string }) => {
     const request = this.approvals.get(key);
     if (!request) throw new Error('This approval request has expired');
-    const approved = decision !== 'deny';
-    await this.transport.respond(request.id, decision === 'always' ? 'acceptForSession' : approved ? 'accept' : 'decline', answer ?? null);
-    this.approvals.delete(key);
     const { threadId, turnId } = request.params;
-    const turn = this.turn(threadId!, turnId!);
-    turn.approvals = turn.approvals?.map(a => a.id === key ? { ...a, state: approved ? 'approved' : 'denied', answer } : a);
-    this.publish(threadId!);
+    if (!threadId || !turnId || (expected && (expected.threadId !== threadId || expected.messageId !== `turn:${turnId}`))) throw new Error('This approval belongs to another session or turn');
+    if (decision === 'always' && !canRememberApproval({ kind: approvalKind(request.method), remember: request.params.remember ?? undefined })) throw new Error('Session approval is not available for this request');
+    if (this.responding.has(key)) throw new Error('A decision is already being submitted');
+    this.responding.set(key, request);
+    const approved = decision !== 'deny';
+    try {
+      await this.transport.respond(request.id, decision === 'always' ? 'acceptForSession' : approved ? 'accept' : 'decline', answer ?? null);
+      const current = this.approvals.get(key);
+      // A new request may reuse a wire ID after reconnect; never remove it or mark it answered.
+      if (current && current !== request) return;
+      this.approvals.delete(key);
+      const turn = this.turn(threadId, turnId);
+      turn.approvals = turn.approvals?.map(a => a.id === key ? { ...a, state: approved ? 'approved' : 'denied', decision, answer } : a);
+      this.publish(threadId);
+    } finally {
+      if (this.responding.get(key) === request) this.responding.delete(key);
+    }
   };
   /** Asks the engine to summarise the chat so far, to free room in the model's context. */
   compact = async (threadId: string) => {
