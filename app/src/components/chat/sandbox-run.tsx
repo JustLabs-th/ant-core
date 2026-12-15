@@ -1,3 +1,4 @@
+import type { ReviewChange } from '@/lib/code-review';
 import { CheckIcon, ChevronRightIcon, XIcon, CircleStopIcon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { CodeBlock } from '@/components/ui/code-block';
@@ -16,7 +17,7 @@ export interface SandboxRunData {
   output?: string;
   /** Start collapsed. Runs are open by default. */
   collapsed?: boolean;
-  files?: { path: string; diff: string }[];
+  files?: ReviewChange[];
 }
 
 function StateBadge({ state }: { state: SandboxRunState }) {

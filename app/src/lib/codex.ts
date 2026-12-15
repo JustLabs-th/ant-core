@@ -48,7 +48,7 @@ interface Input { type: string; text?: string; url?: string; path?: string; name
 interface Item {
   id: string; type: string; text?: string; content?: Input[]; summary?: string[];
   command?: string; commandActions?: { command?: string }[]; aggregatedOutput?: string; status?: string; exitCode?: number | null;
-  changes?: { path: string; diff: string }[];
+  changes?: { path: string; diff: string; kind?: { type?: string; move_path?: string; movePath?: string } }[];
   server?: string; tool?: string; error?: { message: string }; result?: unknown;
   action?: { type: string; url?: string; query?: string; queries?: string[] };
 }

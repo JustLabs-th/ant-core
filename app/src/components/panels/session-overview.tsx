@@ -5,6 +5,8 @@ import type { Project } from '@/components/dialogs/new-project-dialog';
 import { formatTokens } from '@/components/chat/turn-activity';
 import { runCounts } from '@/lib/activity-state';
 import { WorkspaceFiles } from '@/components/panels/workspace-files';
+import { ReviewButton } from '@/components/panels/code-review';
+import { collectReviewFiles, parsePatch } from '@/lib/code-review';
 import { changedFileRows } from '@/lib/workspace';
 import { useChanges } from '@/lib/changes';
 import { codex, useCodex, type ThreadUsage } from '@/lib/codex';
@@ -202,15 +204,6 @@ function TaskState({ state }: { state: SandboxRunData['state'] }) {
   return <CheckIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label="Finished" />;
 }
 
-// Counts the lines a unified diff adds and removes, ignoring the `+++` / `---` file headers.
-function countChanges(files: NonNullable<SandboxRunData['files']>) {
-  const lines = files.flatMap(file => file.diff.split('\n'));
-  return {
-    added: lines.filter(line => line.startsWith('+') && !line.startsWith('+++')).length,
-    removed: lines.filter(line => line.startsWith('-') && !line.startsWith('---')).length,
-  };
-}
-
 interface SessionOverviewProps {
   project: Project | null;
   /** The open chat and whether it is working, to read what it changed in the project folder. */
@@ -226,11 +219,14 @@ export function SessionOverview({
   threadId = null,
   running: chatRunning = false,
 }: SessionOverviewProps) {
-  const files = runs.flatMap(run => run.files || []);
-  // Counted from the project folder itself: the agent writes files through the shell, so there are no
-  // edit records to add up. Falls back to the edits the chat reported (browser preview).
+  const review = collectReviewFiles(runs);
+  const files = runs.filter(run => run.state === 'completed').flatMap(run => run.files || []);
+  // The native summary is calculated from completed patch history, not the live Git working tree.
   const folder = useChanges(threadId, chatRunning);
-  const reported = countChanges(files);
+  const reported = files.reduce((sum, file) => {
+    const patch = parsePatch(file.diff, file.kind?.type);
+    return { added: sum.added + patch.added, removed: sum.removed + patch.removed };
+  }, { added: 0, removed: 0 });
   const added = folder.files ? folder.added : reported.added;
   const removed = folder.files ? folder.removed : reported.removed;
   const running = runs.filter(run => run.state === 'running');
@@ -255,11 +251,13 @@ export function SessionOverview({
 
       <ContextBox threadId={threadId} running={chatRunning} />
 
-      <Section title="Changes">
+      <Section title="Session changes">
         <span className="text-sm">
           <span className="text-green-600 dark:text-green-400">+{added}</span>{' '}
           <span className="text-destructive">−{removed}</span>
         </span>
+        <p className="text-[11px] text-muted-foreground">{folder.files ? 'Engine patch-history summary' : 'Reported patch line counts'} · not live Git status.</p>
+        <ReviewButton key={threadId ?? project?.id ?? 'none'} files={review} />
         <WorkspaceFiles key={threadId ?? project?.id ?? 'none'} files={changedFileRows(folder.names, folder.created, files.map(file => file.path))} />
       </Section>
 

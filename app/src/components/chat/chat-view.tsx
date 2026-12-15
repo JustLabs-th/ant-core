@@ -17,6 +17,8 @@ import type { TokenBreakdown, Decision, SlashCommand } from '@/lib/codex';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { isNearChatEnd } from '@/lib/chat-input';
 import { activityCounts, activitySummary } from '@/lib/activity-state';
+import { collectReviewFiles } from '@/lib/code-review';
+import { ReviewButton } from '@/components/panels/code-review';
 
 export interface Message {
   /** The turn in order: text, and the steps taken between pieces of text. */
@@ -330,6 +332,7 @@ export function ChatView({
                   </div>
                   <div className="flex items-center gap-0.5">
                     {message.text && !message.running && <CopyMessageButton text={message.text} />}
+                    {message.role === 'assistant' && message.runs && <ReviewButton files={collectReviewFiles(message.runs)} compact />}
                   </div>
                 </div>
               </div>
