@@ -354,8 +354,8 @@ export function App() {
       return false;
     }
   }
-  function resolveConfirmation(_messageId: string, confirmationId: string, decision: Decision, answer?: string) {
-    void client.respond(confirmationId, decision, answer).catch(client.report);
+  async function resolveConfirmation(messageId: string, confirmationId: string, decision: Decision, answer?: string) {
+    await client.respond(confirmationId, decision, answer, { threadId: activeSessionId, messageId });
   }
   const reconnect = () => {
     void client.connect().catch(client.report);
