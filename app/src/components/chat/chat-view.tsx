@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { copyText } from '@/lib/clipboard';
-import { CheckIcon, ChevronRightIcon, CopyIcon, FileIcon } from 'lucide-react';
+import { ArrowDownIcon, CheckIcon, ChevronRightIcon, CopyIcon, FileIcon } from 'lucide-react';
 import { ChainOfThought, type ChainStep } from '@/components/chat/chain-of-thought';
 import { type ConfirmationRequest } from '@/components/chat/confirmation';
 import { ConfirmationQueue } from '@/components/chat/confirmation-queue';
@@ -15,6 +15,7 @@ import { ActivityLine, TurnSummary, words } from '@/components/chat/turn-activit
 import { LiveLine, WorkGroup, type Segment } from '@/components/chat/work-log';
 import type { TokenBreakdown, Decision, SlashCommand } from '@/lib/codex';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { isNearChatEnd } from '@/lib/chat-input';
 
 export interface Message {
   /** The turn in order: text, and the steps taken between pieces of text. */
@@ -153,6 +154,8 @@ export function ChatView({
   onStop,
 }: ChatViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [atEnd, setAtEnd] = useState(true);
   const pendingConfirmations = messages.flatMap(message =>
     (message.confirmations || [])
       .filter(request => request.state === 'requested')
@@ -160,15 +163,32 @@ export function ChatView({
   );
   /** Follow new output while the reader is at the bottom; stop once they scroll up to read. */
   const following = useRef(true);
-  const lastCount = useRef(0);
+  const lastUserId = messages.findLast(message => message.role === 'user')?.id;
+  const previousUserId = useRef(lastUserId);
+  function jumpToEnd() {
+    following.current = true;
+    const box = scrollRef.current;
+    if (box) box.scrollTop = box.scrollHeight;
+    setAtEnd(true);
+  }
+  useLayoutEffect(() => {
+    // Follow the user's own new message, not new assistant messages while reading history.
+    if (lastUserId !== previousUserId.current && lastUserId) following.current = true;
+    previousUserId.current = lastUserId;
+    if (following.current) jumpToEnd();
+  }, [messages, running, lastUserId]);
   useEffect(() => {
     const box = scrollRef.current;
-    if (!box) return;
-    // A new message (the user just sent one, or a session opened) always jumps to the end.
-    if (messages.length !== lastCount.current) following.current = true;
-    lastCount.current = messages.length;
-    if (following.current) box.scrollTop = box.scrollHeight;
-  }, [messages, running]);
+    const content = contentRef.current;
+    if (!box || !content || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (following.current) jumpToEnd();
+      else setAtEnd(isNearChatEnd(box.scrollHeight, box.scrollTop, box.clientHeight));
+    });
+    observer.observe(box);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, []);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -190,13 +210,16 @@ export function ChatView({
         className="flex-1"
         viewportRef={scrollRef}
         viewportProps={{
-          className: 'pb-44',
+          className: 'min-h-0',
           onScroll: event => {
             const box = event.currentTarget;
-            following.current = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+            const near = isNearChatEnd(box.scrollHeight, box.scrollTop, box.clientHeight);
+            following.current = near;
+            setAtEnd(near);
           },
         }}
       >
+        <div ref={contentRef} className="min-h-full">
         {messages.length === 0 ? (
           <div className="flex h-full items-center justify-center p-8">
             <div className="w-full max-w-md text-center">
@@ -210,20 +233,22 @@ export function ChatView({
                 </p>
               )}
               {detail && <p className="mt-3 text-sm leading-relaxed text-muted-foreground">{detail}</p>}
+              {loading && <p role="status" className="mt-4 text-xs text-muted-foreground">Loading session…</p>}
+              {!loading && running && <p role="status" className="mt-4 text-xs text-muted-foreground">Starting…</p>}
             </div>
           </div>
         ) : (
-          <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 p-6">
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-3 py-5 sm:px-6">
             <h1 id="page-title" className="sr-only">
               {title}
             </h1>
             {messages.map(message => (
               <div key={message.id} className={message.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
                 <div
-                  className={`group/message flex min-w-0 flex-col gap-1 ${message.role === 'user' ? 'max-w-[80%] items-end' : 'w-full items-start'}`}
+                  className={`group/message flex min-w-0 flex-col gap-1 ${message.role === 'user' ? 'max-w-[90%] items-end sm:max-w-[80%]' : 'w-full items-start'}`}
                 >
                   <div
-                    className={`text-sm leading-relaxed ${message.role === 'user' ? 'rounded-2xl bg-muted px-4 py-2.5' : 'flex w-full min-w-0 flex-col gap-3 px-1'}`}
+                    className={`text-sm leading-relaxed ${message.role === 'user' ? 'min-w-0 max-w-full break-words rounded-2xl bg-muted px-4 py-2.5' : 'flex w-full min-w-0 flex-col gap-3 px-1'}`}
                   >
                     {message.role === 'assistant' && message.segments ? (
                       <>
@@ -261,7 +286,7 @@ export function ChatView({
                       <div className="mb-2 flex flex-wrap gap-1.5">
                         {message.images.map((url, index) => (
                           <a key={index} href={url} target="_blank" rel="noreferrer" aria-label={`Image ${index + 1}`}>
-                            <img src={url} alt="" className="max-h-48 max-w-64 rounded-lg border object-contain" />
+                            <img src={url} alt="" className="max-h-48 max-w-full rounded-lg border object-contain sm:max-w-64" />
                           </a>
                         ))}
                       </div>
@@ -315,12 +340,15 @@ export function ChatView({
             )}
           </div>
         )}
+        </div>
       </ScrollArea>
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[5] h-28 bg-gradient-to-t from-background/90 to-transparent" />
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10">
-        <div className="pointer-events-auto mx-auto w-full max-w-3xl px-6 pb-4">
+      <div className="relative z-10 shrink-0 border-t bg-background">
+        {!atEnd && <button type="button" onClick={jumpToEnd} className="absolute bottom-full left-1/2 mb-2 flex -translate-x-1/2 items-center gap-1 rounded-full border bg-background px-3 py-1.5 text-xs shadow-sm hover:bg-muted" aria-label="Jump to latest message"><ArrowDownIcon className="size-3.5" aria-hidden="true" /> Latest message</button>}
+        <div className="mx-auto w-full max-w-3xl px-3 pt-3 pb-2 sm:px-6">
+          <div className="max-h-[32svh] overflow-y-auto">
           {notice}
           <ConfirmationQueue items={pendingConfirmations} onResolve={onResolveConfirmation} />
+          </div>
           <PromptInput
             onSend={onSend}
             placeholder="Message ant..."

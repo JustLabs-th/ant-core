@@ -1,0 +1,7 @@
+# UX v0.4.2 — Chat experience
+
+Stacked on the layout milestone. The composer now occupies actual layout space, so the conversation can scroll above attachments and approval cards instead of disappearing under a fixed overlay. The reader can pause following output and jump back to the latest message. The composer accepts drag/drop, clipboard files and file picker inputs, shows duplicate/oversize feedback, preserves the existing 10 MB per-file limit, and keeps rejected drafts. It guards repeated submit events and IME composition. Selecting another place/session or starting a new session resets unsent input to avoid carrying it into another workspace; drafts are not persisted. If a first send opens a thread after the user changes place, it does not steal the current selection.
+
+The protocol, model, approval flow and server-side policy are unchanged. Binary/UTF-8 validation remains in the existing engine, and the worker link may impose a smaller transport limit than the local composer. Drag/drop on native Tauri needs manual verification; this milestone does not change native drop handling.
+
+Manual QA: long streaming reply while scrolled up, jump to latest, opening existing sessions, switching places during send, failed send retains draft, Thai IME, Shift+Enter, file picker/paste/drop, duplicate and oversized files, attachments and approval queue at 360px and 1280px. Unit tests cover attachment merge/size and scroll threshold, not visual or live agent behavior.

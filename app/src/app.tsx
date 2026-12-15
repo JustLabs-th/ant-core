@@ -108,6 +108,14 @@ export function App() {
   const theme = useTheme();
   const engineVersion = useEngineVersion(engine.status === 'ready');
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [chatEpoch, setChatEpoch] = useState(0);
+  const chatEpochRef = useRef(0);
+  const [draft, setDraft] = useState<{ text: string; key: number } | null>(null);
+  function resetChatView() {
+    chatEpochRef.current++;
+    setChatEpoch(chatEpochRef.current);
+    setDraft(null);
+  }
   // A worker opened as a place (ant-queen docs/workers-in-drones.md): its chats run there, through its own client.
   const [activeWorker, setActiveWorker] = useState<string | null>(null);
   const startingSession = useRef(false);
@@ -196,6 +204,7 @@ export function App() {
 
   /** Opens `project`: a folder on this computer, or a worker. */
   function openPlace(project: Project) {
+    resetChatView();
     const worker = workerOf(project);
     setActiveWorker(worker);
     if (!worker) setActiveProjectId(project.id);
@@ -214,16 +223,18 @@ export function App() {
   }
   async function startNewSession(project: Project) {
     if (startingSession.current) return;
+    const epoch = chatEpochRef.current;
     startingSession.current = true;
     const place = clientOf(project);
     try {
       const thread = await place.start(project.path, project.prompt);
+      if (epoch !== chatEpochRef.current) return;
       openPlace(project);
       setActiveSessionId(thread.id);
       nav.navigate('home');
     } catch (error) {
       place.report(error);
-      openPlace(project);
+      if (epoch === chatEpochRef.current) openPlace(project);
     } finally {
       startingSession.current = false;
     }
@@ -242,11 +253,11 @@ export function App() {
         setProjects(remaining);
         if (activeProjectId === pendingDelete.project.id) {
           setActiveProjectId(remaining[0]?.id || null);
-          setActiveSessionId(null);
+          if (!activeWorker) { resetChatView(); setActiveSessionId(null); }
         }
       } else {
         await clientOf(pendingDelete.project).archive(pendingDelete.session.id);
-        if (activeSessionId === pendingDelete.session.id) setActiveSessionId(null);
+        if (activePlace?.id === pendingDelete.project.id && activeSessionId === pendingDelete.session.id) { resetChatView(); setActiveSessionId(null); }
       }
       setPendingDelete(null);
     } catch (error) {
@@ -323,12 +334,13 @@ export function App() {
   async function sendMessage(text: string, files: File[]) {
     if (!activePlace || needsSignIn) return false;
     if (runAppCommand(text)) return true;
+    const epoch = chatEpochRef.current;
     try {
       let id = activeSessionId;
       if (!id) {
         const thread = await client.start(activePlace.path, activePlace.prompt);
         id = thread.id;
-        setActiveSessionId(id);
+        if (epoch === chatEpochRef.current) setActiveSessionId(id);
       }
       await client.send(id, text, files, model.modelId, model.effort, pickedSkill(text, engineCommands));
       return true;
@@ -340,7 +352,6 @@ export function App() {
   function resolveConfirmation(_messageId: string, confirmationId: string, decision: Decision, answer?: string) {
     void client.respond(confirmationId, decision, answer).catch(client.report);
   }
-  const [draft, setDraft] = useState<{ text: string; key: number } | null>(null);
   const reconnect = () => {
     void client.connect().catch(client.report);
   };
@@ -422,6 +433,7 @@ export function App() {
                   <JobsPage workers={workers} />
                 ) : activePlace ? (
                   <ChatView
+                    key={`${activePlace.id}:${chatEpoch}`}
                     title={activeSession?.title ?? activePlace.name}
                     subtitle={
                       policyNotice ||
