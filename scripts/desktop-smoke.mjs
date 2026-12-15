@@ -59,7 +59,7 @@ async function evaluate(expression) {
 try {
   let ready = false;
   for (let attempt = 0; attempt < 80; attempt++) {
-    ready = await evaluate("Boolean(window.__TAURI_INTERNALS__?.invoke && document.querySelector('#root')?.textContent?.trim() && !document.body.innerText.includes('The interface could not render'))");
+    ready = await evaluate("Boolean(window.__TAURI_INTERNALS__?.invoke && document.querySelector('#app')?.textContent?.trim() && !document.body.innerText.includes('The interface could not render'))");
     if (ready) break;
     await pause(500);
   }
