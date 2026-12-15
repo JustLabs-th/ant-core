@@ -17,6 +17,7 @@ import type { ModelInfo, Effort } from '@/lib/models';
 import { normalizeCatalog, turnModelOptions } from '@/lib/model-choice';
 import { notifyError } from '@/lib/notifications';
 import { ProjectionCache } from '@/lib/render-performance';
+import { ConnectionEpoch, OperationLocks, nextCursor, canFinishTurn, acceptedTurn } from '@/lib/session-reliability';
 
 export interface EngineInfo { connectionId: number; engine?: 'codex'; binary: string; company?: boolean; cwd: string; server: { userAgent?: string } }
 export interface McpServer {
@@ -271,6 +272,9 @@ export class CodexClient {
   private listeners = new Set<() => void>();
   private unlisten: UnlistenFn[] = [];
   private connecting: Promise<EngineInfo> | null = null;
+  private restarting: Promise<EngineInfo> | null = null;
+  private epoch = new ConnectionEpoch();
+  private sends = new OperationLocks();
   /** Chats from another provider: shown for reading, with the reason they cannot be continued. */
   private readOnly = new Map<string, string>();
   private turns = new Map<string, Turn[]>();
@@ -317,6 +321,9 @@ export class CodexClient {
     // Every caller receives a mutable turn; invalidate before the caller modifies it.
     this.renderedTurns.invalidate(turn);
     return turn;
+  }
+  private finishRunning(threadId: string, turnId: string) {
+    if (canFinishTurn(this.snapshot.running[threadId], turnId)) this.running(threadId, null);
   }
   private running(threadId: string, turnId: string | null) {
     const running = { ...this.snapshot.running };
@@ -393,7 +400,7 @@ export class CodexClient {
         turn.startedMs ??= typeof p.turn?.durationMs === 'number' ? turn.endedMs - p.turn.durationMs : undefined;
         if (typeof p.turn?.durationMs === 'number') turn.durationMs = p.turn.durationMs;
         turn.approvals = turn.approvals?.map(a => a.state === 'requested' ? { ...a, state: 'resolved' } : a);
-        this.running(threadId, null);
+        this.finishRunning(threadId, turnId);
         for (const [key, request] of this.approvals) if (request.params.threadId === threadId && request.params.turnId === turnId) this.approvals.delete(key);
         // A finished compaction leaves the chat's size unknown until the next request reports it.
         if (turn.status === 'completed' && turn.items.some(item => item.type === 'contextCompaction')) {
@@ -403,11 +410,12 @@ export class CodexClient {
         break;
       case 'error':
         if (p.error) { turn.error = p.error; this.report(p.error.message); }
-        if (!p.willRetry) { turn.status = 'failed'; turn.endedMs ??= Date.now(); this.running(threadId, null); }
+        if (!p.willRetry) { turn.status = 'failed'; turn.endedMs ??= Date.now(); this.finishRunning(threadId, turnId); }
         break;
       case 'serverRequest/resolved': {
         const key = JSON.stringify(p.requestId);
-        this.approvals.delete(key);
+        const pending = this.approvals.get(key);
+        if (pending?.params.threadId === threadId && pending.params.turnId === turnId) this.approvals.delete(key);
         turn.approvals = turn.approvals?.map(a => a.id === key && a.state === 'requested' ? { ...a, state: 'resolved' } : a);
         break;
       }
@@ -505,24 +513,51 @@ export class CodexClient {
     }
   }
 
-  /** Stops the engine and starts it again, so a changed gateway sign-in takes effect. */
-  restart = async (): Promise<EngineInfo> => {
-    await this.transport.disconnect();
-    // The old connection is gone: forget it so connect() starts a new one instead of reusing it.
+  /** A transport boundary invalidates outstanding reads and mutation acknowledgments. */
+  private invalidateConnection() {
+    this.epoch.advance();
     this.loaded.clear();
+    this.resuming.clear();
+    this.starting.clear();
+    this.buffered.clear();
+    this.sends.clear();
     this.expireApprovals();
-    this.update({ status: 'connecting', info: null, running: {}, error: '' });
-    return this.connect();
+    this.update({ loading: {} });
+  }
+
+  /** Coalesce restarts and wait for any existing open to settle before replacing the transport. */
+  restart = (): Promise<EngineInfo> => {
+    if (this.restarting) return this.restarting;
+    const opening = this.connecting;
+    this.invalidateConnection();
+    this.update({ status: 'connecting', info: null, error: '' });
+    const operation = Promise.resolve().then(async () => {
+      if (opening) await opening.catch(() => undefined);
+      try {
+        await this.transport.disconnect();
+        this.invalidateConnection();
+        this.update({ status: 'connecting', info: null, running: {}, error: '' });
+        return await this.open();
+      } catch (error) {
+        this.update({ status: 'error', error: String(error) });
+        throw error;
+      }
+    }).finally(() => { if (this.restarting === operation) this.restarting = null; });
+    this.restarting = operation;
+    return operation;
   };
 
   connect = (): Promise<EngineInfo> => {
-    if (this.snapshot.status === 'ready' && this.snapshot.info) return Promise.resolve(this.snapshot.info);
+    if (this.restarting) return this.restarting;
     if (this.connecting) return this.connecting;
-    this.connecting = this.open().finally(() => { this.connecting = null; });
-    return this.connecting;
+    if (this.snapshot.status === 'ready' && this.snapshot.info) return Promise.resolve(this.snapshot.info);
+    const operation = this.open().finally(() => { if (this.connecting === operation) this.connecting = null; });
+    this.connecting = operation;
+    return operation;
   };
   private async open(): Promise<EngineInfo> {
     if (!isTauri()) throw new Error('ant runs in the Ant Code desktop app only');
+    const generation = this.epoch.capture();
     this.update({ status: 'connecting', error: '' });
     try {
       if (!this.unlisten.length) {
@@ -533,47 +568,62 @@ export class CodexClient {
           disconnected: reason => {
             const why = reason ? `ant disconnected: ${reason}` : 'ant disconnected';
             for (const threadId of Object.keys(this.snapshot.running)) {
-              const turn = this.turn(threadId, this.snapshot.running[threadId]);
-              turn.status = 'failed'; turn.error = { message: why }; this.publish(threadId);
+              const id = this.snapshot.running[threadId];
+              if (id === 'starting') continue; // No real turn ID has been acknowledged yet.
+              const turn = this.turn(threadId, id);
+              turn.status = 'interrupted'; turn.endedMs ??= Date.now(); turn.error = { message: `${why}. Final outcome is not confirmed.` }; this.publish(threadId);
             }
-            this.loaded.clear();
-            this.expireApprovals();
-            this.update({ status: 'error', running: {}, error: `${why}. Press Reconnect to continue.` });
+            this.invalidateConnection();
+            this.update({ status: 'error', info: null, running: {}, error: `${why}. Press Reconnect to continue.` });
           },
           refused: why => this.report(why),
         });
       }
-      const previousId = this.snapshot.info?.connectionId;
+      this.epoch.assertCurrent(generation);
       const info = await this.transport.connect();
+      this.epoch.assertCurrent(generation);
       this.update({ info });
-      if (previousId !== info.connectionId) { this.loaded.clear(); this.approvals.clear(); this.update({ running: {} }); }
       const [account, catalog] = await Promise.all([
         this.transport.request<{ account: { email?: string; type?: string } | null }>('account/read', { refreshToken: false }),
         this.catalog(),
       ]);
-      this.update({ status: 'ready', account: account.account?.email || account.account?.type || 'ant settings', models: catalog.models, defaultModel: catalog.defaultModel });
+      this.epoch.assertCurrent(generation);
       const pending = await this.transport.pending();
+      this.epoch.assertCurrent(generation);
       pending.forEach(this.approval);
+      this.update({ status: 'ready', account: account.account?.email || account.account?.type || 'ant settings', models: catalog.models, defaultModel: catalog.defaultModel });
       return info;
-    } catch (error) { this.update({ status: 'error', error: String(error) }); throw error; }
+    } catch (error) {
+      if (this.epoch.isCurrent(generation)) {
+        this.invalidateConnection();
+        this.update({ status: 'error', info: null, running: {}, error: String(error) });
+        await this.transport.disconnect().catch(() => undefined);
+      }
+      throw error;
+    }
   }
 
   /** Asks the engine for the model list again. ant-queen's answer changes after a sign-in or when an administrator
    *  edits the person's policies, and the list read at connect time would otherwise stay as it was. */
   refreshModels = async () => {
     if (this.snapshot.status !== 'ready') return;
+    const generation = this.epoch.capture();
     try {
       const catalog = await this.catalog();
+      this.epoch.assertCurrent(generation);
       this.update({ models: catalog.models, defaultModel: catalog.defaultModel });
     } catch { /* the next refresh tries again */ }
   };
 
   private async catalog() {
     const data: LiveModel[] = [];
+    const seen = new Set<string>();
+    const generation = this.epoch.capture();
     let cursor: string | undefined;
     do {
       const page = await this.transport.request<{ data: LiveModel[]; nextCursor?: string | null }>('model/list', { cursor, limit: 100 });
-      data.push(...page.data); cursor = page.nextCursor || undefined;
+      this.epoch.assertCurrent(generation);
+      data.push(...page.data); cursor = nextCursor(page.nextCursor, seen);
     } while (cursor);
     return normalizeCatalog(data);
   }
@@ -583,11 +633,14 @@ export class CodexClient {
     if (!path && !this.transport.ownFolder) return;
     await this.connect();
     const listed: CodexThread[] = [];
+    const seen = new Set<string>();
+    const generation = this.epoch.capture();
     let cursor: string | undefined;
     do {
       const page = await this.transport.request<{ data: CodexThread[]; nextCursor?: string | null }>('thread/list', { ...(path ? { cwd: path } : {}), limit: 100, cursor, sortKey: 'updated_at' });
+      this.epoch.assertCurrent(generation);
       listed.push(...page.data);
-      cursor = page.nextCursor || undefined;
+      cursor = nextCursor(page.nextCursor, seen);
     } while (cursor);
     // Merge with threads created while the history request was in flight.
     this.update({ threads: mergeThreads(this.snapshot.threads, listed) });
@@ -597,10 +650,12 @@ export class CodexClient {
   start = async (path: string, prompt = '') => {
     if (!path && !this.transport.ownFolder) throw new Error('Choose a project folder before starting a session');
     await this.connect();
+    const generation = this.epoch.capture();
     // The sandbox and approvals are the company's, set by the app for every thread.
     const result = await this.transport.request<{ thread: CodexThread }>('thread/start', {
       ...(path ? { cwd: path } : {}), ...(prompt ? { developerInstructions: prompt } : {}),
     });
+    this.epoch.assertCurrent(generation);
     if (path && !samePath(result.thread.cwd, path)) throw new Error(`ant opened ${result.thread.cwd}, which does not match ${path}; the message was not sent`);
     this.loaded.add(result.thread.id);
     this.turns.set(result.thread.id, []);
@@ -611,7 +666,7 @@ export class CodexClient {
   resume = (threadId: string): Promise<void> => {
     const existing = this.resuming.get(threadId);
     if (existing) return existing;
-    const result = this.resumeThread(threadId).finally(() => this.resuming.delete(threadId));
+    const result = this.resumeThread(threadId).finally(() => { if (this.resuming.get(threadId) === result) this.resuming.delete(threadId); });
     this.resuming.set(threadId, result);
     return result;
   };
@@ -619,19 +674,23 @@ export class CodexClient {
     await this.connect();
     if (this.loaded.has(threadId)) return;
     if (this.buffered.has(threadId)) return;
+    const generation = this.epoch.capture();
     this.buffered.set(threadId, []);
     this.update({ loading: { ...this.snapshot.loading, [threadId]: true } });
     try {
       let thread: CodexThread;
       try {
         thread = (await this.transport.request<{ thread: CodexThread }>('thread/resume', { threadId })).thread;
+        this.epoch.assertCurrent(generation);
         this.readOnly.delete(threadId);
       } catch (error) {
         // A chat made under another provider (OpenAI vs the company gateway) cannot be continued
         // here, but its history can still be read.
+        this.epoch.assertCurrent(generation);
         const message = String(error);
         if (!/modelProviderMismatch|current provider/.test(message)) throw error;
         thread = (await this.transport.request<{ thread: CodexThread }>('thread/read', { threadId, includeTurns: true })).thread;
+        this.epoch.assertCurrent(generation);
         this.readOnly.set(threadId, message.match(/This chat uses [^,]+/)?.[0] || 'This chat uses another provider');
         this.turns.set(threadId, (thread.turns || []).map(turn => ({ ...turn, items: turn.items || [] })));
         this.update({ threads: mergeThreads(this.snapshot.threads, [thread]) });
@@ -639,48 +698,72 @@ export class CodexClient {
         return;
       }
       this.turns.set(threadId, (thread.turns || []).map(turn => ({ ...turn, items: turn.items || [] })));
-      this.loaded.add(threadId);
       this.update({ threads: { ...this.snapshot.threads, [threadId]: thread } });
       const live = thread.turns?.find(turn => isActive(turn.status));
       this.running(threadId, live?.id || null);
       const queued = this.buffered.get(threadId) || [];
       this.buffered.delete(threadId);
       queued.forEach(this.event);
-      (await this.transport.pending()).filter(request => request.params.threadId === threadId).forEach(this.approval);
+      const pending = await this.transport.pending();
+      this.epoch.assertCurrent(generation);
+      pending.filter(request => request.params.threadId === threadId).forEach(this.approval);
+      this.loaded.add(threadId);
       this.publish(threadId);
     } finally {
-      this.buffered.delete(threadId);
-      this.update({ loading: { ...this.snapshot.loading, [threadId]: false } });
+      if (this.epoch.isCurrent(generation)) {
+        this.buffered.delete(threadId);
+        this.update({ loading: { ...this.snapshot.loading, [threadId]: false } });
+      }
     }
   };
 
   /** Sends a message; `skill` is the skill a `/name` at its start picked, sent along so Codex loads it. */
   send = async (threadId: string, text: string, files: File[], model: string, effort: Effort | undefined, skill?: { name: string; path: string }) => {
-    await this.resume(threadId);
-    const readOnly = this.readOnly.get(threadId);
-    if (readOnly) throw new Error(`${readOnly}, so it cannot continue here. Sign out of the gateway and back in to switch provider, or start a new session to keep going.`);
-    if (this.snapshot.running[threadId]) throw new Error('This session is still running');
-    const input = await inputs(text, files);
-    if (skill) input.push({ type: 'skill', name: skill.name, path: skill.path });
-    const modelOptions = turnModelOptions(this.snapshot.models, model, effort);
-    this.running(threadId, 'starting');
+    // Acquire before the first await (including image/file preparation).
+    const lock = this.sends.acquire(threadId);
+    const generation = this.epoch.capture();
+    let accepted: Promise<{ turn: WireTurn }> | undefined;
     try {
-      const accepted = this.transport.request<{ turn: WireTurn }>('turn/start', {
-        threadId, input,
-        ...modelOptions,
-      });
+      await this.resume(threadId);
+      this.epoch.assertCurrent(generation);
+      const readOnly = this.readOnly.get(threadId);
+      if (readOnly) throw new Error(`${readOnly}, so it cannot continue here. Sign out of the gateway and back in to switch provider, or start a new session to keep going.`);
+      if (this.snapshot.running[threadId]) throw new Error('This session is still running');
+      const input = await inputs(text, files);
+      this.epoch.assertCurrent(generation);
+      if (this.snapshot.status !== 'ready' || this.snapshot.running[threadId]) throw new Error('This session is not ready for a new turn');
+      if (skill) input.push({ type: 'skill', name: skill.name, path: skill.path });
+      const modelOptions = turnModelOptions(this.snapshot.models, model, effort);
+      this.running(threadId, 'starting');
+      accepted = this.transport.request<{ turn: WireTurn }>('turn/start', { threadId, input, ...modelOptions });
       this.starting.set(threadId, accepted);
       const result = await accepted;
-      // The completion event may precede the response on fast turns.
-      if (this.snapshot.running[threadId]) this.running(threadId, result.turn.id);
+      this.epoch.assertCurrent(generation);
+      // Do not resurrect a completed turn or replace an independently observed turn.
+      const observed = this.turns.get(threadId)?.find(turn => turn.id === result.turn.id);
+      const running = acceptedTurn(this.snapshot.running[threadId], result.turn.id, observed?.status);
+      if (running !== this.snapshot.running[threadId]) this.running(threadId, running ?? null);
       const thread = this.snapshot.threads[threadId];
       if (thread) this.update({ threads: { ...this.snapshot.threads, [threadId]: { ...thread, preview: thread.preview || text.slice(0, 80), updatedAt: Date.now() / 1000 } } });
-    } catch (error) { this.running(threadId, null); throw error; }
-    finally { this.starting.delete(threadId); }
+    } catch (error) {
+      if (this.epoch.isCurrent(generation) && accepted) {
+        if (this.snapshot.running[threadId] === 'starting') this.running(threadId, null);
+        // The RPC may have reached the engine. Force a fresh resume before another send.
+        this.loaded.delete(threadId);
+        throw new Error(`Turn start was not confirmed. Reload the session before sending again. ${String(error)}`);
+      }
+      throw error;
+    } finally {
+      if (accepted && this.starting.get(threadId) === accepted) this.starting.delete(threadId);
+      this.sends.release(threadId, lock);
+    }
   };
 
   stop = async (threadId: string) => {
-    if (this.starting.has(threadId)) await this.starting.get(threadId);
+    const generation = this.epoch.capture();
+    const starting = this.starting.get(threadId);
+    if (starting) await starting;
+    this.epoch.assertCurrent(generation);
     const turnId = this.snapshot.running[threadId];
     if (turnId && turnId !== 'starting') await this.transport.request('turn/interrupt', { threadId, turnId });
   };
@@ -735,7 +818,10 @@ export class CodexClient {
   };
   archive = async (threadId: string) => {
     if (this.snapshot.running[threadId]) throw new Error('Stop the session before removing it from the list');
+    if (this.sends.has(threadId) || this.resuming.has(threadId)) throw new Error('Wait for the pending session operation before removing it');
+    const generation = this.epoch.capture();
     await this.transport.request('thread/archive', { threadId });
+    this.epoch.assertCurrent(generation);
     const threads = { ...this.snapshot.threads }; delete threads[threadId];
     const messages = { ...this.snapshot.messages }; delete messages[threadId];
     this.turns.delete(threadId); this.loaded.delete(threadId); this.dirty.delete(threadId);
