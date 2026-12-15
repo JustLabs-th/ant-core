@@ -163,7 +163,7 @@ export function ChatView({
   );
   /** Follow new output while the reader is at the bottom; stop once they scroll up to read. */
   const following = useRef(true);
-  const lastUserId = messages.findLast(message => message.role === 'user')?.id;
+  const lastUserId = messages.slice().reverse().find(message => message.role === 'user')?.id;
   const previousUserId = useRef(lastUserId);
   function jumpToEnd() {
     following.current = true;
