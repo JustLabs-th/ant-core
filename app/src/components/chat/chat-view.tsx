@@ -19,6 +19,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { isNearChatEnd } from '@/lib/chat-input';
 import { activityCounts, activitySummary } from '@/lib/activity-state';
 import { collectReviewFiles } from '@/lib/code-review';
+import { ErrorNotice } from '@/components/layout/error-notice';
 import { ReviewButton } from '@/components/panels/code-review';
 
 export interface Message {
@@ -72,7 +73,7 @@ interface ChatViewProps {
   onResolveConfirmation: (messageId: string, confirmationId: string, decision: Decision, answer?: string) => void | Promise<void>;
   /** Text to put back in the box. */
   draft?: { text: string; key: number } | null;
-  connection?: { status: string; error: string; label: string; onReconnect: () => void; onDismiss: () => void };
+  connection?: { status: string; error: string; label: string; onReconnect: () => void; onDismiss: () => void; recovering?: boolean };
   running?: boolean;
   loading?: boolean;
   onStop?: () => void;
@@ -199,20 +200,7 @@ export function ChatView({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
-      {connection?.error && (
-        <div
-          role="alert"
-          className="flex items-center gap-3 border-b bg-destructive/5 px-5 py-3 text-sm text-destructive"
-        >
-          <span className="min-w-0 flex-1 break-words">{connection.error}</span>
-          <button type="button" onClick={connection.onReconnect} className="shrink-0 underline">
-            Reconnect
-          </button>
-          <button type="button" aria-label="Dismiss error" onClick={connection.onDismiss}>
-            ×
-          </button>
-        </div>
-      )}
+      {connection?.error && <ErrorNotice error={connection.error} connectionFailed={connection.status === 'error'} recovering={connection.recovering} onReconnect={connection.onReconnect} onDismiss={connection.onDismiss} />}
       <ScrollArea
         className="flex-1"
         viewportRef={scrollRef}
@@ -380,7 +368,7 @@ export function ChatView({
           >
             {connection?.label || 'UI preview'}
             {connection?.status === 'error' && (
-              <button type="button" onClick={connection.onReconnect} className="underline">
+              <button type="button" disabled={connection.recovering} onClick={connection.onReconnect} className="underline disabled:opacity-50">
                 Reconnect
               </button>
             )}

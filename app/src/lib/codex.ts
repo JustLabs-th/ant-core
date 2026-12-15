@@ -15,6 +15,7 @@ import { commandText, turnOf } from '@/lib/command-text';
 import { mergeThreads } from '@/lib/threads';
 import type { ModelInfo, Effort } from '@/lib/models';
 import { normalizeCatalog, turnModelOptions } from '@/lib/model-choice';
+import { notifyError } from '@/lib/notifications';
 
 export interface EngineInfo { connectionId: number; engine?: 'codex'; binary: string; company?: boolean; cwd: string; server: { userAgent?: string } }
 export interface McpServer {
@@ -286,6 +287,7 @@ export class CodexClient {
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   getSnapshot = () => this.snapshot;
   private update(change: Partial<Snapshot>) {
+    if (change.error && change.error !== this.snapshot.error) notifyError(this.transport.ownFolder ? 'Remote engine' : 'Local engine', change.error, change.status === 'error' ? 'connection' : undefined);
     this.snapshot = { ...this.snapshot, ...change };
     this.listeners.forEach(listener => listener());
   }

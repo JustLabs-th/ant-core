@@ -6,6 +6,9 @@ import { pickedSkill } from '@/lib/command-text';
 import { AppSidebar, type Session } from '@/components/layout/app-sidebar';
 import { NewProjectDialog, type Project } from '@/components/dialogs/new-project-dialog';
 import { AppBar } from '@/components/layout/app-bar';
+import { NotificationCenter } from '@/components/layout/notification-center';
+import { ErrorNotice } from '@/components/layout/error-notice';
+import { markNotificationsRead, useNotifications } from '@/lib/notifications';
 import { NoProject } from '@/components/layout/no-project';
 import { ChatView } from '@/components/chat/chat-view';
 import { ConnectorsPage } from '@/components/connectors/connectors-page';
@@ -128,6 +131,9 @@ export function App() {
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const notifications = useNotifications();
+  const unreadNotifications = notifications.filter(item => !item.read).length;
   const [skillDraft, setSkillDraft] = useState<SkillDraft | null>(null);
   const [pendingRename, setPendingRename] = useState<ItemTarget | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ItemTarget | null>(null);
@@ -326,6 +332,7 @@ export function App() {
         if (activePlace) void startNewSession(activePlace);
         return true;
       case 'compact':
+        if (activeWorker) return false;
         if (activeSessionId) void codex.compact(activeSessionId).catch(codex.report);
         else codex.report('Nothing to compact yet: start a session first');
         return true;
@@ -411,6 +418,8 @@ export function App() {
       <SidebarProvider className="h-svh min-h-0 flex-col overflow-hidden" style={{ '--sidebar-width': `${leftWidth}px` } as React.CSSProperties}>
         <AppBar
           onNewProject={() => setNewProjectOpen(true)}
+          unreadNotifications={unreadNotifications}
+          onOpenNotifications={() => { markNotificationsRead(); setNotificationsOpen(true); }}
           canCreateSession={activePlace !== null && remoteAvailable && (activeWorker !== null || engine.status === 'ready') && !needsSignIn}
           canGoBack={nav.canGoBack}
           canGoForward={nav.canGoForward}
@@ -458,14 +467,7 @@ export function App() {
           />
           <LeftResize width={leftWidth} onResize={setLeftWidth} initial={leftInitial} />
           <SidebarInset className="min-h-0 min-w-0">
-            {!activePlace && engine.error && (
-              <div role="alert" className="border-b px-5 py-3 text-sm text-destructive">
-                {engine.error}
-                <button className="ml-3 underline" onClick={reconnect}>
-                  Reconnect
-                </button>
-              </div>
-            )}
+            {!activePlace && !activeWorker && engine.error && <ErrorNotice error={engine.error} connectionFailed={engine.status === 'error'} recovering={recovering} onReconnect={() => void reconnect()} onDismiss={codex.clearError} />}
             <div className="flex min-h-0 min-w-0 flex-1">
               <main className={`${compact && rightPanelShown ? 'hidden' : 'flex'} min-h-0 min-w-0 flex-1 flex-col`} aria-labelledby="page-title">
                 {connectorsPage ? (
@@ -512,6 +514,7 @@ export function App() {
                       label: openWorker ? workerConnectionLabel(remoteAvailable ? chat.status : 'unavailable', openWorker.label) : connectionLabel(chat.status),
                       onReconnect: reconnect,
                       onDismiss: client.clearError,
+                      recovering,
                     }}
                     controls={
                       <div className="flex min-w-0 flex-wrap items-center gap-1">
@@ -584,6 +587,7 @@ export function App() {
           onSelectProject={selectProject}
           onSelectSession={selectSession}
         />
+        <NotificationCenter open={notificationsOpen} onOpenChange={setNotificationsOpen} />
         <SettingsDialog
           open={settingsOpen}
           onOpenChange={open => { setSettingsOpen(open); if (!open) setSkillRevision(n => n + 1); }}
