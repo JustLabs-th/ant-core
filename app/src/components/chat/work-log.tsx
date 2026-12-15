@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { ChevronRightIcon, CircleAlertIcon, CircleCheckIcon, CircleStopIcon, Loader2Icon, CopyIcon, CheckIcon, BotIcon } from 'lucide-react';
 import antLoading from '@/assets/ant-loading.gif';
 import { clock, formatTokens } from '@/components/chat/turn-activity';
 import { activityCounts, activitySummary, workStatusLabel } from '@/lib/activity-state';
 import { copyText } from '@/lib/clipboard';
+import { OutputPreview } from '@/components/chat/output-preview';
 import type { TokenBreakdown } from '@/lib/codex';
 
 /** What kind of thing a step did, for the one-line summary ("Read 2 files, ran a command"). */
@@ -61,7 +62,7 @@ function StepMark({ status }: { status: WorkStep['status'] }) {
   return <CircleCheckIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label={label} />;
 }
 
-function StepRow({ step }: { step: WorkStep }) {
+const StepRow = memo(function StepRow({ step }: { step: WorkStep }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const body = (
@@ -90,12 +91,12 @@ function StepRow({ step }: { step: WorkStep }) {
               {copied ? 'Copied' : 'Copy'}
             </button>
           </div>
-          <pre className="max-h-60 overflow-auto p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-foreground">{step.detail}</pre>
+          <OutputPreview output={step.detail} />
         </div>
       )}
     </li>
   );
-}
+});
 
 /** Keep active and problematic groups visible by default, with an explicit user override. */
 export function WorkGroup({ steps }: { steps: WorkStep[] }) {

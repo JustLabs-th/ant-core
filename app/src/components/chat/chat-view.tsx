@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { copyText } from '@/lib/clipboard';
 import { ArrowDownIcon, CheckIcon, ChevronRightIcon, CopyIcon, FileIcon } from 'lucide-react';
 import { ChainOfThought, type ChainStep } from '@/components/chat/chain-of-thought';
@@ -17,6 +17,7 @@ import { LiveLine, WorkGroup, type Segment } from '@/components/chat/work-log';
 import type { TokenBreakdown, Decision, SlashCommand } from '@/lib/codex';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { isNearChatEnd } from '@/lib/chat-input';
+import { recentStart, earlierStart, HISTORY_BATCH, lastMatching } from '@/lib/render-performance';
 import { activityCounts, activitySummary } from '@/lib/activity-state';
 import { collectReviewFiles } from '@/lib/code-review';
 import { ErrorNotice } from '@/components/layout/error-notice';
@@ -145,6 +146,105 @@ function TurnBody({ segments, running, elapsedMs }: { segments: Segment[]; runni
   );
 }
 
+/** Stable projected messages avoid re-rendering historical Markdown on every streamed delta. */
+const MessageRow = memo(function MessageRow({message}: {message: Message}) {
+  return (
+              <div className={message.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
+                <div
+                  className={`group/message flex min-w-0 flex-col gap-1 ${message.role === 'user' ? 'max-w-[90%] items-end sm:max-w-[80%]' : 'w-full items-start'}`}
+                >
+                  <div
+                    className={`text-sm leading-relaxed ${message.role === 'user' ? 'min-w-0 max-w-full break-words rounded-2xl bg-muted px-4 py-2.5' : 'flex w-full min-w-0 flex-col gap-3 px-1'}`}
+                  >
+                    {message.role === 'assistant' && message.segments ? (
+                      <>
+                        {message.plan && <Plan plan={message.plan} />}
+                        <TurnBody segments={message.segments} running={!!message.running} elapsedMs={message.elapsedMs} />
+                        {message.running && (
+                          <LiveLine
+                            text={message.live || message.activity || 'Working'}
+                            startedMs={message.startedMs}
+                            tokens={message.tokens}
+                            detail={message.segments.flatMap(s => (s.kind === 'thinking' && s.running ? [s.text] : []))[0]}
+                          />
+                        )}
+                        {message.errors?.map((stack, index) => <StackTrace key={index} stack={stack} defaultOpen />)}
+                        {!message.running && message.outcome && (
+                          <TurnSummary outcome={message.outcome} elapsedMs={message.elapsedMs} tokens={message.tokens} />
+                        )}
+                      </>
+                    ) : (
+                    <>
+                    {/* While it works, what the agent is doing sits above the plan, so it is seen first. */}
+                    {message.role === 'assistant' && message.running && message.activity && (
+                      <ActivityLine
+                        activity={message.activity}
+                        label={message.plan?.steps.find(step => step.status === 'running')?.title}
+                        startedMs={message.startedMs}
+                        tokens={message.tokens}
+                      />
+                    )}
+                    {message.plan && <Plan plan={message.plan} />}
+                    {message.steps && message.steps.length > 0 && <ChainOfThought steps={message.steps} />}
+                    {message.errors?.map((stack, index) => (
+                      <StackTrace key={index} stack={stack} defaultOpen />
+                            {message.images && message.images.length > 0 && (
+                      <div className="mb-2 flex flex-wrap gap-1.5">
+                        {message.images.map((url, index) => (
+                          <a key={index} href={url} target="_blank" rel="noreferrer" aria-label={`Image ${index + 1}`}>
+                            <img src={url} alt="" loading="lazy" decoding="async" className="max-h-48 max-w-full rounded-lg border object-contain sm:max-w-64" />
+                          </a>
+                        ))}
+                      </div>
+                    )}
+                    {message.files.length > 0 && (
+                      <div className="mb-2 flex flex-wrap gap-1.5">
+                        {message.files.map((name, index) => (
+                          <span
+                            key={`${name}-${index}`}
+                            className="flex items-center gap-1.5 rounded-lg border bg-background px-2 py-1 text-xs"
+                          >
+                            <FileIcon className="size-3.5" aria-hidden="true" />
+                            {name}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {message.role === 'assistant' ? (
+                      !(message.running && message.plan) && <Markdown>{message.text}</Markdown>
+                    ) : (
+                      <p className="whitespace-pre-wrap">{message.text}</p>
+                    )}
+                    {message.publish && (
+                      <p
+                        className={`text-xs ${message.publish.status === 'error' ? 'text-destructive' : 'text-muted-foreground'}`}
+                      >
+                        {message.publish.message}
+                      </p>
+                    )}
+                    {message.sources && !message.running && <Sources sources={message.sources} />}
+                    {message.role === 'assistant' && !message.running && message.outcome && (
+                      <TurnSummary outcome={message.outcome} elapsedMs={message.elapsedMs} tokens={message.tokens} />
+                    )}
+                    </>
+                    )}
+                  </div>
+                  {message.confirmations?.some(request => request.state !== 'requested') && (
+                    <details className="w-full rounded-md border px-2 py-1 text-xs text-muted-foreground">
+                      <summary className="cursor-pointer">Approval history · {message.confirmations.filter(request => request.state !== 'requested').length}</summary>
+                      <div className="mt-2 flex flex-col gap-1 break-all">{message.confirmations.filter(request => request.state !== 'requested').map(request => <Confirmation key={request.id} request={request} onApprove={() => undefined} onDeny={() => undefined} />)}</div>
+                    </details>
+                  )}
+                  <div className="flex items-center gap-0.5">
+                    {message.text && !message.running && <CopyMessageButton text={message.text} />}
+                    {message.role === 'assistant' && message.runs && <ReviewButton files={collectReviewFiles(message.runs)} compact />}
+                  </div>
+                </div>
+              </div>
+            ))}
+  );
+});
+
 export function ChatView({
   title,
   subtitle,
@@ -164,14 +264,31 @@ export function ChatView({
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [atEnd, setAtEnd] = useState(true);
-  const pendingConfirmations = messages.flatMap(message =>
+  const pendingConfirmations = useMemo(() => messages.flatMap(message =>
     (message.confirmations || [])
       .filter(request => request.state === 'requested')
       .map(request => ({ messageId: message.id, request })),
-  );
+  ), [messages]);
   /** Follow new output while the reader is at the bottom; stop once they scroll up to read. */
   const following = useRef(true);
-  const lastUserId = messages.slice().reverse().find(message => message.role === 'user')?.id;
+  const lastUserId = lastMatching(messages, message => message.role === 'user')?.id;
+  const latestStart = recentStart(messages.length);
+  const [historyStart, setHistoryStart] = useState<number | null>(null);
+  const historyStartIndex = Math.min(historyStart ?? latestStart, latestStart);
+  const visibleMessages = useMemo(() => messages.slice(historyStartIndex), [messages, historyStartIndex]);
+  const restoreAnchor = useRef<{height:number;top:number} | null>(null);
+  function showEarlier() {
+    const box = scrollRef.current;
+    if (box) restoreAnchor.current = {height:box.scrollHeight,top:box.scrollTop};
+    following.current = false;
+    setHistoryStart(earlierStart(historyStartIndex));
+  }
+  function showRecent() {
+    restoreAnchor.current = null;
+    following.current = true;
+    setHistoryStart(latestStart);
+    jumpToEnd();
+  }
   const previousUserId = useRef(lastUserId);
   function jumpToEnd() {
     following.current = true;
@@ -180,11 +297,20 @@ export function ChatView({
     setAtEnd(true);
   }
   useLayoutEffect(() => {
+    if (historyStart === null && messages.length) setHistoryStart(latestStart);
+    const anchor = restoreAnchor.current;
+    const box = scrollRef.current;
+    if (anchor && box) {
+      restoreAnchor.current = null;
+      box.scrollTop = anchor.top + Math.max(0, box.scrollHeight - anchor.height);
+      setAtEnd(isNearChatEnd(box.scrollHeight, box.scrollTop, box.clientHeight));
+      return;
+    }
     // Follow the user's own new message, not new assistant messages while reading history.
     if (lastUserId !== previousUserId.current && lastUserId) following.current = true;
     previousUserId.current = lastUserId;
     if (following.current) jumpToEnd();
-  }, [messages, running, lastUserId]);
+  }, [messages, running, lastUserId, historyStart, latestStart]);
   useEffect(() => {
     const box = scrollRef.current;
     const content = contentRef.current;
@@ -237,101 +363,12 @@ export function ChatView({
             <h1 id="page-title" className="sr-only">
               {title}
             </h1>
-            {messages.map(message => (
-              <div key={message.id} className={message.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
-                <div
-                  className={`group/message flex min-w-0 flex-col gap-1 ${message.role === 'user' ? 'max-w-[90%] items-end sm:max-w-[80%]' : 'w-full items-start'}`}
-                >
-                  <div
-                    className={`text-sm leading-relaxed ${message.role === 'user' ? 'min-w-0 max-w-full break-words rounded-2xl bg-muted px-4 py-2.5' : 'flex w-full min-w-0 flex-col gap-3 px-1'}`}
-                  >
-                    {message.role === 'assistant' && message.segments ? (
-                      <>
-                        {message.plan && <Plan plan={message.plan} />}
-                        <TurnBody segments={message.segments} running={!!message.running} elapsedMs={message.elapsedMs} />
-                        {message.running && (
-                          <LiveLine
-                            text={message.live || message.activity || 'Working'}
-                            startedMs={message.startedMs}
-                            tokens={message.tokens}
-                            detail={message.segments.flatMap(s => (s.kind === 'thinking' && s.running ? [s.text] : []))[0]}
-                          />
-                        )}
-                        {message.errors?.map((stack, index) => <StackTrace key={index} stack={stack} defaultOpen />)}
-                        {!message.running && message.outcome && (
-                          <TurnSummary outcome={message.outcome} elapsedMs={message.elapsedMs} tokens={message.tokens} />
-                        )}
-                      </>
-                    ) : (
-                    <>
-                    {/* While it works, what the agent is doing sits above the plan, so it is seen first. */}
-                    {message.role === 'assistant' && message.running && message.activity && (
-                      <ActivityLine
-                        activity={message.activity}
-                        label={message.plan?.steps.find(step => step.status === 'running')?.title}
-                        startedMs={message.startedMs}
-                        tokens={message.tokens}
-                      />
-                    )}
-                    {message.plan && <Plan plan={message.plan} />}
-                    {message.steps && message.steps.length > 0 && <ChainOfThought steps={message.steps} />}
-                    {message.errors?.map((stack, index) => (
-                      <StackTrace key={index} stack={stack} defaultOpen />
-                    ))}
-                    {message.images && message.images.length > 0 && (
-                      <div className="mb-2 flex flex-wrap gap-1.5">
-                        {message.images.map((url, index) => (
-                          <a key={index} href={url} target="_blank" rel="noreferrer" aria-label={`Image ${index + 1}`}>
-                            <img src={url} alt="" className="max-h-48 max-w-full rounded-lg border object-contain sm:max-w-64" />
-                          </a>
-                        ))}
-                      </div>
-                    )}
-                    {message.files.length > 0 && (
-                      <div className="mb-2 flex flex-wrap gap-1.5">
-                        {message.files.map((name, index) => (
-                          <span
-                            key={`${name}-${index}`}
-                            className="flex items-center gap-1.5 rounded-lg border bg-background px-2 py-1 text-xs"
-                          >
-                            <FileIcon className="size-3.5" aria-hidden="true" />
-                            {name}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {message.role === 'assistant' ? (
-                      !(message.running && message.plan) && <Markdown>{message.text}</Markdown>
-                    ) : (
-                      <p className="whitespace-pre-wrap">{message.text}</p>
-                    )}
-                    {message.publish && (
-                      <p
-                        className={`text-xs ${message.publish.status === 'error' ? 'text-destructive' : 'text-muted-foreground'}`}
-                      >
-                        {message.publish.message}
-                      </p>
-                    )}
-                    {message.sources && !message.running && <Sources sources={message.sources} />}
-                    {message.role === 'assistant' && !message.running && message.outcome && (
-                      <TurnSummary outcome={message.outcome} elapsedMs={message.elapsedMs} tokens={message.tokens} />
-                    )}
-                    </>
-                    )}
-                  </div>
-                  {message.confirmations?.some(request => request.state !== 'requested') && (
-                    <details className="w-full rounded-md border px-2 py-1 text-xs text-muted-foreground">
-                      <summary className="cursor-pointer">Approval history · {message.confirmations.filter(request => request.state !== 'requested').length}</summary>
-                      <div className="mt-2 flex flex-col gap-1 break-all">{message.confirmations.filter(request => request.state !== 'requested').map(request => <Confirmation key={request.id} request={request} onApprove={() => undefined} onDeny={() => undefined} />)}</div>
-                    </details>
-                  )}
-                  <div className="flex items-center gap-0.5">
-                    {message.text && !message.running && <CopyMessageButton text={message.text} />}
-                    {message.role === 'assistant' && message.runs && <ReviewButton files={collectReviewFiles(message.runs)} compact />}
-                  </div>
-                </div>
-              </div>
-            ))}
+            {historyStartIndex > 0 && <div className="flex flex-col items-center gap-1 py-2 text-xs text-muted-foreground">
+              <span>{historyStartIndex} earlier messages not currently displayed</span>
+              <button type="button" onClick={showEarlier} className="rounded-md border px-3 py-1.5 hover:bg-muted">Load {Math.min(HISTORY_BATCH, historyStartIndex)} earlier messages</button>
+            </div>}
+            {historyStartIndex < latestStart && <button type="button" onClick={showRecent} className="self-center rounded border px-2 py-1 text-xs text-muted-foreground hover:bg-muted">Show recent messages only</button>}
+            {visibleMessages.map(message => <MessageRow key={message.id} message={message} />)}
             {loading && (
               <p role="status" className="text-xs text-muted-foreground">
                 Loading session…
