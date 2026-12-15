@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -15,6 +15,7 @@ import { draftBody, draftOf, editBody, emptyDraft, type Job, type JobDraft } fro
 import { createJob, updateJob } from '@/lib/jobs';
 import { fromSchedule, toSchedule, type When, type WhenKind } from '@/lib/schedule';
 import type { Worker } from '@/lib/workers';
+import { validateWhen, validateJobFields } from '@/lib/job-dashboard';
 
 /** What a job's schedule may be: a cron (queen runs no job more than once a minute) read in the job's time zone. */
 const KINDS: WhenKind[] = ['daily', 'weekdays', 'weekly', 'hourly', 'minutes', 'cron'];
@@ -54,27 +55,34 @@ export function JobDialog({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const lock = useRef(false);
   const set = (change: Partial<JobDraft>) => {
     setDraft(current => ({ ...current, ...change }));
     setError('');
   };
 
   const save = async () => {
+    if (lock.current) return;
+    const problem = validateJobFields(draft) || (draft.trigger === 'schedule' ? validateWhen(when) : '');
+    if (problem) { setError(problem); return; }
+    lock.current = true;
     setBusy(true);
     setError('');
-    const complete = { ...draft, schedule: toSchedule(when).cron ?? '' };
     try {
+      const complete = { ...draft, schedule: toSchedule(when).cron ?? '' };
       onSaved(
         editing ? { job: await updateJob(editing.id, editBody(complete)) } : await createJob(draftBody(complete)),
       );
     } catch (reason) {
       setError(String(reason));
+    } finally {
+      lock.current = false;
       setBusy(false);
     }
   };
 
   return (
-    <Dialog open onOpenChange={open => !open && onClose()}>
+    <Dialog open onOpenChange={open => !open && !lock.current && onClose()}>
       <DialogContent className="max-h-[90svh] max-w-2xl overflow-y-auto">
         <form
           className="flex flex-col gap-4"
@@ -109,6 +117,7 @@ export function JobDialog({
                   disabled={!!editing}
                   onChange={e => set({ workerId: e.target.value })}
                 >
+                  {editing && !workers.some(worker => worker.id === editing.worker_id) && <option value={editing.worker_id}>{editing.worker_id} (unavailable)</option>}
                   {workers.map(w => (
                     <option key={w.id} value={w.id}>
                       {w.label}
@@ -180,7 +189,7 @@ export function JobDialog({
             )}
           </div>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>
+            <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
               Cancel
             </Button>
             <Button type="submit" disabled={busy || !draft.workerId}>

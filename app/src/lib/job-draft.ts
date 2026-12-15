@@ -104,7 +104,9 @@ export function whenItRuns(job: Job): string {
 /** What the person is told when they press Run now, from the run queen answered with. */
 export function runStarted(run: JobRun): string {
   if (run.status === 'skipped') return 'Not started: the previous run has not ended yet.';
-  return 'Run started on the worker. Its result appears below when it ends.';
+  if (run.status === 'running') return 'Run started on the worker. Its result appears below when it ends.';
+  if (run.status === 'completed') return 'Run completed. Its result appears below.';
+  return `Run reported: ${run.status}. Check its history for details.`;
 }
 
 /** Whether a job's runs are still being worked on, so the list is looked at again. */
