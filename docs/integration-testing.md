@@ -35,3 +35,7 @@ Verify the output contains PASS for the named test (not SKIP). The workflow also
 ## Next coverage
 
 Extend the existing Queen fixtures and Core tests for real worker reconnect/replay, approval round trips, policy revocation, version mismatch, and desktop-to-Queen authentication with a disposable identity provider. Keep changes in feature branches and require passing checks before merge. No pipeline step publishes installers or deploys services.
+
+## R4 native contract gate
+
+The Windows Codex contract job stages the same checksum-pinned package as the installer via scripts/fetch-codex.ps1. It explicitly runs the formerly ignored policy smoke test against that binary with disposable Codex home and workspace. The test performs initialize, machine requirements, managed thread open/resume, model catalog shape and shutdown; it does not start a model turn or contact a production Queen. This is distinct from the deterministic protocol tests with fake app-server and fake Queen, and the manual real-worker/Queen fixture. A failed or missing binary is a failure, not a skipped pass.
