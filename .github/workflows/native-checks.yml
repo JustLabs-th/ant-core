@@ -24,7 +24,7 @@ jobs:
   desktop:
     name: Desktop checks (Windows)
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,13 +44,16 @@ jobs:
         working-directory: app
       - run: rustup update stable
       - run: rustup default stable
-      - name: Stage empty installer resource for development build only
+      - name: Stage checksum-pinned Windows runtime resources
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force app/src-tauri/git | Out-Null
-          Set-Content app/src-tauri/git/ci-placeholder.txt "CI only; not an installer"
+          ./scripts/fetch-mingit.ps1
+          ./scripts/fetch-codex.ps1
       - run: cargo test --locked -p ant-app
       - run: cargo build --locked -p ant-app
+      - name: Desktop window and native IPC smoke (isolated local mode)
+        shell: pwsh
+        run: ./scripts/desktop-smoke.ps1
 
   codex-contract:
     name: Real Codex app-server contract (Windows)
