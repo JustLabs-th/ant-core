@@ -24,8 +24,8 @@ pub async fn codex_pending(codex: State<'_, Codex>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn codex_respond(codex: State<'_, Codex>, id: Value, decision: String, answer: Option<String>) -> Result<(), String> {
-    codex.respond(id, &decision, answer.as_deref()).await
+pub async fn codex_respond(codex: State<'_, Codex>, connection_id: u64, id: Value, decision: String, answer: Option<String>) -> Result<(), String> {
+    codex.respond(connection_id, id, &decision, answer.as_deref()).await
 }
 
 #[tauri::command]

@@ -2,6 +2,7 @@
 //! the cards ant-drones shows, and the person's answer turned back into what Codex reads. Values in, values out.
 
 use serde_json::{Value, json};
+use crate::policy::Policy;
 
 /// A request from Codex that the window shows as a card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +68,9 @@ pub fn reply(kind: Kind, message: &Value, decision: &str, answer: Option<&str>) 
         "decline" => false,
         _ => return Err("Choose approve or deny for this Codex request.".into()),
     };
+    if decision == "acceptForSession" && kind != Kind::Approval {
+        return Err("This request can only be answered for the current turn.".into());
+    }
     let params = &message["params"];
     Ok(match kind {
         Kind::Approval => json!({"decision": decision}),
@@ -82,10 +86,49 @@ pub fn reply(kind: Kind, message: &Value, decision: &str, answer: Option<&str>) 
         }
         Kind::Permissions => {
             let granted = if accepted { params["permissions"].clone() } else { json!({}) };
-            let scope = if decision == "acceptForSession" { "session" } else { "turn" };
-            json!({"permissions": granted, "scope": scope})
+            json!({"permissions": granted, "scope": "turn"})
         }
     })
+}
+
+/// The managed runtime, not the window, decides whether a requested grant can be approved.
+pub fn managed_reply(policy: &Policy, kind: Kind, message: &Value, decision: &str, answer: Option<&str>) -> Result<Value, String> {
+    if decision != "decline" && kind != Kind::Question {
+        if policy.approval == "never" {
+            return Err("Company policy does not permit approval grants.".into());
+        }
+        if decision == "acceptForSession" && !message["params"]["remember"].as_str().is_some_and(|scope| !scope.trim().is_empty()) {
+            return Err("This request has no explicit session approval scope.".into());
+        }
+        // A managed request cannot expand filesystem roots beyond the launch policy.
+        // Without an exact native path authorization mechanism, refuse extra filesystem grants.
+        if kind == Kind::Permissions {
+            let permissions = message["params"]["permissions"].as_object().ok_or("Invalid permissions request.")?;
+            for (key, value) in permissions {
+                match key.as_str() {
+                    "network" => {
+                        if value.is_null() { continue; }
+                        let network = value.as_object().ok_or("Invalid network permission.")?;
+                        if network.keys().any(|name| name != "enabled") || !network.get("enabled").is_some_and(Value::is_boolean) {
+                            return Err("Unsupported network permission.".into());
+                        }
+                        if network.get("enabled").and_then(Value::as_bool) == Some(true) && !policy.network {
+                            return Err("Company policy forbids additional network access.".into());
+                        }
+                    }
+                    "fileSystem" => {
+                        if value.is_null() { continue; }
+                        let fs = value.as_object().ok_or("Invalid filesystem permission.")?;
+                        if fs.iter().any(|(name, paths)| !matches!(name.as_str(), "read" | "write") || !(paths.is_null() || paths.as_array().is_some_and(Vec::is_empty))) {
+                            return Err("Additional filesystem grants are unavailable under managed policy.".into());
+                        }
+                    }
+                    _ => return Err("Unsupported permission in managed session.".into()),
+                }
+            }
+        }
+    }
+    reply(kind, message, decision, answer)
 }
 
 fn questions(params: &Value) -> Vec<Value> {
@@ -156,7 +199,7 @@ mod tests {
             reply(Kind::Permissions, &message, "accept", None).unwrap(),
             json!({"permissions": permissions, "scope": "turn"})
         );
-        assert_eq!(reply(Kind::Permissions, &message, "acceptForSession", None).unwrap()["scope"], "session");
+        assert!(reply(Kind::Permissions, &message, "acceptForSession", None).is_err());
         assert_eq!(reply(Kind::Permissions, &message, "decline", None).unwrap(), json!({"permissions": {}, "scope": "turn"}));
     }
 
@@ -166,6 +209,31 @@ mod tests {
         assert_eq!(card(Kind::Approval, &message), message);
         assert_eq!(reply(Kind::Approval, &message, "acceptForSession", None).unwrap(), json!({"decision": "acceptForSession"}));
         assert!(reply(Kind::Approval, &message, "maybe", None).is_err());
+    }
+
+    fn managed_policy(network: bool, approvals: &str) -> Policy {
+        crate::policy::NativePolicy::decode(json!({
+            "version": 1, "sandbox": "workspace-write", "approvals": approvals,
+            "writable_roots": [], "network": {"enabled": network},
+            "commands": {"enabled": true, "rules": []}, "web_search": "disabled", "instructions": ""
+        })).unwrap().compile().unwrap()
+    }
+
+    #[test]
+    fn managed_grants_do_not_expand_policy_or_session_scope() {
+        let denied = managed_policy(false, "on-request");
+        let allowed = managed_policy(true, "on-request");
+        let mut request = json!({"params": {"permissions": {"network": {"enabled": true}}}});
+        assert!(managed_reply(&denied, Kind::Permissions, &request, "accept", None).is_err());
+        assert!(managed_reply(&allowed, Kind::Permissions, &request, "accept", None).is_ok());
+        assert!(managed_reply(&allowed, Kind::Permissions, &request, "acceptForSession", None).is_err());
+        request["params"]["permissions"]["fileSystem"] = json!({"write": ["/other"]});
+        assert!(managed_reply(&allowed, Kind::Permissions, &request, "accept", None).is_err());
+        assert!(managed_reply(&denied, Kind::Permissions, &request, "decline", None).is_ok());
+        let command = json!({"params": {"command": "ls"}});
+        assert!(managed_reply(&denied, Kind::Approval, &command, "acceptForSession", None).is_err());
+        assert!(managed_reply(&managed_policy(false, "never"), Kind::Approval, &command, "accept", None).is_err());
+        assert!(managed_reply(&denied, Kind::Approval, &json!({"params": {"remember":"ls"}}), "acceptForSession", None).is_ok());
     }
 
     #[test]

@@ -408,12 +408,15 @@ mod tests {
 
     #[test]
     fn cron_counts_from_the_last_run_so_missed_runs_catch_up_once() {
-        // Weekdays 09:00; last ran Monday 09:00 (+07:00), so Tuesday 09:00 is next.
-        let m = meta(Some("0 9 * * 1-5"), None, "2026-11-01T00:00:00+07:00", Some("2026-11-09T09:00:00+07:00"));
+        // Cron is evaluated in the host's timezone; use local wall time rather than assuming UTC+7.
+        let monday = Local.with_ymd_and_hms(2026, 11, 9, 9, 0, 0).single().unwrap();
+        let tuesday = Local.with_ymd_and_hms(2026, 11, 10, 9, 0, 0).single().unwrap();
+        let m = meta(Some("0 9 * * 1-5"), None, "2026-11-01T00:00:00+07:00", Some(&monday.to_rfc3339()));
         let due = m.due_at().unwrap();
-        assert_eq!(due.timestamp(), DateTime::parse_from_rfc3339("2026-11-10T09:00:00+07:00").unwrap().timestamp());
-        // A day later that time is in the past: due now, a single catch-up run.
-        assert!(due <= Local::now());
+        assert_eq!(due.timestamp(), tuesday.timestamp());
+        // Compare to a fixed later time, independent of the test execution date.
+        let later = Local.with_ymd_and_hms(2026, 11, 11, 9, 0, 0).single().unwrap();
+        assert!(due <= later);
     }
 
     #[test]

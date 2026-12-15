@@ -216,8 +216,9 @@ impl Sessions {
             let key = id.to_string();
             let message = s.waiting.get(&key).ok_or("Codex is not waiting on that request")?;
             let kind = message["method"].as_str().and_then(requests::Kind::of).ok_or("not a request a person answers")?;
-            let result = requests::reply(kind, message, decision, text)?;
-            let codex = s.codex.clone()?.codex;
+            let running = s.codex.clone()?;
+            let result = requests::managed_reply(&running.policy, kind, message, decision, text)?;
+            let codex = running.codex;
             s.waiting.remove(&key);
             (codex, result)
         };

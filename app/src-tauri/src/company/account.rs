@@ -120,6 +120,7 @@ pub fn sign_out(home: &Path) {
 /// Signs out here and, when the sign-in was made through ant-queen, ends it there too, so the token stops working
 /// at once. A failure to reach ant-queen does not stop signing out here.
 pub async fn sign_out_remote(home: &Path) {
+    cancel_sign_in();
     let _refresh = REFRESH.lock().await;
     let revoke = load(home).filter(|s| s.broker).and_then(|_| revoke_endpoint());
     let refresh = token::store().load();
@@ -221,7 +222,17 @@ pub async fn finish_sign_in(home: &Path) -> Result<Value, String> {
             Err((code, said)) => return Err(format!("the company sign-in refused ({code}): {said}")),
         }
     };
-    *lock(&PENDING) = None;
+    let refresh_guard = REFRESH.lock().await;
+    {
+        let mut pending = lock(&PENDING);
+        if pending.as_ref().is_none_or(|p| p.device_code != device_code) {
+            return Err("the sign-in was cancelled".to_owned());
+        }
+        *pending = None;
+    }
+    if !tokens.get("refresh_token").and_then(Value::as_str).is_some_and(|token| !token.trim().is_empty()) {
+        return Err("The company sign-in returned no refresh token. Sign in again.".into());
+    }
     keep_tokens(&tokens)?;
     // The access token carries the groups mapper; the ID token the person's details. Both came straight from the
     // identity provider over TLS, so they are read, not verified; ant-queen verifies what it is sent.
@@ -244,7 +255,11 @@ pub async fn finish_sign_in(home: &Path) -> Result<Value, String> {
         signed_in_at: chrono::Utc::now().to_rfc3339(),
         broker,
     };
-    save(home, &saved)?;
+    if let Err(error) = save(home, &saved) {
+        sign_out(home);
+        return Err(error);
+    }
+    drop(refresh_guard);
     catalog::forget_recent_list().await;
     with_models_error(home, refresh_models(home).await)
 }
