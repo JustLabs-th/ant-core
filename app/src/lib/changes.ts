@@ -19,24 +19,25 @@ const none: Changes = { added: 0, removed: 0, files: 0, names: [], created: [] }
  * stops (that is when the work has just been saved).
  */
 export function useChanges(threadId: string | null, running: boolean): Changes {
-  const [changes, setChanges] = useState<Changes>(none);
-  const wasRunning = useRef(false);
+  const [snapshot, setSnapshot] = useState<{ threadId: string; changes: Changes } | null>(null);
+  const previous = useRef<{ threadId: string; running: boolean } | null>(null);
 
   useEffect(() => {
     if (!threadId || !isTauri()) {
-      setChanges(none);
+      setSnapshot(null);
+      previous.current = null;
       return;
     }
     let cancelled = false;
     const read = () =>
       invoke<Changes>('git_changes', { threadId })
-        .then(next => !cancelled && setChanges({ ...none, ...next, names: next.names ?? [], created: next.created ?? [] }))
+        .then(next => !cancelled && setSnapshot({ threadId, changes: { ...none, ...next, names: next.names ?? [], created: next.created ?? [] } }))
         .catch(() => undefined);
     void read();
     const timer = running ? window.setInterval(read, 4000) : undefined;
     // The work is saved to the Git server just after a request finishes; look again shortly after.
-    const settle = wasRunning.current && !running ? window.setTimeout(read, 6000) : undefined;
-    wasRunning.current = running;
+    const settle = previous.current?.threadId === threadId && previous.current.running && !running ? window.setTimeout(read, 6000) : undefined;
+    previous.current = { threadId, running };
     return () => {
       cancelled = true;
       if (timer) window.clearInterval(timer);
@@ -44,5 +45,5 @@ export function useChanges(threadId: string | null, running: boolean): Changes {
     };
   }, [threadId, running]);
 
-  return changes;
+  return snapshot?.threadId === threadId ? snapshot.changes : none;
 }

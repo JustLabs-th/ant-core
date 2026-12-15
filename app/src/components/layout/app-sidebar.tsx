@@ -44,6 +44,7 @@ export type Page = 'home' | 'connectors' | 'schedules' | 'jobs';
 export interface Session {
   id: string;
   title: string;
+  updatedAt?: number;
   /** `running`: the agent is working; `approval`: it waits for the user to approve something. */
   status?: 'running' | 'approval';
 }
@@ -359,7 +360,7 @@ export function AppSidebar({
         </SidebarGroup>
         <SidebarGroup className="pt-0 group-data-[collapsible=icon]:hidden">
           <div className="flex items-center justify-between gap-2 px-2 py-1">
-            <p className="text-[11px] font-semibold tracking-wide text-sidebar-foreground/60 uppercase">Projects</p>
+            <p className="text-[11px] font-semibold tracking-wide text-sidebar-foreground/60 uppercase">Recent projects</p>
             <button type="button" aria-label="Add project" title="Add project" onClick={action(onNewProject)} className="rounded p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-2">
               <FolderPlus className="size-4" aria-hidden="true" />
             </button>

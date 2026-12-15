@@ -4,6 +4,8 @@ import type { SandboxRunData } from '@/components/chat/sandbox-run';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { formatTokens } from '@/components/chat/turn-activity';
 import { runCounts } from '@/lib/activity-state';
+import { WorkspaceFiles } from '@/components/panels/workspace-files';
+import { changedFileRows } from '@/lib/workspace';
 import { useChanges } from '@/lib/changes';
 import { codex, useCodex, type ThreadUsage } from '@/lib/codex';
 import { EditTextDialog } from '@/components/dialogs/edit-text-dialog';
@@ -258,6 +260,7 @@ export function SessionOverview({
           <span className="text-green-600 dark:text-green-400">+{added}</span>{' '}
           <span className="text-destructive">−{removed}</span>
         </span>
+        <WorkspaceFiles key={threadId ?? project?.id ?? 'none'} files={changedFileRows(folder.names, folder.created, files.map(file => file.path))} />
       </Section>
 
 

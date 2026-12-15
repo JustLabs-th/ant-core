@@ -1,3 +1,5 @@
+import { samePath } from '@/lib/workspace';
+export { samePath } from '@/lib/workspace';
 import { MAX_ATTACHMENT_BYTES } from '@/lib/chat-input';
 import { useSyncExternalStore } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
@@ -149,13 +151,6 @@ interface Snapshot {
   usage: Record<string, ThreadUsage>;
 }
 
-export function samePath(left: string, right: string) {
-  const normalize = (path: string) => {
-    const value = path.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '');
-    return /^[a-z]:/i.test(value) ? value.toLowerCase() : value;
-  };
-  return normalize(left) === normalize(right);
-}
 
 const isActive = (status: string) => status === 'inProgress';
 const failed = (status?: string) => ['failed', 'declined', 'interrupted'].includes(status || '');
