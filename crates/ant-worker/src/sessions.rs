@@ -572,6 +572,29 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "report-only worker protocol benchmark, run explicitly"]
+    async fn benchmark_worker_protocol() {
+        let sessions = sessions();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.attach(tx, &[]);
+        let opened = std::time::Instant::now();
+        sessions.handle(open_frame("ses_bench")).await;
+        let reply = next(&mut rx).await;
+        assert_eq!(reply.body["result"]["engine"], "codex");
+        let open_ms = opened.elapsed().as_secs_f64() * 1000.0;
+        let mut rpc = Vec::new();
+        for n in 1..=210 {
+            let started = std::time::Instant::now();
+            sessions.handle(request("ses_bench", n, "bench", "model/list")).await;
+            let reply = next(&mut rx).await;
+            assert_eq!(reply.body["result"], json!({"data":[]}));
+            if n > 10 { rpc.push(started.elapsed().as_secs_f64() * 1000.0); }
+        }
+        sessions.close("ses_bench").await;
+        println!("ANT_BENCHMARK {}", json!({"kind":"worker_in_process_fixture","unit":"ms","open_ms":open_ms,"model_list_samples":rpc,"network":false}));
+    }
+
+    #[tokio::test]
     async fn replayed_turn_start_does_not_execute_again_after_reconnect() {
         let sessions = sessions();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

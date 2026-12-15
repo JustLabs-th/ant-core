@@ -25,7 +25,7 @@ New-Item -ItemType Directory -Path $temp | Out-Null
 $desktop = $null
 $vite = $null
 $enginePids = @()
-$names = @("ANT_HOME","ANT_CODEX_HOME","ANT_CODEX_BIN","ANT_COMPANY_GATEWAY","WEBVIEW2_USER_DATA_FOLDER","WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS","ANT_SMOKE_CDP_PORT","ANT_SMOKE_WORKSPACE")
+$names = @("ANT_HOME","ANT_CODEX_HOME","ANT_CODEX_BIN","ANT_COMPANY_GATEWAY","WEBVIEW2_USER_DATA_FOLDER","WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS","ANT_SMOKE_CDP_PORT","ANT_SMOKE_WORKSPACE","ANT_SMOKE_STARTED_AT")
 $previous = @{}
 foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, "Process") }
 try {
@@ -56,12 +56,25 @@ try {
         } catch { Start-Sleep -Milliseconds 500 }
     }
     if (-not $ready) { throw "Local Vite server did not start" }
+    $env:ANT_SMOKE_STARTED_AT = [string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $desktop = Start-Process -FilePath $appExe -WorkingDirectory $temp -RedirectStandardOutput (Join-Path $temp "desktop.log") -RedirectStandardError (Join-Path $temp "desktop-error.log") -PassThru
     & $node (Join-Path $PSScriptRoot "desktop-smoke.mjs")
     if ($LASTEXITCODE -ne 0) { throw "Desktop IPC smoke failed" }
     $enginePids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($desktop.Id)" | Where-Object { $_.Name -eq "codex.exe" -and $_.ExecutablePath -eq $codex } | Select-Object -ExpandProperty ProcessId)
     if ($enginePids.Count -lt 1) { throw "No live Codex child process after reconnect" }
     $desktop.Refresh()
+    if ($env:ANT_DESKTOP_BENCHMARK_OUTPUT) {
+        $report = Get-Content -LiteralPath $env:ANT_DESKTOP_BENCHMARK_OUTPUT -Raw | ConvertFrom-Json -AsHashtable
+        $engine = @(Get-Process -Id $enginePids)
+        $report["process_snapshot"] = @{
+            app_working_set_bytes = $desktop.WorkingSet64
+            app_cpu_seconds_since_start = $desktop.TotalProcessorTime.TotalSeconds
+            direct_codex_working_set_bytes = ($engine | Measure-Object WorkingSet64 -Sum).Sum
+            direct_codex_cpu_seconds_since_start = (($engine | ForEach-Object { $_.TotalProcessorTime.TotalSeconds }) | Measure-Object -Sum).Sum
+            direct_codex_processes = $engine.Count
+        }
+        $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $env:ANT_DESKTOP_BENCHMARK_OUTPUT -Encoding utf8
+    }
     if (-not $desktop.CloseMainWindow()) { throw "Could not close the desktop window gracefully" }
     if (-not $desktop.WaitForExit(15000)) { throw "Desktop did not exit after window close" }
     if ($desktop.ExitCode -ne 0) { throw "Desktop exited with code $($desktop.ExitCode)" }

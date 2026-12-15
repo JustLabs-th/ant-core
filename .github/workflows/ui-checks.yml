@@ -23,3 +23,12 @@ jobs:
       - run: pnpm check
       - run: pnpm test
       - run: pnpm build
+      - name: Measure synthetic client projection workload
+        run: node tests/benchmark.mjs
+        env:
+          ANT_BENCHMARK_OUTPUT: ${{ runner.temp }}/client-benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-benchmark
+          path: ${{ runner.temp }}/client-benchmark.json
+          if-no-files-found: error

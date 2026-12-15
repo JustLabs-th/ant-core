@@ -20,6 +20,18 @@ jobs:
       - run: cargo test --locked -p ant-codex -p ant-link -p ant-worker
       - run: cargo clippy --locked -p ant-codex -p ant-link -p ant-worker --all-targets
       - run: cargo build --locked -p ant-worker
+      - name: Measure worker fixture RPC overhead
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p ant-worker benchmark_worker_protocol -- --ignored --nocapture | tee "$RUNNER_TEMP/worker-benchmark.log"
+          grep '^ANT_BENCHMARK ' "$RUNNER_TEMP/worker-benchmark.log" | sed 's/^ANT_BENCHMARK //' > "$RUNNER_TEMP/worker-benchmark.json"
+          test -s "$RUNNER_TEMP/worker-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker-benchmark
+          path: ${{ runner.temp }}/worker-benchmark.json
+          if-no-files-found: error
 
   desktop:
     name: Desktop checks (Windows)
@@ -54,6 +66,13 @@ jobs:
       - name: Desktop window and native IPC smoke (isolated local mode)
         shell: pwsh
         run: ./scripts/desktop-smoke.ps1
+        env:
+          ANT_DESKTOP_BENCHMARK_OUTPUT: ${{ runner.temp }}/desktop-benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-benchmark
+          path: ${{ runner.temp }}/desktop-benchmark.json
+          if-no-files-found: error
 
   codex-contract:
     name: Real Codex app-server contract (Windows)
@@ -76,3 +95,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Codex binary failed to start" }
           cargo test --locked -p ant-codex policy::tests::a_v1_policy_opens_a_real_codex_thread -- --ignored --exact --nocapture
           if ($LASTEXITCODE -ne 0) { throw "Native Codex contract failed" }
+      - name: Measure real Codex startup and native RPC
+        shell: pwsh
+        run: |
+          $env:ANT_CODEX_SMOKE_BIN = (Resolve-Path app/src-tauri/codex/bin/codex.exe).Path
+          $lines = cargo test --locked -p ant-codex benchmark_real_codex_rpc -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "Codex benchmark failed" }
+          $lines | Write-Host
+          $report = @($lines | Where-Object { $_ -like 'ANT_BENCHMARK *' })
+          if ($report.Count -ne 1) { throw "Expected one native benchmark report" }
+          $report[0].Substring(14) | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP "codex-benchmark.json")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-benchmark
+          path: ${{ runner.temp }}/codex-benchmark.json
+          if-no-files-found: error

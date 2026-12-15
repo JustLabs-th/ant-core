@@ -295,6 +295,39 @@ mod tests {
         assert!(server.request("turn/start", json!({})).await.is_err());
     }
 
+    // Measurements only: no inference requests or timing-dependent pass thresholds.
+    #[tokio::test]
+    #[ignore = "requires the pinned Codex binary; run explicitly for performance measurements"]
+    async fn benchmark_real_codex_rpc() {
+        let home = tempfile::tempdir().unwrap();
+        let binary = std::env::var_os("ANT_CODEX_SMOKE_BIN").expect("set ANT_CODEX_SMOKE_BIN to the staged Codex executable");
+        let mut startup = Vec::new();
+        let mut rpc = Vec::new();
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let (server, _events, _) = AppServer::start(Launch {
+                binary: binary.clone().into(),
+                home: home.path().to_owned(),
+                config: vec![("features.daemon_auto_start".into(), json!(false))],
+                env: vec![],
+                folder: Some(home.path().to_owned()),
+                client: "ant-perf",
+                version: env!("CARGO_PKG_VERSION"),
+            }).await.unwrap();
+            startup.push(start.elapsed().as_secs_f64() * 1000.0);
+            let warm = server.request("model/list", json!({"limit":1})).await.unwrap();
+            assert!(warm["data"].is_array());
+            for _ in 0..50 {
+                let start = std::time::Instant::now();
+                let reply = server.request("model/list", json!({"limit":1})).await.unwrap();
+                rpc.push(start.elapsed().as_secs_f64() * 1000.0);
+                assert!(reply["data"].is_array());
+            }
+            server.stop().await;
+        }
+        println!("ANT_BENCHMARK {}", json!({"kind":"real_codex_rpc","unit":"ms","startup_samples":startup,"model_list_samples":rpc,"model_turns":0}));
+    }
+
     #[tokio::test]
     async fn answers_reach_their_request_and_the_rest_arrives_unasked() {
         let (client_side, codex_in) = tokio::io::duplex(4096);
