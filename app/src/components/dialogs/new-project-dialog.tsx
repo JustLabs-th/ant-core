@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
+import { samePath } from '@/lib/workspace';
 
 export interface Project {
   id: string;
@@ -25,12 +26,14 @@ interface NewProjectDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreate: (project: Project) => void;
+  existingProjects?: Project[];
 }
 
-export function NewProjectDialog({ open: isOpen, onOpenChange, onCreate }: NewProjectDialogProps) {
+export function NewProjectDialog({ open: isOpen, onOpenChange, onCreate, existingProjects = [] }: NewProjectDialogProps) {
   const [name, setName] = useState('');
   const [prompt, setPrompt] = useState('');
   const [folder, setFolder] = useState('');
+  const duplicate = folder.trim() ? existingProjects.find(project => samePath(project.path, folder.trim())) : undefined;
 
   function reset() {
     setName('');
@@ -51,7 +54,7 @@ export function NewProjectDialog({ open: isOpen, onOpenChange, onCreate }: NewPr
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmed = name.trim();
-    if (!trimmed) return;
+    if (!trimmed || !folder.trim() || duplicate) return;
     onCreate({
       id: crypto.randomUUID(),
       name: trimmed,
@@ -123,11 +126,12 @@ export function NewProjectDialog({ open: isOpen, onOpenChange, onCreate }: NewPr
             </div>
           </div>
 
+          {duplicate && <p role="alert" className="px-4 text-sm text-destructive">This folder is already registered as {duplicate.name}.</p>}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={!name.trim() || !folder.trim()}>
+            <Button type="submit" disabled={!name.trim() || !folder.trim() || !!duplicate}>
               Create project
             </Button>
           </DialogFooter>

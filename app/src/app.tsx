@@ -31,6 +31,7 @@ import { useModelChoice } from '@/hooks/use-model-choice';
 import { usePageHistory } from '@/hooks/use-page-history';
 import { usePanels } from '@/hooks/use-panels';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { promoteRecentProject } from '@/lib/workspace';
 import { useProjects } from '@/hooks/use-projects';
 import { useSearchShortcut } from '@/hooks/use-search-shortcut';
 import { checkForUpdate, installUpdate, useUpdate } from '@/lib/updates';
@@ -172,6 +173,7 @@ export function App() {
       .map(thread => ({
         id: thread.id,
         title: thread.name || thread.preview || 'New session',
+        updatedAt: thread.updatedAt || 0,
         // What the sidebar marks: waiting for an approval, or working.
         status: (snapshot.messages[thread.id] ?? []).some(m => m.confirmations?.some(c => c.state === 'requested'))
           ? ('approval' as const)
@@ -207,7 +209,10 @@ export function App() {
     resetChatView();
     const worker = workerOf(project);
     setActiveWorker(worker);
-    if (!worker) setActiveProjectId(project.id);
+    if (!worker) {
+      setActiveProjectId(project.id);
+      setProjects(current => promoteRecentProject(current, project.id));
+    }
   }
   function selectProject(project: Project) {
     openPlace(project);
@@ -526,6 +531,7 @@ export function App() {
           open={searchOpen}
           onOpenChange={setSearchOpen}
           projects={projects}
+          workers={workers.map(worker => ({ place: placeOf(worker), online: worker.online }))}
           sessions={sessions}
           onSelectProject={selectProject}
           onSelectSession={selectSession}
@@ -544,7 +550,7 @@ export function App() {
             setSettingsOpen(false);
           }}
         />
-        <NewProjectDialog open={newProjectOpen} onOpenChange={setNewProjectOpen} onCreate={createProject} />
+        <NewProjectDialog open={newProjectOpen} onOpenChange={setNewProjectOpen} onCreate={createProject} existingProjects={projects} />
         <ConfirmDeleteDialog target={pendingDelete} onCancel={() => setPendingDelete(null)} onConfirm={confirmDelete} />
       </SidebarProvider>
     </TooltipProvider>
