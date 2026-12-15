@@ -16,7 +16,6 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::company;
 
 use crate::codex_gateway::{CompanyGateway, LOCAL_KEY};
-use ant_codex::provider::PROVIDER;
 use ant_codex::policy::Policy;
 use crate::{home, skills};
 
@@ -220,38 +219,52 @@ impl Codex {
 
     /// The person's answer to a request: `decision` is `accept`, `acceptForSession` or `decline`, and `answer` the
     /// text given to a question.
-    pub async fn respond(&self, id: Value, decision: &str, answer: Option<&str>) -> Result<(), String> {
+    pub async fn respond(&self, connection_id: u64, id: Value, decision: &str, answer: Option<&str>) -> Result<(), String> {
         let connection = self.active().await?;
+        if connection.id != connection_id {
+            return Err("Approval belongs to a previous Codex connection.".into());
+        }
+        // A valid decision consumes the pending request atomically before the async write.
+        // A failed write is not safe to retry blindly.
+        if decision != "decline" {
+            if let Some(running) = connection.policy.as_ref() {
+                let latest = company::refresh_catalog(&home::ant_home()?).await.and_then(|(_, config)| config.policy());
+                match thread_gate(running, latest) {
+                    ThreadGate::Open => {}
+                    ThreadGate::Refuse(why) => return Err(why),
+                    ThreadGate::Restart => { connection.server.stop().await; return Err(POLICY_CHANGED.into()); }
+                }
+            }
+        }
         let key = id.to_string();
-        let message = connection
-            .approvals
-            .lock()
-            .unwrap()
-            .get(&key)
-            .cloned()
-            .ok_or("Codex no longer has that request.")?;
-        let kind = message["method"]
-            .as_str()
-            .and_then(requests::Kind::of)
-            .ok_or("Codex no longer has that request.")?;
-        let result = requests::reply(kind, &message, decision, answer)?;
+        let result = {
+            let mut approvals = connection.approvals.lock().unwrap();
+            let message = approvals.get(&key).ok_or("Codex no longer has that request.")?;
+            let kind = message["method"].as_str().and_then(requests::Kind::of).ok_or("Codex no longer has that request.")?;
+            let result = match connection.policy.as_ref() {
+                Some(policy) => requests::managed_reply(policy, kind, message, decision, answer)?,
+                None => requests::reply(kind, message, decision, answer)?,
+            };
+            approvals.remove(&key);
+            result
+        };
         connection.server.write(&json!({"id": id, "result": result})).await?;
-        connection.approvals.lock().unwrap().remove(&key);
         Ok(())
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         if company_sso() {
+            ant_codex::policy::check_desktop_method(method)?;
+            if company::current(&home::ant_home()?).is_none() {
+                return Err("Sign in with your company account to use Codex.".into());
+            }
             match method {
                 "account/read" => return Ok(json!({"account": {"type": "company"}})),
                 "model/list" => {
+                    let connection = self.active().await?;
                     let (models, default) = company::models();
-                    let data: Vec<_> = models.iter().map(|model| json!({
-                        "id": model, "model": model, "displayName": model, "provider": PROVIDER,
-                        "isDefault": default.as_deref() == Some(model.as_str()),
-                        "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [],
-                    })).collect();
-                    return Ok(json!({"data": data, "nextCursor": null}));
+                    let page = connection.server.request(method, params).await?;
+                    return ant_codex::catalog::managed_model_page(page, Some(&models), default.as_deref());
                 }
                 _ => {}
             }
@@ -260,8 +273,8 @@ impl Codex {
             return Err("Rewind is unavailable in Codex sessions.".into());
         }
         let connection = self.active().await?;
-        if let Some(running) = connection.policy.as_ref().filter(|_| ant_codex::policy::opens_thread(method)) {
-            // Codex keeps the policy it was started with, so a thread opens only while Queen still says the same.
+        if let Some(running) = connection.policy.as_ref().filter(|_| ant_codex::policy::needs_policy_refresh(method)) {
+            // Check the current policy before starting new execution under a cached engine.
             let latest = company::refresh_catalog(&home::ant_home()?).await.and_then(|(_, config)| config.policy());
             match thread_gate(running, latest) {
                 ThreadGate::Open => {}

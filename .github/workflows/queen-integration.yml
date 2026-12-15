@@ -1,0 +1,77 @@
+name: Queen integration (manual)
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  queen-integration:
+    name: Queen + real worker integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: gateway
+          POSTGRES_PASSWORD: gateway
+          POSTGRES_DB: gateway_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U gateway -d gateway_test"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://gateway:gateway@localhost:5432/gateway_test?sslmode=disable
+      QUEEN_REF: c827f5d990a0f87053be9ebb13106cff8217ade1
+    steps:
+      - name: Require cross-repository read credential
+        env:
+          QUEEN_READ_TOKEN: ${{ secrets.QUEEN_READ_TOKEN }}
+        shell: bash
+        run: |
+          if [[ -z "$QUEEN_READ_TOKEN" ]]; then
+            echo "::error::Configure QUEEN_READ_TOKEN (read-only contents access to ant-queen). Integration is not verified."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: JustLabs-th/ant-queen
+          ref: ${{ env.QUEEN_REF }}
+          token: ${{ secrets.QUEEN_READ_TOKEN }}
+          path: queen
+          persist-credentials: false
+      - name: Record exact source revisions
+        run: |
+          git -C core rev-parse HEAD
+          git -C queen rev-parse HEAD
+          test "$(git -C queen rev-parse HEAD)" = "$QUEEN_REF"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: queen/go.mod
+          cache-dependency-path: queen/go.sum
+      - run: rustup update stable && rustup default stable
+      - run: cargo build --locked -p ant-worker
+        working-directory: core
+      - name: Exercise real worker against Queen's disposable test fixture
+        working-directory: queen
+        shell: bash
+        env:
+          ANT_WORKER_BIN: ${{ github.workspace }}/core/target/debug/ant-worker
+        run: |
+          set -euo pipefail
+          test -x "$ANT_WORKER_BIN"
+          test -n "$TEST_DATABASE_URL"
+          go test -race -count=1 -timeout=5m -json ./tests/integration -run '^TestTheRealWorkerEnrollsConnectsAndAnswers$' | tee "$RUNNER_TEMP/queen-worker-test.jsonl"
+          jq -es 'any(.[]; .Test == "TestTheRealWorkerEnrollsConnectsAndAnswers" and .Action == "pass")' "$RUNNER_TEMP/queen-worker-test.jsonl"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: queen-worker-test
+          path: ${{ runner.temp }}/queen-worker-test.jsonl
+          if-no-files-found: ignore

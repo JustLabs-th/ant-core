@@ -3,6 +3,7 @@ import type { Project } from '@/components/dialogs/new-project-dialog';
 import { codex, type useCodex } from '@/lib/codex';
 
 const PROJECTS_KEY = 'ant.projects.v1';
+const ACTIVE_PROJECT_KEY = 'ant.projects.active.v1';
 
 function readProjects(): Project[] {
   try {
@@ -30,7 +31,21 @@ type Engine = Pick<ReturnType<typeof useCodex>, 'status' | 'info'>;
  */
 export function useProjects(engine: Engine) {
   const [projects, setProjects] = useState<Project[]>(readProjects);
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(() => readProjects()[0]?.id || null);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
+    const available = readProjects();
+    try {
+      const saved = localStorage.getItem(ACTIVE_PROJECT_KEY);
+      if (available.some(project => project.id === saved)) return saved;
+    } catch { /* fall back to first project */ }
+    return available[0]?.id || null;
+  });
+
+  useEffect(() => {
+    try {
+      if (activeProjectId) localStorage.setItem(ACTIVE_PROJECT_KEY, activeProjectId);
+      else localStorage.removeItem(ACTIVE_PROJECT_KEY);
+    } catch { /* keep in memory */ }
+  }, [activeProjectId]);
 
   useEffect(() => {
     try {

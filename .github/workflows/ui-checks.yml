@@ -1,0 +1,36 @@
+name: UI checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable && corepack prepare pnpm@11.25.0 --activate
+      - run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org/
+      - name: Verify static release consistency
+        run: node ../scripts/release-preflight.mjs
+      - run: pnpm check
+      - run: pnpm test
+      - run: pnpm build
+      - name: Measure synthetic client projection workload
+        run: node tests/benchmark.mjs
+        env:
+          ANT_BENCHMARK_OUTPUT: ${{ runner.temp }}/client-benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-benchmark
+          path: ${{ runner.temp }}/client-benchmark.json
+          if-no-files-found: error

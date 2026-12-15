@@ -1,63 +1,57 @@
 import { useEffect, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { RefreshCw, Copy } from 'lucide-react';
 import { stillRunning, type JobRun } from '@/lib/job-draft';
 import { jobRuns } from '@/lib/jobs';
+import { durationLabel, runTone, sortRuns, type RunFilter, matchesRun } from '@/lib/job-dashboard';
+import { copyText } from '@/lib/clipboard';
 
-/** A job's latest runs with what the agent answered; looked at again every 3 seconds while one is running. */
-export function JobRuns({ jobId, version }: { jobId: string; version: number }) {
-  const [runs, setRuns] = useState<JobRun[] | null>(null);
+export function JobRuns({ jobId, version, canRunAgain, onRunAgain }: { jobId: string; version: number; canRunAgain?: boolean; onRunAgain?: () => void }) {
+  const [snapshot, setSnapshot] = useState<{ id: string; runs: JobRun[] } | null>(null);
   const [error, setError] = useState('');
-
-  // Read when the job changes or a run starts (`version`), then again while one is going.
+  const [revision, setRevision] = useState(0);
+  const [filter, setFilter] = useState<RunFilter>('all');
+  const [copied, setCopied] = useState('');
+  const [loading, setLoading] = useState(false);
+  const runs = snapshot?.id === jobId ? snapshot.runs : null;
   useEffect(() => {
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const look = async () => {
+      setLoading(true);
       try {
         const list = await jobRuns(jobId);
         if (!live) return;
-        setRuns(list);
+        setSnapshot({ id: jobId, runs: list });
         setError('');
-        if (stillRunning(list)) timer = setTimeout(() => void look(), 3000);
+        timer = setTimeout(() => void look(), stillRunning(list) ? 3000 : 15000);
       } catch (reason) {
-        if (live) setError(String(reason));
+        if (live) { setError(String(reason)); timer = setTimeout(() => void look(), 15000); }
+      } finally {
+        if (live) setLoading(false);
       }
     };
-    setRuns(null);
     void look();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [jobId, version]);
-
-  if (error) {
-    return (
-      <p role="alert" className="text-sm text-destructive">
-        {error}
-      </p>
-    );
-  }
-  if (!runs) return <p className="text-sm text-muted-foreground">Loading the runs…</p>;
-  if (runs.length === 0) return <p className="text-sm text-muted-foreground">No runs yet. Press Run now to try it.</p>;
-  return (
-    <ol className="space-y-2">
-      {runs.map(run => (
-        <li key={run.id} className="rounded-lg border p-3 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge
-              variant={run.status === 'completed' ? 'secondary' : run.status === 'running' ? 'outline' : 'destructive'}
-            >
-              {run.status}
-            </Badge>
-            <span className="text-muted-foreground">
-              {new Date(run.started_at).toLocaleString()} · {run.trigger}
-            </span>
-          </div>
-          {run.error && <p className="mt-2 text-destructive">{run.error}</p>}
-          {run.answer && <p className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap">{run.answer}</p>}
-        </li>
-      ))}
-    </ol>
-  );
+    return () => { live = false; clearTimeout(timer); };
+  }, [jobId, version, revision]);
+  const visible = sortRuns(runs ?? []).filter(run => matchesRun(run.status, filter));
+  return <div className="space-y-2">
+    <div className="flex flex-wrap items-center gap-2">
+      <select aria-label="Run status filter" className="rounded border bg-background px-2 py-1 text-xs" value={filter} onChange={event => setFilter(event.target.value as RunFilter)}>{(['all','running','completed','attention'] as const).map(value => <option key={value} value={value}>{value}</option>)}</select>
+      <Button size="sm" variant="outline" disabled={loading} onClick={() => setRevision(n => n + 1)}><RefreshCw aria-hidden="true" />Refresh</Button>
+      {loading && <span className="text-xs text-muted-foreground">Checking…</span>}
+    </div>
+    {error && <p role="alert" className="break-words text-xs text-destructive">{error}{runs ? ' · Last known results below.' : ''}</p>}
+    {!runs && !error && <p className="text-sm text-muted-foreground">Loading runs…</p>}
+    {runs && !visible.length && <p className="text-sm text-muted-foreground">{runs.length ? 'No matching runs.' : 'No runs yet.'}</p>}
+    <ol className="space-y-2">{visible.map(run => <li key={run.id} className="rounded-lg border p-3 text-xs">
+      <div className="flex flex-wrap items-center gap-2"><Badge variant={runTone(run.status)}>{run.status.replaceAll('_',' ')}</Badge><span className="text-muted-foreground">{new Date(run.started_at).toLocaleString()} · {run.trigger}</span></div>
+      <p className="mt-1 text-muted-foreground">Duration: {durationLabel(run.started_at, run.ended_at)} · ID: {run.id}</p>
+      {run.error && <p className="mt-2 whitespace-pre-wrap break-words text-destructive">{run.error}</p>}
+      {run.answer && <details className="mt-2" open={run.status === 'running' || undefined}><summary className="cursor-pointer">Agent result</summary><pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words font-sans">{run.answer}</pre><Button size="sm" variant="ghost" onClick={async () => setCopied(await copyText(run.answer) ? run.id : '')}><Copy aria-hidden="true" />{copied === run.id ? 'Copied' : 'Copy result'}</Button></details>}
+      {matchesRun(run.status,'attention') && canRunAgain && onRunAgain && <Button size="sm" variant="outline" className="mt-2" onClick={onRunAgain}>Run again</Button>}
+    </li>)}</ol>
+    <p className="text-[10px] text-muted-foreground">Pause prevents future triggers; it does not cancel an active run. Run again uses the current job configuration.</p>
+  </div>;
 }

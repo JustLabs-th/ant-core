@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ChevronRightIcon } from 'lucide-react';
+import { ChevronRightIcon, CircleCheckIcon, CircleAlertIcon, CircleStopIcon } from 'lucide-react';
 import antLoading from '@/assets/ant-loading.gif';
 import type { TokenBreakdown } from '@/lib/codex';
 
@@ -108,11 +108,11 @@ export function ActivityLine({
 export function TurnSummary({ outcome, elapsedMs, tokens }: { outcome: 'completed' | 'failed' | 'interrupted'; elapsedMs?: number; tokens?: TokenBreakdown }) {
   const time = elapsedMs !== undefined ? words(elapsedMs) : '';
   const used = tokens && tokens.total > 0 ? tokens : undefined;
-  if (!time && !used) return null;
   const label = { completed: 'Finished', interrupted: 'Stopped', failed: 'Stopped by an error' }[outcome];
   const parts = [
     time ? `${label} ${outcome === 'completed' ? 'in' : 'after'} ${time}` : label,
     used ? `used ${formatTokens(used.total)} tokens (in ${formatTokens(used.input)}, out ${formatTokens(used.output)})` : '',
   ].filter(Boolean);
-  return <p className={`text-xs ${outcome === 'failed' ? 'text-destructive' : 'text-muted-foreground'}`}>{parts.join(' · ')}</p>;
+  const Mark = outcome === 'completed' ? CircleCheckIcon : outcome === 'failed' ? CircleAlertIcon : CircleStopIcon;
+  return <p className={`flex items-center gap-1.5 text-xs ${outcome === 'failed' ? 'text-destructive' : 'text-muted-foreground'}`}><Mark className="size-3.5 shrink-0" aria-hidden="true" />{parts.join(' · ')}</p>;
 }

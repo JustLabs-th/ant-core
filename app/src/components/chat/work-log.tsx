@@ -1,7 +1,11 @@
-import { useEffect, useState } from 'react';
-import { ChevronRightIcon, CircleAlertIcon } from 'lucide-react';
+import { memo, useEffect, useState } from 'react';
+import { ChevronRightIcon, CircleAlertIcon, CircleCheckIcon, CircleStopIcon, Loader2Icon, CopyIcon, CheckIcon, BotIcon } from 'lucide-react';
 import antLoading from '@/assets/ant-loading.gif';
-import { clock } from '@/components/chat/turn-activity';
+import { clock, formatTokens } from '@/components/chat/turn-activity';
+import { activityCounts, activitySummary, workStatusLabel } from '@/lib/activity-state';
+import { copyText } from '@/lib/clipboard';
+import { OutputPreview } from '@/components/chat/output-preview';
+import type { TokenBreakdown } from '@/lib/codex';
 
 /** What kind of thing a step did, for the one-line summary ("Read 2 files, ran a command"). */
 export type StepKind = 'read' | 'search' | 'edit' | 'run' | 'web' | 'agent' | 'tool';
@@ -38,6 +42,7 @@ const ORDER: StepKind[] = ['read', 'search', 'edit', 'run', 'web', 'agent', 'too
 /** "Read 2 files, ran a command" — or the step itself when there is only one. */
 export function summarize(steps: WorkStep[]): string {
   const top = steps.filter(step => !step.nested);
+  if (top.length === 0) return 'Subagent work';
   if (top.length === 1) return top[0].label;
   const counts = new Map<StepKind, number>();
   for (const step of top) counts.set(step.kind, (counts.get(step.kind) ?? 0) + 1);
@@ -49,69 +54,64 @@ export function summarize(steps: WorkStep[]): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-function StepRow({ step }: { step: WorkStep }) {
+function StepMark({ status }: { status: WorkStep['status'] }) {
+  const label = workStatusLabel(status);
+  if (status === 'failed') return <CircleAlertIcon className="size-3.5 shrink-0 text-destructive" aria-label={label} />;
+  if (status === 'stopped') return <CircleStopIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label={label} />;
+  if (status === 'running') return <Loader2Icon className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-none" aria-label={label} />;
+  return <CircleCheckIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label={label} />;
+}
+
+const StepRow = memo(function StepRow({ step }: { step: WorkStep }) {
   const [open, setOpen] = useState(false);
-  const mark =
-    step.status === 'failed' ? (
-      <CircleAlertIcon className="size-3 shrink-0 text-destructive" aria-label="Failed" />
-    ) : (
-      <span className={`size-1 shrink-0 rounded-full ${step.status === 'running' ? 'bg-orange-500' : 'bg-muted-foreground/60'}`} />
-    );
+  const [copied, setCopied] = useState(false);
   const body = (
     <>
-      {mark}
-      <span className="min-w-0 truncate" title={step.label}>
-        {step.label}
-        {step.status === 'stopped' && ' (stopped)'}
-      </span>
+      <StepMark status={step.status} />
+      {step.kind === 'agent' && <BotIcon className="size-3.5 shrink-0" aria-hidden="true" />}
+      <span className="min-w-0 flex-1 truncate" title={step.label}>{step.label}</span>
+      <span className={`shrink-0 text-[10px] ${step.status === 'failed' ? 'text-destructive' : 'text-muted-foreground'}`}>{workStatusLabel(step.status)}</span>
     </>
   );
   return (
-    <li className={step.nested ? 'pl-4' : ''}>
+    <li className={step.nested ? 'ml-3 border-l pl-2' : ''}>
       {step.detail ? (
-        <button
-          type="button"
-          onClick={() => setOpen(value => !value)}
-          aria-expanded={open}
-          className="flex w-full min-w-0 items-center gap-2 py-0.5 text-left hover:text-foreground"
-        >
+        <button type="button" onClick={() => setOpen(value => !value)} aria-expanded={open}
+          className="flex w-full min-w-0 items-center gap-2 rounded px-1 py-1 text-left hover:bg-muted/50 focus-visible:outline-2">
           {body}
+          <ChevronRightIcon className={`size-3 shrink-0 transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden="true" />
         </button>
-      ) : (
-        <div className="flex min-w-0 items-center gap-2 py-0.5">{body}</div>
-      )}
+      ) : <div className="flex min-w-0 items-center gap-2 px-1 py-1">{body}</div>}
       {open && step.detail && (
-        <pre className="mt-1 mb-1.5 max-h-60 overflow-auto rounded-md bg-muted/60 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-foreground">
-          {step.detail}
-        </pre>
+        <div className="mt-1 mb-2 overflow-hidden rounded-md border bg-muted/40">
+          <div className="flex items-center justify-between border-b px-2 py-1 text-[10px]">
+            <span>{step.kind === 'agent' ? 'Agent details' : step.kind === 'run' ? 'Command output' : 'Details'}</span>
+            <button type="button" aria-label={copied ? 'Copied output' : 'Copy output'} onClick={async () => setCopied(await copyText(step.detail || ''))} className="flex items-center gap-1 rounded p-1 hover:bg-muted">
+              {copied ? <CheckIcon className="size-3" aria-hidden="true" /> : <CopyIcon className="size-3" aria-hidden="true" />}
+              {copied ? 'Copied' : 'Copy'}
+            </button>
+          </div>
+          <OutputPreview output={step.detail} />
+        </div>
       )}
     </li>
   );
-}
+});
 
-/** A run of steps between two pieces of the agent's text, folded into one line. */
+/** Keep active and problematic groups visible by default, with an explicit user override. */
 export function WorkGroup({ steps }: { steps: WorkStep[] }) {
-  const [open, setOpen] = useState(false);
-  const failed = steps.some(step => step.status === 'failed');
+  const [override, setOverride] = useState<boolean | null>(null);
+  const counts = activityCounts(steps);
+  const open = override ?? (counts.running > 0 || counts.failed > 0 || counts.stopped > 0);
   return (
-    <div className="flex min-w-0 flex-col text-sm text-muted-foreground">
-      <button
-        type="button"
-        onClick={() => setOpen(value => !value)}
-        aria-expanded={open}
-        className="flex w-fit max-w-full min-w-0 items-center gap-1 py-0.5 hover:text-foreground"
-      >
-        {failed && <CircleAlertIcon className="mr-0.5 size-3.5 shrink-0 text-destructive" aria-hidden="true" />}
-        <span className="min-w-0 truncate">{summarize(steps)}</span>
+    <div className="flex min-w-0 flex-col rounded-lg border border-border/60 px-2 py-1 text-sm text-muted-foreground">
+      <button type="button" onClick={() => setOverride(!open)} aria-expanded={open}
+        className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 py-1 text-left hover:text-foreground focus-visible:outline-2">
         <ChevronRightIcon className={`size-3.5 shrink-0 transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden="true" />
+        <span className="min-w-0 flex-1 truncate" title={summarize(steps)}>{summarize(steps)}</span>
+        <span className={`shrink-0 text-[11px] ${counts.failed ? 'text-destructive' : ''}`}>{activitySummary(counts)}</span>
       </button>
-      {open && (
-        <ul className="mt-0.5 ml-1 border-l pl-3 text-xs">
-          {steps.map(step => (
-            <StepRow key={step.id} step={step} />
-          ))}
-        </ul>
-      )}
+      {open && <ul className="ml-1 border-l pl-2 text-xs">{steps.map(step => <StepRow key={step.id} step={step} />)}</ul>}
     </div>
   );
 }
@@ -122,7 +122,7 @@ function Ant() {
 }
 
 /** The one line that says what the agent is doing right now, with the time it has been at it. */
-export function LiveLine({ text, startedMs, detail }: { text: string; startedMs?: number; detail?: string }) {
+export function LiveLine({ text, startedMs, detail, tokens }: { text: string; startedMs?: number; detail?: string; tokens?: TokenBreakdown }) {
   const [now, setNow] = useState(() => Date.now());
   const [open, setOpen] = useState(false);
   useEffect(() => {
@@ -136,6 +136,7 @@ export function LiveLine({ text, startedMs, detail }: { text: string; startedMs?
       <Ant />
       <span className="shimmer min-w-0 truncate">{text}</span>
       {startedMs !== undefined && <span className="shrink-0 tabular-nums">{clock(now - startedMs)}</span>}
+      {tokens && tokens.total > 0 && <span className="shrink-0 tabular-nums text-xs" title={`Input: ${formatTokens(tokens.input)} · Output: ${formatTokens(tokens.output)}`}>{formatTokens(tokens.total)} tokens</span>}
     </>
   );
   if (!detail) {
@@ -157,7 +158,7 @@ export function LiveLine({ text, startedMs, detail }: { text: string; startedMs?
         {line}
         <ChevronRightIcon aria-hidden="true" className={`size-4 shrink-0 transition-transform ${open ? 'rotate-90' : ''}`} />
       </button>
-      {open && <div className="ml-10 whitespace-pre-wrap text-xs leading-relaxed">{detail}</div>}
+      {open && <div className="ml-2 max-h-60 overflow-auto whitespace-pre-wrap break-words text-xs leading-relaxed"><p className="mb-1 font-medium">Reported reasoning summary</p>{detail}</div>}
     </div>
   );
 }

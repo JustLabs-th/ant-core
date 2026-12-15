@@ -1,6 +1,7 @@
 import { lazy, StrictMode, Suspense, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './app';
+import { UiErrorBoundary } from './components/layout/ui-error-boundary';
 import { CompanyGate } from './components/company-sign-in';
 import './style.css';
 
@@ -26,7 +27,7 @@ function Root() {
   }
   return (
     <CompanyGate>
-      <App />
+      <UiErrorBoundary><App /></UiErrorBoundary>
     </CompanyGate>
   );
 }

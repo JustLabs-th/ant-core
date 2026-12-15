@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog';
@@ -48,6 +48,7 @@ function PluginCatalogPanel({ cwd, query }: { cwd?: string; query: string }) {
   const [error, setError] = useState('');
   const [pending, setPending] = useState<PluginAction>();
   const [busy, setBusy] = useState(false);
+  const actionLock = useRef(false);
   const [actionError, setActionError] = useState('');
   const [notice, setNotice] = useState('');
   const [revision, setRevision] = useState(0);
@@ -71,7 +72,8 @@ function PluginCatalogPanel({ cwd, query }: { cwd?: string; query: string }) {
   }
 
   async function applyAction() {
-    if (!pending || busy) return;
+    if (!pending || actionLock.current) return;
+    actionLock.current = true;
     setBusy(true);
     setActionError('');
     setNotice('');
@@ -95,6 +97,7 @@ function PluginCatalogPanel({ cwd, query }: { cwd?: string; query: string }) {
     } catch (error) {
       setActionError(String(error));
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
   }

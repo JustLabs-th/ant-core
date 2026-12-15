@@ -82,7 +82,7 @@ const accountSection: Section = { id: 'account', label: 'Account', icon: Buildin
 
 const otherSections: Section[] = [
   { id: 'codex-features', label: 'Ant Feature', icon: Cpu, render: () => <CodexFeaturesSettings /> },
-  { id: 'skills', label: 'Skills', icon: SparklesIcon, render: ({ project }) => <SkillsSettings key={project?.path} project={project} /> },
+  { id: 'skills', label: 'Skills', icon: SparklesIcon, render: ({ project, onDraft }) => <SkillsSettings key={project?.path} project={project} onDraft={onDraft} /> },
   {
     id: 'learning',
     label: 'Learning',

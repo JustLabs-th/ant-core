@@ -1,0 +1,7 @@
+# UX v0.4.8 — Model selection and thinking effort
+
+The composer separates model and thinking effort selection. The live engine model catalog is authoritative: only advertised effort levels are offered, unknown levels are ignored, and a model without adjustable effort omits the effort override. Catalog IDs (not display names or provider aliases) are used. Local selection and each worker's selection are independent for the app lifetime; the most recent chosen effort per model is remembered in memory. Scheduled local tasks retain local settings even when viewing a remote chat. A removed model or invalid effort is rejected at send time rather than silently substituted.
+
+Context details use the selected session's engine-reported usage, including remote sessions. Unknown windows remain unknown; cached input is separated and thinking counts are shown separately, not added to total. These figures describe the last call, not a guaranteed estimate for the next prompt. No inference, provider, policy or protocol changes. Effort names are existing protocol values, not invented controls or performance guarantees.
+
+QA: switch between models with different levels, no effort support, worker catalogs, scheduled local task while viewing a worker, catalog refresh/revocation, stale and unknown context data. Unit tests cover catalog mapping, effort compatibility, send options and context arithmetic. Native and live model behavior need verification.

@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { copyText } from '@/lib/clipboard';
-import { CheckIcon, ChevronRightIcon, CopyIcon, FileIcon } from 'lucide-react';
+import { ArrowDownIcon, CheckIcon, ChevronRightIcon, CopyIcon, FileIcon } from 'lucide-react';
 import { ChainOfThought, type ChainStep } from '@/components/chat/chain-of-thought';
 import { type ConfirmationRequest } from '@/components/chat/confirmation';
 import { ConfirmationQueue } from '@/components/chat/confirmation-queue';
+import { Confirmation } from '@/components/chat/confirmation';
 import { Plan, type PlanData } from '@/components/chat/plan';
 import { Markdown } from '@/components/chat/markdown';
 import { PromptInput } from '@/components/chat/prompt-input';
@@ -15,6 +16,12 @@ import { ActivityLine, TurnSummary, words } from '@/components/chat/turn-activit
 import { LiveLine, WorkGroup, type Segment } from '@/components/chat/work-log';
 import type { TokenBreakdown, Decision, SlashCommand } from '@/lib/codex';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { isNearChatEnd } from '@/lib/chat-input';
+import { recentStart, earlierStart, HISTORY_BATCH, lastMatching } from '@/lib/render-performance';
+import { activityCounts, activitySummary } from '@/lib/activity-state';
+import { collectReviewFiles } from '@/lib/code-review';
+import { ErrorNotice } from '@/components/layout/error-notice';
+import { ReviewButton } from '@/components/panels/code-review';
 
 export interface Message {
   /** The turn in order: text, and the steps taken between pieces of text. */
@@ -64,10 +71,10 @@ interface ChatViewProps {
   messages: Message[];
   onSend: (text: string, files: File[]) => void | boolean | Promise<boolean | void>;
   controls?: ReactNode;
-  onResolveConfirmation: (messageId: string, confirmationId: string, decision: Decision, answer?: string) => void;
+  onResolveConfirmation: (messageId: string, confirmationId: string, decision: Decision, answer?: string) => void | Promise<void>;
   /** Text to put back in the box. */
   draft?: { text: string; key: number } | null;
-  connection?: { status: string; error: string; label: string; onReconnect: () => void; onDismiss: () => void };
+  connection?: { status: string; error: string; label: string; onReconnect: () => void; onDismiss: () => void; recovering?: boolean };
   running?: boolean;
   loading?: boolean;
   onStop?: () => void;
@@ -107,7 +114,7 @@ function CopyMessageButton({ text }: { text: string }) {
  * folds into one "Worked for …" line.
  */
 function TurnBody({ segments, running, elapsedMs }: { segments: Segment[]; running: boolean; elapsedMs?: number }) {
-  const [open, setOpen] = useState(false);
+  const [override, setOverride] = useState<boolean | null>(null);
   const shown = segments.filter(s => s.kind !== 'thinking');
   const render = (s: Segment) =>
     s.kind === 'text' ? <Markdown key={s.id}>{s.text}</Markdown> : s.kind === 'work' ? <WorkGroup key={s.id} steps={s.steps} /> : null;
@@ -115,17 +122,20 @@ function TurnBody({ segments, running, elapsedMs }: { segments: Segment[]; runni
   const lastText = shown.map(s => s.kind).lastIndexOf('text');
   const final = lastText >= 0 ? shown.slice(lastText) : [];
   const before = lastText >= 0 ? shown.slice(0, lastText) : shown;
+  const counts = activityCounts(before.flatMap(segment => segment.kind === 'work' ? segment.steps : []));
+  const open = override ?? (counts.failed > 0 || counts.stopped > 0 || lastText < 0);
   return (
     <>
       {before.length > 0 && (
         <div className="flex min-w-0 flex-col gap-2 text-sm text-muted-foreground">
           <button
             type="button"
-            onClick={() => setOpen(value => !value)}
+            onClick={() => setOverride(!open)}
             aria-expanded={open}
             className="flex w-fit items-center gap-1 py-0.5 hover:text-foreground"
           >
             {elapsedMs !== undefined ? `Worked for ${words(elapsedMs)}` : 'Worked'}
+            {counts.total > 0 && <span className={counts.failed ? 'text-xs text-destructive' : 'text-xs'}>· {activitySummary(counts)}</span>}
             <ChevronRightIcon className={`size-3.5 transition-transform ${open ? 'rotate-90' : ''}`} aria-hidden="true" />
           </button>
           {open && <div className="ml-1 flex flex-col gap-2 border-l pl-3">{before.map(render)}</div>}
@@ -136,94 +146,15 @@ function TurnBody({ segments, running, elapsedMs }: { segments: Segment[]; runni
   );
 }
 
-export function ChatView({
-  title,
-  subtitle,
-  detail,
-  messages,
-  onSend,
-  controls,
-  onResolveConfirmation,
-  commands,
-  notice,
-  draft,
-  connection,
-  running = false,
-  loading = false,
-  onStop,
-}: ChatViewProps) {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const pendingConfirmations = messages.flatMap(message =>
-    (message.confirmations || [])
-      .filter(request => request.state === 'requested')
-      .map(request => ({ messageId: message.id, request })),
-  );
-  /** Follow new output while the reader is at the bottom; stop once they scroll up to read. */
-  const following = useRef(true);
-  const lastCount = useRef(0);
-  useEffect(() => {
-    const box = scrollRef.current;
-    if (!box) return;
-    // A new message (the user just sent one, or a session opened) always jumps to the end.
-    if (messages.length !== lastCount.current) following.current = true;
-    lastCount.current = messages.length;
-    if (following.current) box.scrollTop = box.scrollHeight;
-  }, [messages, running]);
-
+/** Stable projected messages avoid re-rendering historical Markdown on every streamed delta. */
+const MessageRow = memo(function MessageRow({message}: {message: Message}) {
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
-      {connection?.error && (
-        <div
-          role="alert"
-          className="flex items-center gap-3 border-b bg-destructive/5 px-5 py-3 text-sm text-destructive"
-        >
-          <span className="min-w-0 flex-1 break-words">{connection.error}</span>
-          <button type="button" onClick={connection.onReconnect} className="shrink-0 underline">
-            Reconnect
-          </button>
-          <button type="button" aria-label="Dismiss error" onClick={connection.onDismiss}>
-            ×
-          </button>
-        </div>
-      )}
-      <ScrollArea
-        className="flex-1"
-        viewportRef={scrollRef}
-        viewportProps={{
-          className: 'pb-44',
-          onScroll: event => {
-            const box = event.currentTarget;
-            following.current = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-          },
-        }}
-      >
-        {messages.length === 0 ? (
-          <div className="flex h-full items-center justify-center p-8">
-            <div className="w-full max-w-md text-center">
-              <p className="mb-4 text-[10px] tracking-[.25em] text-muted-foreground">ANT CODE</p>
-              <h1 id="page-title" className="text-2xl font-medium tracking-tight">
-                {title}
-              </h1>
-              {subtitle && (
-                <p className="mt-2 truncate text-xs text-muted-foreground" title={subtitle}>
-                  {subtitle}
-                </p>
-              )}
-              {detail && <p className="mt-3 text-sm leading-relaxed text-muted-foreground">{detail}</p>}
-            </div>
-          </div>
-        ) : (
-          <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 p-6">
-            <h1 id="page-title" className="sr-only">
-              {title}
-            </h1>
-            {messages.map(message => (
-              <div key={message.id} className={message.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
+              <div className={message.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
                 <div
-                  className={`group/message flex min-w-0 flex-col gap-1 ${message.role === 'user' ? 'max-w-[80%] items-end' : 'w-full items-start'}`}
+                  className={`group/message flex min-w-0 flex-col gap-1 ${message.role === 'user' ? 'max-w-[90%] items-end sm:max-w-[80%]' : 'w-full items-start'}`}
                 >
                   <div
-                    className={`text-sm leading-relaxed ${message.role === 'user' ? 'rounded-2xl bg-muted px-4 py-2.5' : 'flex w-full min-w-0 flex-col gap-3 px-1'}`}
+                    className={`text-sm leading-relaxed ${message.role === 'user' ? 'min-w-0 max-w-full break-words rounded-2xl bg-muted px-4 py-2.5' : 'flex w-full min-w-0 flex-col gap-3 px-1'}`}
                   >
                     {message.role === 'assistant' && message.segments ? (
                       <>
@@ -233,6 +164,7 @@ export function ChatView({
                           <LiveLine
                             text={message.live || message.activity || 'Working'}
                             startedMs={message.startedMs}
+                            tokens={message.tokens}
                             detail={message.segments.flatMap(s => (s.kind === 'thinking' && s.running ? [s.text] : []))[0]}
                           />
                         )}
@@ -261,7 +193,7 @@ export function ChatView({
                       <div className="mb-2 flex flex-wrap gap-1.5">
                         {message.images.map((url, index) => (
                           <a key={index} href={url} target="_blank" rel="noreferrer" aria-label={`Image ${index + 1}`}>
-                            <img src={url} alt="" className="max-h-48 max-w-64 rounded-lg border object-contain" />
+                            <img src={url} alt="" loading="lazy" decoding="async" className="max-h-48 max-w-full rounded-lg border object-contain sm:max-w-64" />
                           </a>
                         ))}
                       </div>
@@ -298,12 +230,145 @@ export function ChatView({
                     </>
                     )}
                   </div>
+                  {message.confirmations?.some(request => request.state !== 'requested') && (
+                    <details className="w-full rounded-md border px-2 py-1 text-xs text-muted-foreground">
+                      <summary className="cursor-pointer">Approval history · {message.confirmations.filter(request => request.state !== 'requested').length}</summary>
+                      <div className="mt-2 flex flex-col gap-1 break-all">{message.confirmations.filter(request => request.state !== 'requested').map(request => <Confirmation key={request.id} request={request} onApprove={() => undefined} onDeny={() => undefined} />)}</div>
+                    </details>
+                  )}
                   <div className="flex items-center gap-0.5">
                     {message.text && !message.running && <CopyMessageButton text={message.text} />}
+                    {message.role === 'assistant' && message.runs && <ReviewButton files={collectReviewFiles(message.runs)} compact />}
                   </div>
                 </div>
               </div>
-            ))}
+  );
+});
+
+export function ChatView({
+  title,
+  subtitle,
+  detail,
+  messages,
+  onSend,
+  controls,
+  onResolveConfirmation,
+  commands,
+  notice,
+  draft,
+  connection,
+  running = false,
+  loading = false,
+  onStop,
+}: ChatViewProps) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [atEnd, setAtEnd] = useState(true);
+  const pendingConfirmations = useMemo(() => messages.flatMap(message =>
+    (message.confirmations || [])
+      .filter(request => request.state === 'requested')
+      .map(request => ({ messageId: message.id, request })),
+  ), [messages]);
+  /** Follow new output while the reader is at the bottom; stop once they scroll up to read. */
+  const following = useRef(true);
+  const lastUserId = lastMatching(messages, message => message.role === 'user')?.id;
+  const latestStart = recentStart(messages.length);
+  const [historyStart, setHistoryStart] = useState<number | null>(null);
+  const historyStartIndex = Math.min(historyStart ?? latestStart, latestStart);
+  const visibleMessages = useMemo(() => messages.slice(historyStartIndex), [messages, historyStartIndex]);
+  const restoreAnchor = useRef<{height:number;top:number} | null>(null);
+  function showEarlier() {
+    const box = scrollRef.current;
+    if (box) restoreAnchor.current = {height:box.scrollHeight,top:box.scrollTop};
+    following.current = false;
+    setHistoryStart(earlierStart(historyStartIndex));
+  }
+  function showRecent() {
+    restoreAnchor.current = null;
+    following.current = true;
+    setHistoryStart(latestStart);
+    jumpToEnd();
+  }
+  const previousUserId = useRef(lastUserId);
+  function jumpToEnd() {
+    following.current = true;
+    const box = scrollRef.current;
+    if (box) box.scrollTop = box.scrollHeight;
+    setAtEnd(true);
+  }
+  useLayoutEffect(() => {
+    if (historyStart === null && messages.length) setHistoryStart(latestStart);
+    const anchor = restoreAnchor.current;
+    const box = scrollRef.current;
+    if (anchor && box) {
+      restoreAnchor.current = null;
+      box.scrollTop = anchor.top + Math.max(0, box.scrollHeight - anchor.height);
+      setAtEnd(isNearChatEnd(box.scrollHeight, box.scrollTop, box.clientHeight));
+      return;
+    }
+    // Follow the user's own new message, not new assistant messages while reading history.
+    if (lastUserId !== previousUserId.current && lastUserId) following.current = true;
+    previousUserId.current = lastUserId;
+    if (following.current) jumpToEnd();
+  }, [messages, running, lastUserId, historyStart, latestStart]);
+  useEffect(() => {
+    const box = scrollRef.current;
+    const content = contentRef.current;
+    if (!box || !content || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (following.current) jumpToEnd();
+      else setAtEnd(isNearChatEnd(box.scrollHeight, box.scrollTop, box.clientHeight));
+    });
+    observer.observe(box);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      {connection?.error && <ErrorNotice error={connection.error} connectionFailed={connection.status === 'error'} recovering={connection.recovering} onReconnect={connection.onReconnect} onDismiss={connection.onDismiss} />}
+      <ScrollArea
+        className="flex-1"
+        viewportRef={scrollRef}
+        viewportProps={{
+          className: 'min-h-0',
+          onScroll: event => {
+            const box = event.currentTarget;
+            const near = isNearChatEnd(box.scrollHeight, box.scrollTop, box.clientHeight);
+            following.current = near;
+            setAtEnd(near);
+          },
+        }}
+      >
+        <div ref={contentRef} className="min-h-full">
+        {messages.length === 0 ? (
+          <div className="flex h-full items-center justify-center p-8">
+            <div className="w-full max-w-md text-center">
+              <p className="mb-4 text-[10px] tracking-[.25em] text-muted-foreground">ANT CODE</p>
+              <h1 id="page-title" className="text-2xl font-medium tracking-tight">
+                {title}
+              </h1>
+              {subtitle && (
+                <p className="mt-2 truncate text-xs text-muted-foreground" title={subtitle}>
+                  {subtitle}
+                </p>
+              )}
+              {detail && <p className="mt-3 text-sm leading-relaxed text-muted-foreground">{detail}</p>}
+              {loading && <p role="status" className="mt-4 text-xs text-muted-foreground">Loading session…</p>}
+              {!loading && running && <p role="status" className="mt-4 text-xs text-muted-foreground">Starting…</p>}
+            </div>
+          </div>
+        ) : (
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-3 py-5 sm:px-6">
+            <h1 id="page-title" className="sr-only">
+              {title}
+            </h1>
+            {historyStartIndex > 0 && <div className="flex flex-col items-center gap-1 py-2 text-xs text-muted-foreground">
+              <span>{historyStartIndex} earlier messages not currently displayed</span>
+              <button type="button" onClick={showEarlier} className="rounded-md border px-3 py-1.5 hover:bg-muted">Load {Math.min(HISTORY_BATCH, historyStartIndex)} earlier messages</button>
+            </div>}
+            {historyStartIndex < latestStart && <button type="button" onClick={showRecent} className="self-center rounded border px-2 py-1 text-xs text-muted-foreground hover:bg-muted">Show recent messages only</button>}
+            {visibleMessages.map(message => <MessageRow key={message.id} message={message} />)}
             {loading && (
               <p role="status" className="text-xs text-muted-foreground">
                 Loading session…
@@ -315,12 +380,15 @@ export function ChatView({
             )}
           </div>
         )}
+        </div>
       </ScrollArea>
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[5] h-28 bg-gradient-to-t from-background/90 to-transparent" />
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10">
-        <div className="pointer-events-auto mx-auto w-full max-w-3xl px-6 pb-4">
+      <div className="relative z-10 shrink-0 border-t bg-background">
+        {!atEnd && <button type="button" onClick={jumpToEnd} className="absolute bottom-full left-1/2 mb-2 flex -translate-x-1/2 items-center gap-1 rounded-full border bg-background px-3 py-1.5 text-xs shadow-sm hover:bg-muted" aria-label="Jump to latest message"><ArrowDownIcon className="size-3.5" aria-hidden="true" /> Latest message</button>}
+        <div className="mx-auto w-full max-w-3xl px-3 pt-3 pb-2 sm:px-6">
+          <div className="max-h-[32svh] overflow-y-auto">
           {notice}
-          <ConfirmationQueue items={pendingConfirmations} onResolve={onResolveConfirmation} />
+          <ConfirmationQueue items={pendingConfirmations} onResolve={onResolveConfirmation} disabled={!!connection && connection.status !== 'ready'} />
+          </div>
           <PromptInput
             onSend={onSend}
             placeholder="Message ant..."
@@ -337,7 +405,7 @@ export function ChatView({
           >
             {connection?.label || 'UI preview'}
             {connection?.status === 'error' && (
-              <button type="button" onClick={connection.onReconnect} className="underline">
+              <button type="button" disabled={connection.recovering} onClick={connection.onReconnect} className="underline disabled:opacity-50">
                 Reconnect
               </button>
             )}

@@ -247,6 +247,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_requests_keep_their_own_responses_and_events() {
+        let (client_side, codex_in) = tokio::io::duplex(4096);
+        let (mut codex_out, client_reads) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(codex_in).lines();
+            let hello: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let send = json!({"id": hello["id"], "result": {"userAgent": "fixture/1"}});
+            codex_out.write_all(format!("{send}\n").as_bytes()).await.unwrap();
+            let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let first: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let second: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            for message in [
+                json!({"method":"item/agentMessage/delta","params":{"delta":"test"}}),
+                json!({"id":second["id"],"result":{"method":second["method"]}}),
+                json!({"id":first["id"],"result":{"method":first["method"]}}),
+            ] {
+                codex_out.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let (server, mut events, _) = AppServer::over(client_reads, client_side, None, "test", "0").await.unwrap();
+        let (a, b) = tokio::join!(server.request("model/list", json!({})), server.request("thread/list", json!({})));
+        assert_eq!(a.unwrap()["method"], "model/list");
+        assert_eq!(b.unwrap()["method"], "thread/list");
+        assert_eq!(events.recv().await.unwrap()["params"]["delta"], "test");
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn eof_releases_a_waiting_request_without_retry() {
+        let (client_side, codex_in) = tokio::io::duplex(4096);
+        let (mut codex_out, client_reads) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(codex_in).lines();
+            let hello: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let send = json!({"id": hello["id"], "result": {}});
+            codex_out.write_all(format!("{send}\n").as_bytes()).await.unwrap();
+            let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["method"], "turn/start");
+            // Deliberately close stdout before acknowledging the turn.
+        });
+        let (server, _events, _) = AppServer::over(client_reads, client_side, None, "test", "0").await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), server.request("turn/start", json!({}))).await.unwrap();
+        assert!(result.is_err());
+        assert!(server.is_closed());
+        assert!(server.request("turn/start", json!({})).await.is_err());
+    }
+
+    // Measurements only: no inference requests or timing-dependent pass thresholds.
+    #[tokio::test]
+    #[ignore = "requires the pinned Codex binary; run explicitly for performance measurements"]
+    async fn benchmark_real_codex_rpc() {
+        let home = tempfile::tempdir().unwrap();
+        let binary = std::env::var_os("ANT_CODEX_SMOKE_BIN").expect("set ANT_CODEX_SMOKE_BIN to the staged Codex executable");
+        let mut startup = Vec::new();
+        let mut rpc = Vec::new();
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let (server, _events, _) = AppServer::start(Launch {
+                binary: binary.clone().into(),
+                home: home.path().to_owned(),
+                config: vec![("features.daemon_auto_start".into(), json!(false))],
+                env: vec![],
+                folder: Some(home.path().to_owned()),
+                client: "ant-perf",
+                version: env!("CARGO_PKG_VERSION"),
+            }).await.unwrap();
+            startup.push(start.elapsed().as_secs_f64() * 1000.0);
+            let warm = server.request("model/list", json!({"limit":1})).await.unwrap();
+            assert!(warm["data"].is_array());
+            for _ in 0..50 {
+                let start = std::time::Instant::now();
+                let reply = server.request("model/list", json!({"limit":1})).await.unwrap();
+                rpc.push(start.elapsed().as_secs_f64() * 1000.0);
+                assert!(reply["data"].is_array());
+            }
+            server.stop().await;
+        }
+        println!("ANT_BENCHMARK {}", json!({"kind":"real_codex_rpc","unit":"ms","startup_samples":startup,"model_list_samples":rpc,"model_turns":0}));
+    }
+
+    #[tokio::test]
     async fn answers_reach_their_request_and_the_rest_arrives_unasked() {
         let (client_side, codex_in) = tokio::io::duplex(4096);
         let (codex_out, client_reads) = tokio::io::duplex(4096);

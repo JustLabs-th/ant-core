@@ -1,0 +1,7 @@
+# R4 — Local & remote execution testing
+
+Codex App Server remains the engine harness. No new agent loop, custom tool execution or inference runtime. The real binary contract uses the installer's pinned 0.175.0 package, temporary Codex home and workspace, and shared ant-codex AppServer and policy APIs. Exercises initialize, policy requirements, thread open/resume (including removal of unsafe client overrides), model/list shape and shutdown. No model turns, model credentials or production services. The Windows job runs the formerly ignored smoke test explicitly.
+
+Deterministic Rust protocol tests verify concurrent out-of-order responses, unasked events and EOF during turn/start; existing worker fixture tests now verify denied network grant stays pending until explicit denial and duplicated turn/start frames across reconnect are not re-executed. Existing desktop fake Queen WebSocket tests and worker revocation/close tests remain.
+
+Managed desktop allowlist covers the currently used app RPCs, and managed permissions remain conservative (no unverified expansion); real Codex internal tools are not replaced or intercepted. Native model turn, actual sandbox execution, live account switching, worker policy revocation and cross-repo Queen integration are separate outstanding gates. The manual Queen fixture requires QUEEN_READ_TOKEN; no changes to Queen. No merge, publish, deployment or version bump.

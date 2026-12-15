@@ -183,7 +183,10 @@ impl Sessions {
                     let result = match (codex, policy::check_worker_method(&method)) {
                         (Err(why), _) | (Ok(_), Err(why)) => Err(why),
                         (Ok(running), Ok(())) => {
-                            policy::request(&running.codex, Some(&running.policy), &method, params).await
+                            let result = policy::request(&running.codex, Some(&running.policy), &method, params).await;
+                            if method == "model/list" {
+                                result.and_then(|page| ant_codex::catalog::managed_model_page(page, None, None))
+                            } else { result }
                         }
                     };
                     this.say(&frame.s, kind::RESPONSE, &frame.id, answer(result));
@@ -216,8 +219,9 @@ impl Sessions {
             let key = id.to_string();
             let message = s.waiting.get(&key).ok_or("Codex is not waiting on that request")?;
             let kind = message["method"].as_str().and_then(requests::Kind::of).ok_or("not a request a person answers")?;
-            let result = requests::reply(kind, message, decision, text)?;
-            let codex = s.codex.clone()?.codex;
+            let running = s.codex.clone()?;
+            let result = requests::managed_reply(&running.policy, kind, message, decision, text)?;
+            let codex = running.codex;
             s.waiting.remove(&key);
             (codex, result)
         };
@@ -302,6 +306,10 @@ mod tests {
                         "sandbox": {"type": sandbox, "networkAccess": params["cwd"] == "loose"},
                     }})]
                 }
+                (Some("turn/start"), _) if message["params"]["fixture"] == "permissions" => vec![
+                    json!({"id": id, "result": {"turn": {"id": "u1"}}}),
+                    json!({"id": 51, "method": "item/permissions/requestApproval", "params": {"threadId": "t1", "turnId": "u1", "permissions": {"network": {"enabled": true}}}}),
+                ],
                 (Some("turn/start"), _) => vec![
                     json!({"id": id, "result": {"turn": {"id": "u1"}}}),
                     json!({"method": "turn/started", "params": {"turn": {"id": "u1"}}}),
@@ -538,6 +546,78 @@ mod tests {
         sessions.handle(answer).await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(rx.try_recv().is_err(), "an answered request was answered again");
+    }
+
+    #[tokio::test]
+    async fn a_managed_permission_grant_is_refused_but_denial_reaches_codex() {
+        let sessions = sessions();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.attach(tx, &[]);
+        sessions.handle(open_frame("ses_1")).await;
+        next(&mut rx).await;
+        sessions.handle(request_with("ses_1", 1, "r1", "turn/start", json!({"fixture":"permissions"}))).await;
+        let first = next(&mut rx).await;
+        let second = next(&mut rx).await;
+        let question = if first.t == kind::QUESTION { first } else { second };
+        assert_eq!(question.body["id"], 51);
+        assert_eq!(question.body["params"]["command"], "Allow network access for this turn");
+        let mut grant = Frame::in_session(kind::ANSWER, "ses_1", "", json!({"id":51,"decision":"accept"}));
+        grant.n = 2;
+        sessions.handle(grant).await;
+        assert!(sessions.lock().sessions["ses_1"].waiting.contains_key("51"));
+        assert!(rx.try_recv().is_err(), "forbidden grant must not reach the engine");
+        let mut deny = Frame::in_session(kind::ANSWER, "ses_1", "", json!({"id":51,"decision":"decline"}));
+        deny.n = 3;
+        sessions.handle(deny).await;
+        let answered = next(&mut rx).await;
+        assert_eq!(answered.body["params"]["result"], json!({"permissions":{},"scope":"turn"}));
+        assert!(!sessions.lock().sessions["ses_1"].waiting.contains_key("51"));
+    }
+
+    #[tokio::test]
+    #[ignore = "report-only worker protocol benchmark, run explicitly"]
+    async fn benchmark_worker_protocol() {
+        let sessions = sessions();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.attach(tx, &[]);
+        let opened = std::time::Instant::now();
+        sessions.handle(open_frame("ses_bench")).await;
+        let reply = next(&mut rx).await;
+        assert_eq!(reply.body["result"]["engine"], "codex");
+        let open_ms = opened.elapsed().as_secs_f64() * 1000.0;
+        let mut rpc = Vec::new();
+        for n in 1..=210 {
+            let started = std::time::Instant::now();
+            sessions.handle(request("ses_bench", n, "bench", "model/list")).await;
+            let reply = next(&mut rx).await;
+            assert_eq!(reply.body["result"], json!({"data":[]}));
+            if n > 10 { rpc.push(started.elapsed().as_secs_f64() * 1000.0); }
+        }
+        sessions.close("ses_bench").await;
+        println!("ANT_BENCHMARK {}", json!({"kind":"worker_in_process_fixture","unit":"ms","open_ms":open_ms,"model_list_samples":rpc,"network":false}));
+    }
+
+    #[tokio::test]
+    async fn replayed_turn_start_does_not_execute_again_after_reconnect() {
+        let sessions = sessions();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.attach(tx, &[]);
+        sessions.handle(open_frame("ses_1")).await;
+        next(&mut rx).await;
+        let request = request("ses_1", 1, "turn-1", "turn/start");
+        sessions.handle(request.clone()).await;
+        let mut frames = Vec::new();
+        for _ in 0..3 { frames.push(next(&mut rx).await); }
+        assert_eq!(frames.iter().filter(|f| f.t == kind::QUESTION).count(), 1);
+        assert_eq!(frames.iter().filter(|f| f.t == kind::RESPONSE).count(), 1);
+        let highest = frames.iter().map(|f| f.n).max().unwrap();
+        sessions.detach();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.attach(tx, &[("ses_1".into(), highest)]);
+        sessions.handle(request).await;
+        assert_eq!(sessions.resume_points(), vec![("ses_1".into(), 1)]);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await.is_err(), "replayed turn/start must not emit a second response or event");
+        sessions.close("ses_1").await;
     }
 
     #[tokio::test]

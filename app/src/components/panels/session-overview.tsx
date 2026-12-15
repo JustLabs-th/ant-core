@@ -1,8 +1,14 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { CheckIcon, GraduationCapIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, type LucideIcon } from 'lucide-react';
+import { CheckIcon, GraduationCapIcon, FolderIcon, LaptopIcon, TerminalIcon, XIcon, CircleStopIcon, type LucideIcon } from 'lucide-react';
 import type { SandboxRunData } from '@/components/chat/sandbox-run';
 import type { Project } from '@/components/dialogs/new-project-dialog';
 import { formatTokens } from '@/components/chat/turn-activity';
+import { contextMetrics } from '@/lib/model-choice';
+import { runCounts } from '@/lib/activity-state';
+import { WorkspaceFiles } from '@/components/panels/workspace-files';
+import { ReviewButton } from '@/components/panels/code-review';
+import { collectReviewFiles, parsePatch } from '@/lib/code-review';
+import { changedFileRows } from '@/lib/workspace';
 import { useChanges } from '@/lib/changes';
 import { codex, useCodex, type ThreadUsage } from '@/lib/codex';
 import { EditTextDialog } from '@/components/dialogs/edit-text-dialog';
@@ -35,18 +41,12 @@ function ContextBox({ threadId, running }: { threadId: string | null; running: b
 
 /** How much of the model's window the chat fills, as the engine counts it. */
 export function ContextView({ usage, running, compacting, onCompact }: { usage?: ThreadUsage; running: boolean; compacting: boolean; onCompact: () => void }) {
-  const window = usage?.window ?? null;
-  // The size of the latest request is about what the next one starts from.
-  const used = usage?.last.total ?? 0;
-  const fresh = Math.max(0, (usage?.last.input ?? 0) - (usage?.last.cached ?? 0));
+  const { window, used, free, percent, fresh, cached, output, reasoning } = contextMetrics(usage);
   const rows = [
     { key: 'input', label: 'Input (new)', value: fresh, color: 'bg-blue-500' },
-    { key: 'cached', label: 'Cached input', value: usage?.last.cached ?? 0, color: 'bg-emerald-500' },
-    { key: 'output', label: 'Output', value: usage?.last.output ?? 0, color: 'bg-amber-500' },
-    ...((usage?.last.reasoning ?? 0) > 0 ? [{ key: 'reasoning', label: 'Reasoning', value: usage!.last.reasoning, color: 'bg-violet-500' }] : []),
+    { key: 'cached', label: 'Cached input', value: cached, color: 'bg-emerald-500' },
+    { key: 'output', label: 'Output (reported)', value: output, color: 'bg-amber-500' },
   ];
-  const free = window ? Math.max(0, window - used) : null;
-  const percent = window ? Math.min(100, Math.round((used / window) * 100)) : null;
   const share = (value: number) => (window ? `${((value / window) * 100).toFixed(1)}%` : '');
 
   return (
@@ -66,7 +66,7 @@ export function ContextView({ usage, running, compacting, onCompact }: { usage?:
             aria-valuenow={percent ?? undefined}
           >
             {window &&
-              rows.map(row => <div key={row.key} className={row.color} style={{ width: `${Math.min(100, (row.value / window) * 100)}%` }} />)}
+              <div className="bg-primary" style={{ width: `${percent ?? 0}%` }} />}
           </div>
           {usage.stale && (
             <p className="text-xs text-muted-foreground">Compacted. The figures below are from before; they update after the next message.</p>
@@ -89,6 +89,8 @@ export function ContextView({ usage, running, compacting, onCompact }: { usage?:
               </li>
             )}
           </ul>
+          {reasoning > 0 && <p className="text-xs text-muted-foreground">Thinking tokens (reported separately): {formatTokens(reasoning)}</p>}
+          <p className="text-xs text-muted-foreground">Session total: {formatTokens(usage.total.total)} tokens · latest call above</p>
           <button
             type="button"
             onClick={onCompact}
@@ -194,17 +196,9 @@ function TaskState({ state }: { state: SandboxRunData['state'] }) {
       />
     );
   }
+  if (state === 'stopped') return <CircleStopIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label="Stopped" />;
   if (state === 'error') return <XIcon className="size-3.5 shrink-0 text-destructive" aria-label="Failed" />;
   return <CheckIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label="Finished" />;
-}
-
-// Counts the lines a unified diff adds and removes, ignoring the `+++` / `---` file headers.
-function countChanges(files: NonNullable<SandboxRunData['files']>) {
-  const lines = files.flatMap(file => file.diff.split('\n'));
-  return {
-    added: lines.filter(line => line.startsWith('+') && !line.startsWith('+++')).length,
-    removed: lines.filter(line => line.startsWith('-') && !line.startsWith('---')).length,
-  };
 }
 
 interface SessionOverviewProps {
@@ -222,15 +216,19 @@ export function SessionOverview({
   threadId = null,
   running: chatRunning = false,
 }: SessionOverviewProps) {
-  const files = runs.flatMap(run => run.files || []);
-  // Counted from the project folder itself: the agent writes files through the shell, so there are no
-  // edit records to add up. Falls back to the edits the chat reported (browser preview).
+  const review = collectReviewFiles(runs);
+  const files = runs.filter(run => run.state === 'completed').flatMap(run => run.files || []);
+  // The native summary is calculated from completed patch history, not the live Git working tree.
   const folder = useChanges(threadId, chatRunning);
-  const reported = countChanges(files);
+  const reported = files.reduce((sum, file) => {
+    const patch = parsePatch(file.diff, file.kind?.type);
+    return { added: sum.added + patch.added, removed: sum.removed + patch.removed };
+  }, { added: 0, removed: 0 });
   const added = folder.files ? folder.added : reported.added;
   const removed = folder.files ? folder.removed : reported.removed;
   const running = runs.filter(run => run.state === 'running');
-  const finished = runs.length - running.length;
+  const counts = runCounts(runs);
+  const problems = runs.filter(run => run.state === 'error' || run.state === 'stopped');
 
   return (
     <ScrollArea className="h-full">
@@ -250,11 +248,14 @@ export function SessionOverview({
 
       <ContextBox threadId={threadId} running={chatRunning} />
 
-      <Section title="Changes">
+      <Section title="Session changes">
         <span className="text-sm">
           <span className="text-green-600 dark:text-green-400">+{added}</span>{' '}
           <span className="text-destructive">−{removed}</span>
         </span>
+        <p className="text-[11px] text-muted-foreground">{folder.files ? 'Engine patch-history summary' : 'Reported patch line counts'} · not live Git status.</p>
+        <ReviewButton key={threadId ?? project?.id ?? 'none'} files={review} />
+        <WorkspaceFiles key={threadId ?? project?.id ?? 'none'} files={changedFileRows(folder.names, folder.created, files.map(file => file.path))} />
       </Section>
 
 
@@ -267,7 +268,10 @@ export function SessionOverview({
             {run.title}
           </Row>
         ))}
-        {finished > 0 && <Row icon={CheckIcon}>{finished} finished</Row>}
+        {problems.slice(-5).map(run => <Row key={run.id} icon={TerminalIcon} trailing={<TaskState state={run.state} />}>{run.title}</Row>)}
+        {counts.completed > 0 && <Row icon={CheckIcon}>{counts.completed} completed</Row>}
+        {counts.error > 0 && <Row icon={XIcon} tone="text-destructive">{counts.error} execution errors</Row>}
+        {counts.stopped > 0 && <Row icon={CircleStopIcon}>{counts.stopped} stopped</Row>}
       </Section>
     </ScrollArea>
   );

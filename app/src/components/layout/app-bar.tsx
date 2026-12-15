@@ -21,6 +21,7 @@ import {
   X,
   ArrowLeft,
   ArrowRight,
+  Bell,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
@@ -45,8 +46,10 @@ interface AppBarProps {
   onNewSession: () => void;
   onOpenSettings: () => void;
   onOpenSearch: () => void;
+  onOpenNotifications?: () => void;
+  unreadNotifications?: number;
   terminalOpen: boolean;
-  onToggleTerminal: () => void;
+  onToggleTerminal: (() => void) | null;
   rightPanelOpen: boolean;
   /** The side panel and the preview describe a project, so both are null when none is open. */
   onToggleRightPanel: (() => void) | null;
@@ -85,6 +88,8 @@ export function AppBar({
   onNewSession,
   onOpenSettings,
   onOpenSearch,
+  onOpenNotifications,
+  unreadNotifications = 0,
   terminalOpen,
   onToggleTerminal,
   rightPanelOpen,
@@ -118,21 +123,33 @@ export function AppBar({
           <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="Menu" />}>
             <Menu aria-hidden="true" />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-56">
+          <DropdownMenuContent align="start" className="max-h-[calc(100svh-3.5rem)] w-56 overflow-y-auto">
             <DropdownMenuGroup>
               <DropdownMenuItem onClick={onNewProject}>New project</DropdownMenuItem>
               <DropdownMenuItem disabled={!canCreateSession} onClick={onNewSession}>
                 New session
               </DropdownMenuItem>
+              <DropdownMenuItem onClick={onOpenSearch}>Search</DropdownMenuItem>
+              {onOpenNotifications && <DropdownMenuItem onClick={onOpenNotifications}>Notifications{unreadNotifications ? ` (${unreadNotifications})` : ''}</DropdownMenuItem>}
+              <DropdownMenuItem disabled={!canGoBack} onClick={onBack}>Back</DropdownMenuItem>
+              <DropdownMenuItem disabled={!canGoForward} onClick={onForward}>Forward</DropdownMenuItem>
+              <DropdownMenuItem disabled={!onToggleTerminal} onClick={() => onToggleTerminal?.()}>{terminalOpen ? 'Hide terminal' : 'Show terminal'}</DropdownMenuItem>
+              <DropdownMenuItem disabled={!onToggleRightPanel} onClick={() => onToggleRightPanel?.()}>{rightPanelOpen ? 'Hide side panel' : 'Show side panel'}</DropdownMenuItem>
+              <DropdownMenuItem disabled={!onOpenPreview} onClick={() => onOpenPreview?.()}>Open preview</DropdownMenuItem>
+              <DropdownMenuItem disabled={!projectPath || !isTauri()} onClick={() => projectPath && revealFolder(projectPath)}>Reveal folder</DropdownMenuItem>
+              <DropdownMenuItem disabled={!projectPath} onClick={() => projectPath && void copyText(projectPath)}>Copy project path</DropdownMenuItem>
+              <DropdownMenuItem disabled={!onSaveAsSkill} onClick={() => onSaveAsSkill && window.setTimeout(onSaveAsSkill, 0)}>Save session as skill</DropdownMenuItem>
+              <DropdownMenuItem disabled={!onRenameProject} onClick={() => onRenameProject && window.setTimeout(onRenameProject, 0)}>Rename project</DropdownMenuItem>
+              <DropdownMenuItem disabled={!onDeleteProject} className="text-destructive" onClick={() => onDeleteProject && window.setTimeout(onDeleteProject, 0)}>Delete project</DropdownMenuItem>
               <DropdownMenuItem onClick={onOpenSettings}>Settings</DropdownMenuItem>
             </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
         <SidebarTrigger aria-label="Toggle sidebar" title="Toggle sidebar (Ctrl+B)" className="size-8" />
-        <IconButton label="Back" disabled={!canGoBack} onClick={onBack}>
+        <IconButton label="Back" className="hidden sm:inline-flex" disabled={!canGoBack} onClick={onBack}>
           <ArrowLeft aria-hidden="true" />
         </IconButton>
-        <IconButton label="Forward" disabled={!canGoForward} onClick={onForward}>
+        <IconButton label="Forward" className="hidden sm:inline-flex" disabled={!canGoForward} onClick={onForward}>
           <ArrowRight aria-hidden="true" />
         </IconButton>
       </div>
@@ -144,13 +161,15 @@ export function AppBar({
       </div>
 
       <div className="min-w-0 flex-1" data-tauri-drag-region />
+      {onOpenNotifications && <IconButton label={`Notifications (${unreadNotifications} unread)`} onClick={onOpenNotifications} className="relative shrink-0"><Bell aria-hidden="true" />{unreadNotifications > 0 && <span aria-hidden="true" className="absolute -top-0.5 -right-0.5 rounded-full bg-destructive px-1 text-[9px] text-white">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}</IconButton>}
 
-      <div className="flex items-center gap-0.5">
+      <div className="hidden shrink-0 items-center gap-0.5 md:flex">
         <IconButton
           label="Terminal"
           aria-pressed={terminalOpen}
           className={terminalOpen ? 'bg-muted text-foreground' : ''}
-          onClick={onToggleTerminal}
+          disabled={!onToggleTerminal}
+          onClick={() => onToggleTerminal?.()}
         >
           <SquareTerminal aria-hidden="true" />
         </IconButton>

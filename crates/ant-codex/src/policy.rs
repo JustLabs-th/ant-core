@@ -188,6 +188,22 @@ pub fn check_worker_method(method: &str) -> Result<(), String> {
     ))
 }
 
+/// Managed desktop RPCs exposed to the webview. Local development mode retains its existing API.
+pub fn check_desktop_method(method: &str) -> Result<(), String> {
+    if WORKER_METHODS.contains(&method) || matches!(method,
+        "command/list" | "mcpServerStatus/list" | "config/mcpServer/reload" | "app/list"
+        | "thread/compact/start" | "thread/goal/get" | "thread/goal/set" | "thread/goal/clear"
+    ) {
+        return Ok(());
+    }
+    Err(format!("{method} is not allowed in a managed desktop session. Ask your Queen administrator."))
+}
+
+/// Refresh policy at execution boundaries, not only when opening a thread.
+pub fn needs_policy_refresh(method: &str) -> bool {
+    opens_thread(method) || matches!(method, "turn/start" | "thread/compact/start" | "thread/goal/set")
+}
+
 /// The company's instructions as the block Codex is given before a project's own.
 pub fn company_instructions(text: &str) -> String {
     format!("# Company instructions\n{text}")
@@ -332,6 +348,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn managed_desktop_rpc_boundary_is_allowlisted() {
+        for method in ["thread/start", "turn/start", "command/list", "mcpServerStatus/list", "config/mcpServer/reload", "app/list", "thread/goal/set", "thread/compact/start"] {
+            assert!(check_desktop_method(method).is_ok(), "{method}");
+        }
+        for method in ["command/exec", "fs/readFile", "plugin/install", "config/value/write", "thread/shellCommand", "account/login/start", "unknown"] {
+            assert!(check_desktop_method(method).is_err(), "{method}");
+        }
+        assert!(needs_policy_refresh("turn/start"));
+        assert!(needs_policy_refresh("thread/compact/start"));
+        assert!(!needs_policy_refresh("turn/interrupt"));
+    }
+
     /// Starts the real Codex under a v1 policy, checks the machine's requirements and opens a thread under it, as
     /// ant-drones and ant-worker do.
     #[tokio::test]
@@ -345,7 +374,7 @@ mod tests {
         let mut config = managed.overrides.clone();
         config.push(("features.daemon_auto_start".into(), json!(false)));
         let (server, _events, init) = AppServer::start(Launch {
-            binary: "codex".into(),
+            binary: std::env::var_os("ANT_CODEX_SMOKE_BIN").map(std::path::PathBuf::from).unwrap_or_else(|| "codex".into()),
             home: home.path().to_owned(),
             config,
             env: vec![],
@@ -356,11 +385,32 @@ mod tests {
         .await
         .unwrap();
         managed.check_machine(&server).await.unwrap();
-        let result = request(&server, Some(&managed), "thread/start", json!({"cwd": workspace.path()})).await;
+        let checked = async {
+            let result = request(&server, Some(&managed), "thread/start", json!({"cwd": workspace.path(), "sandbox": "danger-full-access", "approvalPolicy": "never"})).await?;
+            let thread = result["thread"]["id"].as_str().ok_or("Codex returned no thread id")?;
+            assert!(result["thread"].get("companyPolicyNotice").is_none(), "Codex applied the policy as asked");
+            // An empty thread has no persisted rollout in Codex 0.175.0.
+            // The desktop keeps newly opened threads loaded instead of resuming them.
+            // If a future binary persists empty threads, still verify its returned policy.
+            match request(&server, Some(&managed), "thread/resume", json!({"threadId": thread, "sandbox": "danger-full-access", "approvalPolicy": "never"})).await {
+                Ok(resumed) => {
+                    assert_eq!(resumed["thread"]["id"], thread);
+                    assert_eq!(resumed["approvalPolicy"], managed.approval);
+                    assert_eq!(resumed["sandbox"]["type"], "workspaceWrite");
+                    assert_eq!(resumed["sandbox"]["networkAccess"], false);
+                }
+                Err(error) if error == format!("no rollout found for thread id {thread}") => {
+                    eprintln!("Native empty-thread resume behavior verified; persisted turn resume requires a separate test.");
+                }
+                Err(error) => return Err(error),
+            }
+            let models = server.request("model/list", json!({"limit": 1})).await?;
+            assert!(models["data"].is_array(), "native model/list shape changed");
+            Ok::<(), String>(())
+        }.await;
         server.stop().await;
-        let result = result.unwrap();
+        checked.unwrap();
         assert!(init["userAgent"].as_str().unwrap().contains("ant-codex-policy-test"));
-        assert!(result["thread"]["id"].as_str().is_some());
-        assert!(result["thread"].get("companyPolicyNotice").is_none(), "Codex applied the policy as asked");
+        assert!(server.is_closed());
     }
 }

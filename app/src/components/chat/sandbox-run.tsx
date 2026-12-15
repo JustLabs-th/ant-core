@@ -1,10 +1,11 @@
-import { CheckIcon, ChevronRightIcon, XIcon } from 'lucide-react';
+import type { ReviewChange } from '@/lib/code-review';
+import { CheckIcon, ChevronRightIcon, XIcon, CircleStopIcon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { CodeBlock } from '@/components/ui/code-block';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
-export type SandboxRunState = 'running' | 'completed' | 'error';
+export type SandboxRunState = 'running' | 'completed' | 'error' | 'stopped';
 
 export interface SandboxRunData {
   id: string;
@@ -16,7 +17,7 @@ export interface SandboxRunData {
   output?: string;
   /** Start collapsed. Runs are open by default. */
   collapsed?: boolean;
-  files?: { path: string; diff: string }[];
+  files?: ReviewChange[];
 }
 
 function StateBadge({ state }: { state: SandboxRunState }) {
@@ -31,6 +32,7 @@ function StateBadge({ state }: { state: SandboxRunState }) {
       </Badge>
     );
   }
+  if (state === 'stopped') return <Badge variant="secondary"><CircleStopIcon aria-hidden="true" />Stopped</Badge>;
   if (state === 'error') {
     return (
       <Badge variant="destructive">

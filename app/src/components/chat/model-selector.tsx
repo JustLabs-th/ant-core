@@ -1,5 +1,6 @@
 import { Fragment } from 'react';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, Brain } from 'lucide-react';
+import { defaultSupportedEffort, effortDescriptions } from '@/lib/model-choice';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -15,7 +16,8 @@ import { effortLabels, models as defaultModels, type Effort, type ModelInfo } fr
 
 interface ModelSelectorProps {
   modelId: string;
-  effort: Effort;
+  effort?: Effort;
+  source?: string;
   onModelChange: (model: ModelInfo) => void;
   onEffortChange: (effort: Effort) => void;
   models?: ModelInfo[];
@@ -29,12 +31,14 @@ export function ModelSelector({
   onEffortChange,
   models = defaultModels,
   disabled = false,
+  source = 'Local engine',
 }: ModelSelectorProps) {
   const families = Array.from(new Set(models.map(item => item.family)));
   const current = models.find(item => item.id === modelId) ?? models[0];
-  if (!current) return <span className="text-xs text-muted-foreground">ant default</span>;
+  if (!current) return <span className="text-xs text-muted-foreground" title={source}>Engine default · no model catalog</span>;
+  const selectedEffort = effort && current.efforts.includes(effort) ? effort : defaultSupportedEffort(current);
   return (
-    <div className="flex items-center gap-1">
+    <div className="flex min-w-0 flex-wrap items-center gap-1">
       <DropdownMenu>
         <DropdownMenuTrigger
           render={
@@ -44,13 +48,16 @@ export function ModelSelector({
               size="xs"
               disabled={disabled}
               aria-label={`Model: ${current.name}`}
+              title={`${current.name} · ${source}`}
+              className="max-w-44 min-w-0"
             />
           }
         >
-          {current.name}
+          <span className="truncate">{current.name}</span>
           <ChevronDown aria-hidden="true" />
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" side="top" className="w-56">
+        <DropdownMenuContent align="start" side="top" className="max-h-[50svh] w-64 overflow-y-auto">
+          <DropdownMenuLabel>{source} · {models.length} models</DropdownMenuLabel>
           <DropdownMenuRadioGroup
             value={current.id}
             onValueChange={value => {
@@ -67,7 +74,8 @@ export function ModelSelector({
                     .filter(item => item.family === family)
                     .map(item => (
                       <DropdownMenuRadioItem key={item.id} value={item.id}>
-                        {item.name}
+                        <span className="min-w-0 flex-1 truncate" title={item.name}>{item.name}</span>
+                        <span className="text-[10px] text-muted-foreground">{item.id === current.id ? 'Selected' : item.efforts.length ? 'Thinking' : ''}</span>
                       </DropdownMenuRadioItem>
                     ))}
                 </DropdownMenuGroup>
@@ -77,7 +85,7 @@ export function ModelSelector({
         </DropdownMenuContent>
       </DropdownMenu>
 
-      {current.efforts.length > 0 && (
+      {selectedEffort !== undefined ? (
       <DropdownMenu>
         <DropdownMenuTrigger
           render={
@@ -86,27 +94,29 @@ export function ModelSelector({
               variant="ghost"
               size="xs"
               disabled={disabled}
-              aria-label={`Effort: ${effortLabels[effort]}`}
+              aria-label={`Thinking effort: ${effortLabels[selectedEffort]}`}
+              title="Thinking effort for the next message"
             />
           }
         >
-          {effortLabels[effort]}
+          <Brain aria-hidden="true" />
+          <span>Thinking: {effortLabels[selectedEffort]}</span>
           <ChevronDown aria-hidden="true" />
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" side="top" className="w-40">
-          <DropdownMenuRadioGroup value={effort} onValueChange={value => onEffortChange(value as Effort)}>
+        <DropdownMenuContent align="start" side="top" className="max-h-[50svh] w-64 overflow-y-auto">
+          <DropdownMenuRadioGroup value={selectedEffort} onValueChange={value => { if (current.efforts.includes(value as Effort)) onEffortChange(value as Effort); }}>
             <DropdownMenuGroup>
-              <DropdownMenuLabel>Effort</DropdownMenuLabel>
+              <DropdownMenuLabel>Thinking effort</DropdownMenuLabel>
               {current.efforts.map(level => (
                 <DropdownMenuRadioItem key={level} value={level}>
-                  {effortLabels[level]}
+                  <span className="flex min-w-0 flex-1 flex-col"><span>{effortLabels[level]}{level === defaultSupportedEffort(current) ? ' · Default' : ''}</span><span className="whitespace-normal text-[10px] text-muted-foreground">{effortDescriptions[level]}</span></span>
                 </DropdownMenuRadioItem>
               ))}
             </DropdownMenuGroup>
           </DropdownMenuRadioGroup>
         </DropdownMenuContent>
       </DropdownMenu>
-      )}
+      ) : <span className="px-1 text-[11px] text-muted-foreground" title="The engine or provider does not advertise adjustable thinking effort. Managed providers may control it server-side.">Thinking: Provider default</span>}
     </div>
   );
 }

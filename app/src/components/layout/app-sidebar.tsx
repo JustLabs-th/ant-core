@@ -6,12 +6,15 @@ import {
   ChevronRight,
   Ellipsis,
   FolderPlus,
+  Folder,
+  MessageSquare,
   Loader2,
   Pencil,
   Plug,
   Plus,
   Search,
   Server,
+  RefreshCw,
   Settings,
   Trash2,
   Workflow,
@@ -42,6 +45,7 @@ export type Page = 'home' | 'connectors' | 'schedules' | 'jobs';
 export interface Session {
   id: string;
   title: string;
+  updatedAt?: number;
   /** `running`: the agent is working; `approval`: it waits for the user to approve something. */
   status?: 'running' | 'approval';
 }
@@ -83,6 +87,8 @@ interface ProjectGroupProps {
   open: boolean;
   onToggle: () => void;
   activeSessionId: string | null;
+  active: boolean;
+  onSelectProject: (project: Project) => void;
   onSelectSession: (session: Session, project: Project) => void;
   onNewSession: (project: Project) => void;
   onDeleteProject: (project: Project) => void;
@@ -90,7 +96,7 @@ interface ProjectGroupProps {
   onRenameProject: (project: Project) => void;
   onRenameSession: (session: Session, project: Project) => void;
   /** Set for a worker: its chats run there; it is not renamed or removed here, and says whether it is online. */
-  worker?: { online: boolean };
+  worker?: { online: boolean; available?: boolean; connection?: string };
 }
 
 /** One project, or one worker: a small muted header that folds, then its sessions as plain rows. */
@@ -100,6 +106,8 @@ function ProjectGroup({
   open,
   onToggle,
   activeSessionId,
+  active,
+  onSelectProject,
   onSelectSession,
   onNewSession,
   onDeleteProject,
@@ -122,11 +130,20 @@ function ProjectGroup({
         <button
           type="button"
           aria-expanded={open}
+          aria-label={`${open ? 'Collapse' : 'Expand'} ${project.name}`}
           onClick={onToggle}
-          title={worker ? `${project.name} · ${worker.online ? 'online' : 'offline'}` : project.path || project.name}
-          className="flex min-w-0 items-center gap-1 text-xs font-medium text-sidebar-foreground/60 hover:text-sidebar-foreground"
+          className="rounded p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-2"
         >
-          {worker && <Server className="size-3.5 shrink-0" aria-hidden="true" />}
+          {open ? <ChevronDown className="size-3.5" aria-hidden="true" /> : <ChevronRight className="size-3.5" aria-hidden="true" />}
+        </button>
+        <button
+          type="button"
+          aria-current={active && !activeSessionId ? 'page' : undefined}
+          onClick={() => onSelectProject(project)}
+          title={worker ? `${project.name} · ${worker.online ? 'online' : 'offline'} · ${worker.connection === 'ready' ? 'connected' : worker.connection === 'connecting' ? 'connecting' : 'not connected'}` : project.path || project.name}
+          className={`flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-1 text-left text-xs font-medium hover:bg-sidebar-accent focus-visible:outline-2 ${active ? 'text-sidebar-foreground' : 'text-sidebar-foreground/70'}`}
+        >
+          {worker ? <Server className="size-3.5 shrink-0" aria-hidden="true" /> : <Folder className="size-3.5 shrink-0" aria-hidden="true" />}
           <span className="truncate">{project.name}</span>
           {worker && (
             <span
@@ -134,19 +151,15 @@ function ProjectGroup({
               aria-label={worker.online ? 'online' : 'offline'}
             />
           )}
-          {open ? (
-            <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
-          ) : (
-            <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
-          )}
         </button>
         {/* A folded project still says when something in it needs attention. */}
         {!open && <StatusMark status={busy} />}
-        <div className="ml-auto flex items-center opacity-0 group-hover/project:opacity-100 focus-within:opacity-100">
+        <div className="ml-auto flex shrink-0 items-center opacity-100 md:opacity-0 md:group-hover/project:opacity-100 focus-within:opacity-100">
           <button
             type="button"
             aria-label={`${worker ? 'New chat on' : 'New session in'} ${project.name}`}
-            title={worker ? 'New chat' : 'New session'}
+            title={worker && (!worker.online || worker.available === false) ? 'Worker unavailable' : worker ? 'New chat' : 'New session'}
+            disabled={!!worker && (!worker.online || worker.available === false)}
             onClick={() => onNewSession(project)}
             className="rounded p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
@@ -188,15 +201,17 @@ function ProjectGroup({
           {visible.map(session => (
             <SidebarMenuItem key={session.id} className="group/session" data-session-id={session.id}>
               <SidebarMenuButton
-                isActive={session.id === activeSessionId}
+                isActive={active && session.id === activeSessionId}
+                aria-current={active && session.id === activeSessionId ? 'page' : undefined}
+                title={session.title}
                 onClick={() => onSelectSession(session, project)}
-                className="h-8 pr-8 font-normal data-active:font-normal data-active:shadow-[inset_2px_0_0_var(--sidebar-primary)]"
+                className="h-8 pr-12 font-normal data-active:font-normal data-active:shadow-[inset_2px_0_0_var(--sidebar-primary)]"
               >
                 <span className="truncate">{session.title}</span>
               </SidebarMenuButton>
               <div className="absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center">
                 {/* The status mark gives way to the menu while the pointer is on the row. */}
-                <span className="group-hover/session:hidden group-focus-within/session:hidden">
+                <span className="mr-1 md:mr-0 md:group-hover/session:hidden md:group-focus-within/session:hidden">
                   <StatusMark status={session.status} />
                 </span>
                 <DropdownMenu>
@@ -205,19 +220,20 @@ function ProjectGroup({
                       <button
                         type="button"
                         aria-label={`More options for ${session.title}`}
-                        className="hidden rounded p-1 text-muted-foreground group-hover/session:block group-focus-within/session:block hover:bg-sidebar-accent hover:text-foreground aria-expanded:block"
+                        className="rounded p-1 text-muted-foreground opacity-100 md:opacity-0 md:group-hover/session:opacity-100 focus-visible:opacity-100 group-focus-within/session:opacity-100 hover:bg-sidebar-accent hover:text-foreground aria-expanded:opacity-100"
                       />
                     }
                   >
                     <Ellipsis className="size-3.5" aria-hidden="true" />
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="start" className="w-40">
-                    <DropdownMenuItem onClick={() => window.setTimeout(() => onRenameSession(session, project), 0)}>
+                    <DropdownMenuItem disabled={!!worker && (!worker.online || worker.available === false)} onClick={() => window.setTimeout(() => onRenameSession(session, project), 0)}>
                       <Pencil aria-hidden="true" />
                       Rename
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       className="text-destructive focus:text-destructive"
+                      disabled={!!worker && (!worker.online || worker.available === false)}
                       onClick={() => window.setTimeout(() => onDeleteSession(session, project), 0)}
                     >
                       <Trash2 aria-hidden="true" />
@@ -231,10 +247,11 @@ function ProjectGroup({
           {sessions.length === 0 && (
             <button
               type="button"
+              disabled={!!worker && (!worker.online || worker.available === false)}
               onClick={() => onNewSession(project)}
               className="px-2 py-1.5 text-left text-sm text-muted-foreground hover:text-foreground"
             >
-              {worker ? 'Start a chat on this worker' : 'Start a session'}
+              {worker ? (!worker.online || worker.available === false ? 'Worker unavailable' : 'Start a chat on this worker') : 'Start a session'}
             </button>
           )}
           {sessions.length > limit && (
@@ -253,6 +270,7 @@ function ProjectGroup({
 }
 
 interface AppSidebarProps {
+  activePage: Page;
   onNavigate: (page: Page) => void;
   onOpenSettings: () => void;
   onOpenSearch: () => void;
@@ -261,7 +279,8 @@ interface AppSidebarProps {
   projects: Project[];
   sessions: Record<string, Session[]>;
   /** The workers this person may drive, as places; their sessions are in `sessions` under the place's id. */
-  workers: { place: Project; online: boolean }[];
+  workers: { place: Project; online: boolean; available?: boolean; connection?: string }[];
+  workerDiscovery?: { signedIn: boolean; loading: boolean; error: string; checked: boolean; onRefresh: () => void };
   activeProjectId: string | null;
   activeSessionId: string | null;
   onSelectProject: (project: Project) => void;
@@ -277,6 +296,9 @@ interface AppSidebarProps {
 }
 
 export function AppSidebar({
+  activePage,
+  activeProjectId,
+  onSelectProject,
   onNavigate,
   onOpenSettings,
   onOpenSearch,
@@ -284,6 +306,7 @@ export function AppSidebar({
   projects,
   sessions,
   workers,
+  workerDiscovery,
   activeSessionId,
   onSelectSession,
   onNewSession,
@@ -311,13 +334,19 @@ export function AppSidebar({
   const toggle = (id: string) =>
     setCollapsed(current => (current.includes(id) ? current.filter(item => item !== id) : [...current, id]));
 
-  const items = [
-    { label: 'New', icon: Plus, onClick: onNew },
-    { label: 'Search', icon: Search, onClick: onOpenSearch },
-    { label: 'Add project', icon: FolderPlus, onClick: onNewProject },
-    { label: 'Connectors', icon: Plug, onClick: () => navigate('connectors') },
-    { label: 'Scheduled', icon: CalendarClock, onClick: () => navigate('schedules') },
-    { label: 'Worker jobs', icon: Workflow, onClick: () => navigate('jobs') },
+  function closeDrawer() {
+    if (isMobile) setOpenMobile(false);
+  }
+  function action(run: () => void) {
+    return () => { closeDrawer(); run(); };
+  }
+  const items: { label: string; icon: typeof Plus; onClick: () => void; page?: Page }[] = [
+    { label: 'New session', icon: Plus, onClick: action(onNew) },
+    { label: 'Search', icon: Search, onClick: action(onOpenSearch) },
+    { label: 'Chats', icon: MessageSquare, page: 'home', onClick: () => navigate('home') },
+    { label: 'Connectors', icon: Plug, page: 'connectors', onClick: () => navigate('connectors') },
+    { label: 'Scheduled', icon: CalendarClock, page: 'schedules', onClick: () => navigate('schedules') },
+    { label: 'Worker jobs', icon: Workflow, page: 'jobs', onClick: () => navigate('jobs') },
   ];
 
   return (
@@ -327,7 +356,7 @@ export function AppSidebar({
           <SidebarMenu className="gap-px">
             {items.map(item => (
               <SidebarMenuItem key={item.label}>
-                <SidebarMenuButton tooltip={item.label} onClick={item.onClick} className="h-8">
+                <SidebarMenuButton tooltip={item.label} onClick={item.onClick} isActive={item.page === activePage} aria-current={item.page === activePage ? 'page' : undefined} className="h-8">
                   <item.icon aria-hidden="true" />
                   <span>{item.label}</span>
                 </SidebarMenuButton>
@@ -336,7 +365,13 @@ export function AppSidebar({
           </SidebarMenu>
         </SidebarGroup>
         <SidebarGroup className="pt-0 group-data-[collapsible=icon]:hidden">
-          {/* With no projects the main area says so and offers Add project; the list stays empty here. */}
+          <div className="flex items-center justify-between gap-2 px-2 py-1">
+            <p className="text-[11px] font-semibold tracking-wide text-sidebar-foreground/60 uppercase">Recent projects</p>
+            <button type="button" aria-label="Add project" title="Add project" onClick={action(onNewProject)} className="rounded p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-2">
+              <FolderPlus className="size-4" aria-hidden="true" />
+            </button>
+          </div>
+          {projects.length === 0 && <p className="px-2 py-2 text-xs text-muted-foreground">Add a folder to start working locally.</p>}
           {projects.map(project => (
             <ProjectGroup
               key={project.id}
@@ -344,9 +379,11 @@ export function AppSidebar({
               sessions={sessions[project.id] ?? []}
               open={!collapsed.includes(project.id)}
               onToggle={() => toggle(project.id)}
-              activeSessionId={activeSessionId}
-              onSelectSession={onSelectSession}
-              onNewSession={onNewSession}
+              activeSessionId={activeProjectId === project.id ? activeSessionId : null}
+              active={activePage === 'home' && activeProjectId === project.id}
+              onSelectProject={project => { closeDrawer(); onSelectProject(project); }}
+              onSelectSession={(session, project) => { closeDrawer(); onSelectSession(session, project); }}
+              onNewSession={project => { closeDrawer(); onNewSession(project); }}
               onDeleteProject={onDeleteProject}
               onDeleteSession={onDeleteSession}
               onRenameProject={onRenameProject}
@@ -354,22 +391,27 @@ export function AppSidebar({
             />
           ))}
         </SidebarGroup>
-        {workers.length > 0 && (
+        {(workers.length > 0 || workerDiscovery?.signedIn) && (
           <SidebarGroup className="pt-0 group-data-[collapsible=icon]:hidden" aria-label="Workers">
-            <p className="mt-3 px-2 text-[11px] font-semibold tracking-wide text-sidebar-foreground/50 uppercase">
-              Workers
-            </p>
-            {workers.map(({ place, online }) => (
+            <div className="mt-3 flex items-center justify-between px-2 text-[11px] text-sidebar-foreground/60">
+              <span className="font-semibold tracking-wide uppercase">Workers · {workers.filter(worker => worker.online).length}/{workers.length} online</span>
+              {workerDiscovery && <button type="button" disabled={workerDiscovery.loading} onClick={workerDiscovery.onRefresh} aria-label="Refresh workers" title="Refresh workers" className="rounded p-1 hover:bg-sidebar-accent disabled:opacity-50"><RefreshCw className={`size-3.5 ${workerDiscovery.loading ? 'animate-spin motion-reduce:animate-none' : ''}`} aria-hidden="true" /></button>}
+            </div>
+            {workerDiscovery?.error && <p role="status" className="px-2 py-1 text-xs text-destructive" title={workerDiscovery.error}>Discovery failed. Showing last known list.</p>}
+            {!workers.length && <p className="px-2 py-1 text-xs text-muted-foreground">{workerDiscovery?.loading ? 'Discovering workers…' : workerDiscovery?.error ? 'Refresh to retry' : workerDiscovery?.checked ? 'No authorized workers found' : 'Checking workers…'}</p>}
+            {workers.map(({ place, online, available, connection }) => (
               <ProjectGroup
                 key={place.id}
                 project={place}
-                worker={{ online }}
+                worker={{ online, available, connection }}
                 sessions={sessions[place.id] ?? []}
                 open={!collapsed.includes(place.id)}
                 onToggle={() => toggle(place.id)}
-                activeSessionId={activeSessionId}
-                onSelectSession={onSelectSession}
-                onNewSession={onNewSession}
+                activeSessionId={activeProjectId === place.id ? activeSessionId : null}
+                active={activePage === 'home' && activeProjectId === place.id}
+                onSelectProject={project => { closeDrawer(); onSelectProject(project); }}
+                onSelectSession={(session, project) => { closeDrawer(); onSelectSession(session, project); }}
+                onNewSession={project => { closeDrawer(); onNewSession(project); }}
                 onDeleteProject={onDeleteProject}
                 onDeleteSession={onDeleteSession}
                 onRenameProject={onRenameProject}
@@ -387,7 +429,7 @@ export function AppSidebar({
             type="button"
             aria-label="Settings"
             title="Settings"
-            onClick={onOpenSettings}
+            onClick={action(onOpenSettings)}
             className="rounded-md p-2 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
             <Settings className="size-4" aria-hidden="true" />
