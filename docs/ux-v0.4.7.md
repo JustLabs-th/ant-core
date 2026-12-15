@@ -1,0 +1,5 @@
+# UX v0.4.7 — Remote worker
+
+Worker discovery shows online counts, loading, last-known-list errors and manual refresh. The selected remote session displays the actual engine connection separately from discovery availability, workspace path and session ID. Offline or unconfirmed workers cannot start new work or submit approvals; existing cached chats remain selectable. A removed worker never falls back to local execution. Reconnect uses the selected client's existing connect/list/resume APIs, does not replay prompts, and clears stale pending approvals when the engine disconnects without claiming the user approved them. Stop remains best-effort on the existing client.
+
+No new worker enrollment, network transport, automatic retry of interrupted jobs, authorization, filesystem access or Queen protocol changes. Availability is based on existing discovery responses, not a new heartbeat. Unit tests verify derived state and gating. Manual QA: offline, discovery failure, reconnect, remote session resume, revoked worker, local/remote switching, pending approval interruption. Native Tauri and live worker/Queen behavior remain unverified.

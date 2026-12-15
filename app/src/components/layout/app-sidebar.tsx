@@ -14,6 +14,7 @@ import {
   Plus,
   Search,
   Server,
+  RefreshCw,
   Settings,
   Trash2,
   Workflow,
@@ -95,7 +96,7 @@ interface ProjectGroupProps {
   onRenameProject: (project: Project) => void;
   onRenameSession: (session: Session, project: Project) => void;
   /** Set for a worker: its chats run there; it is not renamed or removed here, and says whether it is online. */
-  worker?: { online: boolean };
+  worker?: { online: boolean; available?: boolean; connection?: string };
 }
 
 /** One project, or one worker: a small muted header that folds, then its sessions as plain rows. */
@@ -139,7 +140,7 @@ function ProjectGroup({
           type="button"
           aria-current={active && !activeSessionId ? 'page' : undefined}
           onClick={() => onSelectProject(project)}
-          title={worker ? `${project.name} · ${worker.online ? 'online' : 'offline'}` : project.path || project.name}
+          title={worker ? `${project.name} · ${worker.online ? 'online' : 'offline'} · ${worker.connection === 'ready' ? 'connected' : worker.connection === 'connecting' ? 'connecting' : 'not connected'}` : project.path || project.name}
           className={`flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-1 text-left text-xs font-medium hover:bg-sidebar-accent focus-visible:outline-2 ${active ? 'text-sidebar-foreground' : 'text-sidebar-foreground/70'}`}
         >
           {worker ? <Server className="size-3.5 shrink-0" aria-hidden="true" /> : <Folder className="size-3.5 shrink-0" aria-hidden="true" />}
@@ -157,7 +158,8 @@ function ProjectGroup({
           <button
             type="button"
             aria-label={`${worker ? 'New chat on' : 'New session in'} ${project.name}`}
-            title={worker ? 'New chat' : 'New session'}
+            title={worker && (!worker.online || worker.available === false) ? 'Worker unavailable' : worker ? 'New chat' : 'New session'}
+            disabled={!!worker && (!worker.online || worker.available === false)}
             onClick={() => onNewSession(project)}
             className="rounded p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
@@ -225,12 +227,13 @@ function ProjectGroup({
                     <Ellipsis className="size-3.5" aria-hidden="true" />
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="start" className="w-40">
-                    <DropdownMenuItem onClick={() => window.setTimeout(() => onRenameSession(session, project), 0)}>
+                    <DropdownMenuItem disabled={!!worker && (!worker.online || worker.available === false)} onClick={() => window.setTimeout(() => onRenameSession(session, project), 0)}>
                       <Pencil aria-hidden="true" />
                       Rename
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       className="text-destructive focus:text-destructive"
+                      disabled={!!worker && (!worker.online || worker.available === false)}
                       onClick={() => window.setTimeout(() => onDeleteSession(session, project), 0)}
                     >
                       <Trash2 aria-hidden="true" />
@@ -244,10 +247,11 @@ function ProjectGroup({
           {sessions.length === 0 && (
             <button
               type="button"
+              disabled={!!worker && (!worker.online || worker.available === false)}
               onClick={() => onNewSession(project)}
               className="px-2 py-1.5 text-left text-sm text-muted-foreground hover:text-foreground"
             >
-              {worker ? 'Start a chat on this worker' : 'Start a session'}
+              {worker ? (!worker.online || worker.available === false ? 'Worker unavailable' : 'Start a chat on this worker') : 'Start a session'}
             </button>
           )}
           {sessions.length > limit && (
@@ -275,7 +279,8 @@ interface AppSidebarProps {
   projects: Project[];
   sessions: Record<string, Session[]>;
   /** The workers this person may drive, as places; their sessions are in `sessions` under the place's id. */
-  workers: { place: Project; online: boolean }[];
+  workers: { place: Project; online: boolean; available?: boolean; connection?: string }[];
+  workerDiscovery?: { signedIn: boolean; loading: boolean; error: string; checked: boolean; onRefresh: () => void };
   activeProjectId: string | null;
   activeSessionId: string | null;
   onSelectProject: (project: Project) => void;
@@ -301,6 +306,7 @@ export function AppSidebar({
   projects,
   sessions,
   workers,
+  workerDiscovery,
   activeSessionId,
   onSelectSession,
   onNewSession,
@@ -385,16 +391,19 @@ export function AppSidebar({
             />
           ))}
         </SidebarGroup>
-        {workers.length > 0 && (
+        {(workers.length > 0 || workerDiscovery?.signedIn) && (
           <SidebarGroup className="pt-0 group-data-[collapsible=icon]:hidden" aria-label="Workers">
-            <p className="mt-3 px-2 text-[11px] font-semibold tracking-wide text-sidebar-foreground/50 uppercase">
-              Workers
-            </p>
-            {workers.map(({ place, online }) => (
+            <div className="mt-3 flex items-center justify-between px-2 text-[11px] text-sidebar-foreground/60">
+              <span className="font-semibold tracking-wide uppercase">Workers · {workers.filter(worker => worker.online).length}/{workers.length} online</span>
+              {workerDiscovery && <button type="button" disabled={workerDiscovery.loading} onClick={workerDiscovery.onRefresh} aria-label="Refresh workers" title="Refresh workers" className="rounded p-1 hover:bg-sidebar-accent disabled:opacity-50"><RefreshCw className={`size-3.5 ${workerDiscovery.loading ? 'animate-spin motion-reduce:animate-none' : ''}`} aria-hidden="true" /></button>}
+            </div>
+            {workerDiscovery?.error && <p role="status" className="px-2 py-1 text-xs text-destructive" title={workerDiscovery.error}>Discovery failed. Showing last known list.</p>}
+            {!workers.length && <p className="px-2 py-1 text-xs text-muted-foreground">{workerDiscovery?.loading ? 'Discovering workers…' : workerDiscovery?.error ? 'Refresh to retry' : workerDiscovery?.checked ? 'No authorized workers found' : 'Checking workers…'}</p>}
+            {workers.map(({ place, online, available, connection }) => (
               <ProjectGroup
                 key={place.id}
                 project={place}
-                worker={{ online }}
+                worker={{ online, available, connection }}
                 sessions={sessions[place.id] ?? []}
                 open={!collapsed.includes(place.id)}
                 onToggle={() => toggle(place.id)}

@@ -32,6 +32,8 @@ import { usePageHistory } from '@/hooks/use-page-history';
 import { usePanels } from '@/hooks/use-panels';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { promoteRecentProject } from '@/lib/workspace';
+import { workerAvailable, workerDisplayState } from '@/lib/worker-state';
+import { WorkerConnection } from '@/components/chat/worker-connection';
 import { useProjects } from '@/hooks/use-projects';
 import { useSearchShortcut } from '@/hooks/use-search-shortcut';
 import { checkForUpdate, installUpdate, useUpdate } from '@/lib/updates';
@@ -141,10 +143,12 @@ export function App() {
   }, []);
   const companyStatus = useCompany().status;
   const companyModels = companyStatus.models?.join(',');
-  const workers = useWorkers(!!companyStatus.signedIn);
+  const discovery = useWorkers(!!companyStatus.signedIn);
+  const workers = discovery.workers;
+  const canUseWorker = (id: string) => workerAvailable(workers.find(worker => worker.id === id), !!companyStatus.signedIn, discovery.error);
   const workerSnapshots = useWorkerSnapshots(workers.map(w => w.id));
   // A worker's past chats are listed as soon as it is online, so the sidebar shows them without opening it.
-  const onlineWorkers = workers.filter(w => w.online).map(w => w.id).join(',');
+  const onlineWorkers = workers.filter(w => canUseWorker(w.id)).map(w => w.id).join(',');
   useEffect(() => {
     for (const id of onlineWorkers.split(',').filter(Boolean)) void workerClient(id).loadProject('').catch(() => {});
   }, [onlineWorkers]);
@@ -157,9 +161,12 @@ export function App() {
   const openWorker = workers.find(w => w.id === activeWorker) ?? null;
   /** The place the chat shows: the open worker, else the open project. */
   const activePlace = activeWorker ? (openWorker ? placeOf(openWorker) : null) : activeProject;
-  const client = clientOf(activePlace);
+  // Never route a missing/removed worker's actions to the local engine.
+  const client = activeWorker ? workerClient(activeWorker) : codex;
   /** The chat's snapshot: the open worker's client, or this computer's. */
   const chat = workerChat ?? engine;
+  const remoteAvailable = !activeWorker || canUseWorker(activeWorker);
+  const remoteState = workerDisplayState(openWorker ?? undefined, !!companyStatus.signedIn, discovery.error, discovery.checked, chat.status);
   useEffect(() => { void codex.refreshModels(); }, [companyModels]);
 
   // ant has no sign-in of its own: the API key lives in ~/.ant/settings.json.
@@ -224,10 +231,12 @@ export function App() {
     setActiveSessionId(item.id);
     nav.navigate('home');
     const place = clientOf(project);
-    void place.resume(item.id).catch(place.report);
+    const worker = workerOf(project);
+    if (!worker || canUseWorker(worker)) void place.resume(item.id).catch(place.report);
   }
   async function startNewSession(project: Project) {
-    if (startingSession.current) return;
+    const worker = workerOf(project);
+    if (startingSession.current || (worker && !canUseWorker(worker))) return;
     const epoch = chatEpochRef.current;
     startingSession.current = true;
     const place = clientOf(project);
@@ -239,7 +248,7 @@ export function App() {
       nav.navigate('home');
     } catch (error) {
       place.report(error);
-      if (epoch === chatEpochRef.current) openPlace(project);
+      if (epoch === chatEpochRef.current && activePlace?.id !== project.id) { openPlace(project); setActiveSessionId(null); nav.navigate('home'); }
     } finally {
       startingSession.current = false;
     }
@@ -261,6 +270,8 @@ export function App() {
           if (!activeWorker) { resetChatView(); setActiveSessionId(null); }
         }
       } else {
+        const worker = workerOf(pendingDelete.project);
+        if (worker && !canUseWorker(worker)) throw new Error('Worker is unavailable. Refresh and try again.');
         await clientOf(pendingDelete.project).archive(pendingDelete.session.id);
         if (activePlace?.id === pendingDelete.project.id && activeSessionId === pendingDelete.session.id) { resetChatView(); setActiveSessionId(null); }
       }
@@ -276,6 +287,8 @@ export function App() {
         const id = pendingRename.project.id;
         setProjects(current => current.map(item => (item.id === id ? { ...item, name } : item)));
       } else {
+        const worker = workerOf(pendingRename.project);
+        if (worker && !canUseWorker(worker)) throw new Error('Worker is unavailable. Refresh and try again.');
         await clientOf(pendingRename.project).rename(pendingRename.session.id, name);
       }
     } catch (error) {
@@ -337,7 +350,7 @@ export function App() {
   }, []);
 
   async function sendMessage(text: string, files: File[]) {
-    if (!activePlace || needsSignIn) return false;
+    if (!activePlace || needsSignIn || !remoteAvailable) return false;
     if (runAppCommand(text)) return true;
     const epoch = chatEpochRef.current;
     try {
@@ -355,10 +368,29 @@ export function App() {
     }
   }
   async function resolveConfirmation(messageId: string, confirmationId: string, decision: Decision, answer?: string) {
+    if (!remoteAvailable) throw new Error('Worker is unavailable. Reconnect before responding.');
     await client.respond(confirmationId, decision, answer, { threadId: activeSessionId, messageId });
   }
-  const reconnect = () => {
-    void client.connect().catch(client.report);
+  const [recovering, setRecovering] = useState(false);
+  const recoveryLock = useRef(false);
+  const reconnect = async () => {
+    if (recoveryLock.current) return;
+    if (activeWorker && !remoteAvailable) { discovery.refresh(); return; }
+    recoveryLock.current = true;
+    setRecovering(true);
+    const target = client;
+    const threadId = activeSessionId;
+    try {
+      await target.connect();
+      if (activeWorker) await target.loadProject('');
+      if (threadId) await target.resume(threadId);
+      target.clearError();
+    } catch (error) {
+      target.report(error);
+    } finally {
+      recoveryLock.current = false;
+      setRecovering(false);
+    }
   };
   const [leftWidth, setLeftWidth, leftInitial] = usePanelWidth('ant.width.left.v1', 256, 200, 480);
   const [rightWidth, setRightWidth, rightInitial] = usePanelWidth('ant.width.right.v1', 320, 260, 640);
@@ -374,7 +406,7 @@ export function App() {
       <SidebarProvider className="h-svh min-h-0 flex-col overflow-hidden" style={{ '--sidebar-width': `${leftWidth}px` } as React.CSSProperties}>
         <AppBar
           onNewProject={() => setNewProjectOpen(true)}
-          canCreateSession={activePlace !== null && (activeWorker !== null || engine.status === 'ready') && !needsSignIn}
+          canCreateSession={activePlace !== null && remoteAvailable && (activeWorker !== null || engine.status === 'ready') && !needsSignIn}
           canGoBack={nav.canGoBack}
           canGoForward={nav.canGoForward}
           onBack={nav.goBack}
@@ -402,11 +434,12 @@ export function App() {
             onNavigate={nav.navigate}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenSearch={() => setSearchOpen(true)}
-            onNew={() => (activePlace ? void startNewSession(activePlace) : setNewProjectOpen(true))}
+            onNew={() => { if (activePlace) void startNewSession(activePlace); else if (!activeWorker) setNewProjectOpen(true); }}
             footerDetail={chat.models.find(m => m.id === model.modelId)?.name || model.modelId || undefined}
             projects={projects}
             sessions={sessions}
-            workers={workers.map(worker => ({ place: placeOf(worker), online: worker.online }))}
+            workers={workers.map(worker => ({ place: placeOf(worker), online: worker.online, available: canUseWorker(worker.id), connection: workerSnapshots[worker.id]?.status }))}
+            workerDiscovery={{ signedIn: !!companyStatus.signedIn, loading: discovery.loading, error: discovery.error, checked: discovery.checked, onRefresh: discovery.refresh }}
             activeProjectId={activeWorker ? placeOf({ id: activeWorker, label: '' }).id : activeProjectId}
             activeSessionId={activeSessionId}
             onSelectProject={selectProject}
@@ -457,6 +490,7 @@ export function App() {
                           ? `Session in project ${activePlace.name}`
                           : activePlace.prompt || undefined
                     }
+                    notice={openWorker ? <WorkerConnection worker={openWorker} state={remoteState} sessionId={activeSessionId} cwd={activeSessionId ? chat.threads[activeSessionId]?.cwd : undefined} recovering={recovering} loading={discovery.loading} onRefresh={discovery.refresh} onReconnect={() => void reconnect()} /> : undefined}
                     messages={activeSession ? (messages[activeSession.id] ?? []) : []}
                     onSend={sendMessage}
                     onResolveConfirmation={resolveConfirmation}
@@ -468,9 +502,9 @@ export function App() {
                       if (activeSessionId) void client.stop(activeSessionId).catch(client.report);
                     }}
                     connection={{
-                      status: needsSignIn ? 'signed-out' : chat.status,
+                      status: needsSignIn ? 'signed-out' : !remoteAvailable || recovering ? 'unavailable' : chat.status,
                       error: chat.error,
-                      label: openWorker ? workerConnectionLabel(chat.status, openWorker.label) : connectionLabel(chat.status),
+                      label: openWorker ? workerConnectionLabel(remoteAvailable ? chat.status : 'unavailable', openWorker.label) : connectionLabel(chat.status),
                       onReconnect: reconnect,
                       onDismiss: client.clearError,
                     }}
@@ -478,7 +512,7 @@ export function App() {
                       <div className="flex items-center gap-1">
                       <ModelSelector
                         models={needsSignIn ? [] : chat.models}
-                        disabled={needsSignIn || chat.status !== 'ready' || sessionRunning}
+                        disabled={needsSignIn || !remoteAvailable || recovering || chat.status !== 'ready' || sessionRunning}
                         modelId={model.modelId}
                         effort={model.effort}
                         onModelChange={model.chooseModel}
@@ -487,6 +521,13 @@ export function App() {
                       </div>
                     }
                   />
+                ) : activeWorker ? (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+                    <h1 id="page-title" className="text-lg font-medium">Worker unavailable</h1>
+                    <p className="max-w-sm text-sm text-muted-foreground">This worker is not in the current authorized list. Refresh discovery or select a local project or another worker.</p>
+                    <button type="button" disabled={discovery.loading || !companyStatus.signedIn} onClick={discovery.refresh} className="rounded-md border px-3 py-2 text-sm disabled:opacity-50">Refresh workers</button>
+                    <button type="button" onClick={() => { resetChatView(); setActiveWorker(null); setActiveSessionId(null); }} className="rounded-md border px-3 py-2 text-sm">Back to local workspace</button>
+                  </div>
                 ) : (
                   <NoProject onCreate={() => setNewProjectOpen(true)} />
                 )}
