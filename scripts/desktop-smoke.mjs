@@ -5,22 +5,24 @@ import { writeFileSync } from 'node:fs';
 const port = Number(process.env.ANT_SMOKE_CDP_PORT);
 assert.ok(Number.isInteger(port) && port > 0 && port < 65536, 'Missing local CDP port');
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-const expected = new URL('http://127.0.0.1:5173/');
+const trusted = new Set(['http://tauri.localhost','https://tauri.localhost','tauri://localhost']);
+let observed = [];
 const until = Date.now() + 90000;
 let socketUrl;
 while (Date.now() < until) {
   try {
     const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000) });
     const targets = await response.json();
+    observed = targets.filter(target=>target.type==='page').map(target=>{try {const url=new URL(target.url);return url.protocol+'//'+url.host;}catch{return 'unknown';}});
     const page = targets.find(target => {
       if (target.type !== 'page' || !target.webSocketDebuggerUrl) return false;
-      try { return new URL(target.url).origin === expected.origin; } catch { return false; }
+      try { const url = new URL(target.url); return trusted.has(url.protocol+'//'+url.host); } catch { return false; }
     });
     if (page) { socketUrl = page.webSocketDebuggerUrl; break; }
   } catch { /* Wait for this process's WebView2 to initialize. */ }
   await pause(500);
 }
-assert.ok(socketUrl, 'Desktop webview did not expose the expected local development page');
+assert.ok(socketUrl, `Desktop webview did not expose the bundled app page; observed origins: ${observed.join(', ') || 'none'}`);
 const address = new URL(socketUrl);
 assert.ok(address.protocol === 'ws:' && ['127.0.0.1','localhost'].includes(address.hostname) && Number(address.port) === port, 'Refusing a non-local debugger endpoint');
 

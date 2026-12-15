@@ -62,7 +62,9 @@ jobs:
           ./scripts/fetch-mingit.ps1
           ./scripts/fetch-codex.ps1
       - run: cargo test --locked -p ant-app
-      - run: cargo build --locked -p ant-app
+      - name: Build desktop with bundled frontend (no installer)
+        run: pnpm exec tauri build --debug --no-bundle --config src-tauri/tauri.codex.conf.json
+        working-directory: app
       - name: Desktop window and native IPC smoke (isolated local mode)
         shell: pwsh
         run: ./scripts/desktop-smoke.ps1

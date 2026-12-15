@@ -23,7 +23,6 @@ if ($base.bundle.resources.'git/' -ne 'git/' -or $base.bundle.resources.'certs/'
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("ant-desktop-smoke-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $temp | Out-Null
 $desktop = $null
-$vite = $null
 $enginePids = @()
 $names = @("ANT_HOME","ANT_CODEX_HOME","ANT_CODEX_BIN","ANT_COMPANY_GATEWAY","WEBVIEW2_USER_DATA_FOLDER","WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS","ANT_SMOKE_CDP_PORT","ANT_SMOKE_WORKSPACE","ANT_SMOKE_STARTED_AT")
 $previous = @{}
@@ -45,21 +44,22 @@ try {
     # Only this disposable process receives the debugger flags. No production app setting changes.
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1"
     $node = (Get-Command node.exe).Source
-    $vite = Start-Process -FilePath $node -ArgumentList @("node_modules/vite/bin/vite.js","--host","127.0.0.1","--port","5173","--strictPort") -WorkingDirectory (Join-Path $root "app") -RedirectStandardOutput (Join-Path $temp "vite.log") -RedirectStandardError (Join-Path $temp "vite-error.log") -PassThru
-    $ready = $false
-    for ($i = 0; $i -lt 60; $i++) {
-        $vite.Refresh()
-        if ($vite.HasExited) { throw "Vite exited before desktop startup" }
-        try {
-            $response = Invoke-WebRequest "http://127.0.0.1:5173/" -TimeoutSec 2 -UseBasicParsing
-            if ($response.StatusCode -eq 200) { $ready = $true; break }
-        } catch { Start-Sleep -Milliseconds 500 }
-    }
-    if (-not $ready) { throw "Local Vite server did not start" }
     $env:ANT_SMOKE_STARTED_AT = [string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $desktop = Start-Process -FilePath $appExe -WorkingDirectory $temp -RedirectStandardOutput (Join-Path $temp "desktop.log") -RedirectStandardError (Join-Path $temp "desktop-error.log") -PassThru
     & $node (Join-Path $PSScriptRoot "desktop-smoke.mjs")
-    if ($LASTEXITCODE -ne 0) { throw "Desktop IPC smoke failed" }
+    if ($LASTEXITCODE -ne 0) {
+        $desktop.Refresh()
+        if ($desktop.HasExited) { Write-Host "Desktop exited before smoke completed: $($desktop.ExitCode)" }
+        else { Write-Host "Desktop process still running; main window handle: $($desktop.MainWindowHandle)" }
+        # CI has disposable homes and no production credentials. Keep bounded startup diagnostics.
+        if ($env:GITHUB_ACTIONS -eq "true") {
+            foreach ($log in @("desktop.log","desktop-error.log")) {
+                Write-Host "Startup diagnostic: $log"
+                Get-Content -LiteralPath (Join-Path $temp $log) -Tail 15 -ErrorAction SilentlyContinue
+            }
+        }
+        throw "Desktop IPC smoke failed"
+    }
     $enginePids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($desktop.Id)" | Where-Object { $_.Name -eq "codex.exe" -and $_.ExecutablePath -eq $codex } | Select-Object -ExpandProperty ProcessId)
     if ($enginePids.Count -lt 1) { throw "No live Codex child process after reconnect" }
     $desktop.Refresh()
@@ -96,7 +96,6 @@ try {
         $child = Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue
         if ($child -and $child.ExecutablePath -eq $codex) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
     }
-    if ($vite) { $vite.Refresh(); if (-not $vite.HasExited) { Stop-Process -Id $vite.Id -Force -ErrorAction SilentlyContinue } }
     foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $previous[$name], "Process") }
     # Keep only disposable test files, never print application logs or user content.
     Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
