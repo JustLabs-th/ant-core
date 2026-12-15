@@ -516,13 +516,23 @@ export class CodexClient {
   /** A transport boundary invalidates outstanding reads and mutation acknowledgments. */
   private invalidateConnection() {
     this.epoch.advance();
+    for (const [threadId, id] of Object.entries(this.snapshot.running)) {
+      if (id === 'starting') continue;
+      const turn = this.turn(threadId, id);
+      if (isActive(turn.status)) {
+        turn.status = 'interrupted';
+        turn.endedMs ??= Date.now();
+        turn.error = { message: 'Connection ended. Final outcome is not confirmed.' };
+        this.publish(threadId);
+      }
+    }
     this.loaded.clear();
     this.resuming.clear();
     this.starting.clear();
     this.buffered.clear();
     this.sends.clear();
     this.expireApprovals();
-    this.update({ loading: {} });
+    this.update({ loading: {}, running: {} });
   }
 
   /** Coalesce restarts and wait for any existing open to settle before replacing the transport. */
