@@ -509,6 +509,17 @@ export class CodexClient {
               turn.status = 'failed'; turn.error = { message: why }; this.publish(threadId);
             }
             this.loaded.clear();
+            for (const [threadId, turns] of this.turns) {
+              let changed = false;
+              for (const turn of turns) {
+                if (turn.approvals?.some(approval => approval.state === 'requested')) {
+                  turn.approvals = turn.approvals.map(approval => approval.state === 'requested' ? { ...approval, state: 'resolved' } : approval);
+                  changed = true;
+                }
+              }
+              if (changed) this.publish(threadId);
+            }
+            this.approvals.clear();
             this.update({ status: 'error', running: {}, error: `${why}. Press Reconnect to continue.` });
           },
           refused: why => this.report(why),

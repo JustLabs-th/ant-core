@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useReducer, useState, useSyncExternalStore } from 'react';
 import { CodexClient } from '@/lib/codex';
 import { workerTransport } from '@/lib/codex-transport';
 import { listWorkers, type Worker } from '@/lib/workers';
@@ -17,25 +17,39 @@ export function workerClient(worker: string): CodexClient {
   return client;
 }
 
-/** The workers this person may drive, looked at again every half minute while they are signed in. */
+/** Discovery is independent of a worker's live Codex connection. Preserve the last list on a transient error. */
 export function useWorkers(signedIn: boolean) {
-  const [workers, setWorkers] = useState<Worker[]>([]);
+  const [state, setState] = useState<{ workers: Worker[]; loading: boolean; error: string; checked: boolean }>({ workers: [], loading: false, error: '', checked: false });
+  const [revision, setRevision] = useState(0);
+  const refresh = useCallback(() => setRevision(n => n + 1), []);
   useEffect(() => {
-    if (!signedIn) return setWorkers([]);
+    if (!signedIn) {
+      setState({ workers: [], loading: false, error: '', checked: false });
+      return;
+    }
     let live = true;
-    const look = () =>
-      listWorkers().then(
-        list => live && setWorkers(list),
-        () => {},
-      );
+    let inFlight = false;
+    const look = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      setState(previous => ({ ...previous, loading: true }));
+      try {
+        const list = await listWorkers();
+        if (live) setState({ workers: list, loading: false, error: '', checked: true });
+      } catch (error) {
+        if (live) setState(previous => ({ ...previous, loading: false, error: String(error) || 'Worker discovery failed', checked: true }));
+      } finally {
+        inFlight = false;
+      }
+    };
     void look();
     const again = setInterval(look, 30_000);
     return () => {
       live = false;
       clearInterval(again);
     };
-  }, [signedIn]);
-  return workers;
+  }, [signedIn, revision]);
+  return signedIn ? { ...state, refresh } : { workers: [] as Worker[], loading: false, error: '', checked: false, refresh };
 }
 
 const none = () => () => {};
