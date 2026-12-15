@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Building2, Plug, RefreshCw, Search, Server } from 'lucide-react';
 import { BrandIcon, LogoImage, brandFor } from '@/components/connectors/brand-icon';
 import { LocalPlugins } from '@/components/connectors/local-plugins';
@@ -7,6 +7,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { codex, type Connector, type McpServer } from '@/lib/codex';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
+import { matchesQuery, mcpMatches, type McpFilter } from '@/lib/integration-ux';
 import {
   companyConnectors,
   connectCompanyConnector,
@@ -79,6 +81,11 @@ export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd
   const [apps, setApps] = useState<Connector[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const operation = useRef(false);
+  const [filter, setFilter] = useState<McpFilter>('all');
+  const [checkedAt, setCheckedAt] = useState<number | null>(null);
+  const [appError, setAppError] = useState('');
+  const [disconnectName, setDisconnectName] = useState<string | null>(null);
   const company = useCompany();
   const companyOn = !!company.status.signedIn;
   const [companyList, setCompanyList] = useState<CompanyConnector[]>([]);
@@ -87,7 +94,7 @@ export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd
   const [opened, setOpened] = useState<string[]>([]);
 
   const loadCompany = useCallback(async () => {
-    if (!companyOn) return;
+    if (!companyOn) { setCompanyList([]); setCompanyError(''); return; }
     try {
       setCompanyList(await companyConnectors());
       setCompanyError('');
@@ -98,17 +105,23 @@ export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd
 
   const loadEngine = useCallback(
     async (reload: boolean) => {
+      if (operation.current) return;
+      operation.current = true;
       setBusy(true);
       setError('');
+      setAppError('');
       try {
         if (reload) await codex.reloadMcp();
         setServers(await codex.mcpServers());
-        setApps(await codex.connectors().catch(() => []));
+        setCheckedAt(Date.now());
+        try { setApps(await codex.connectors()); }
+        catch (reason) { setAppError(String(reason)); }
         await loadCompany();
         if (reload) setOpened([]);
       } catch (reason) {
         setError(String(reason));
       } finally {
+        operation.current = false;
         setBusy(false);
       }
     },
@@ -116,40 +129,55 @@ export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd
   );
 
   const connect = async (name: string) => {
+    if (!companyOn || operation.current) return;
+    operation.current = true;
+    setBusy(true);
+    setCompanyError('');
     try {
       await connectCompanyConnector(name);
       setOpened(list => [...new Set([...list, name])]);
     } catch (reason) {
       setCompanyError(String(reason));
+    } finally {
+      operation.current = false;
+      setBusy(false);
     }
   };
   const disconnect = async (name: string) => {
+    if (!companyOn || operation.current) return;
+    operation.current = true;
     setBusy(true);
+    setCompanyError('');
     try {
       await disconnectCompanyConnector(name);
+      setDisconnectName(null);
+      await loadCompany();
+      if (!engineReady) return;
       await codex.reloadMcp();
       setServers(await codex.mcpServers());
       await loadCompany();
     } catch (reason) {
       setCompanyError(String(reason));
     } finally {
+      operation.current = false;
       setBusy(false);
     }
   };
 
   useEffect(() => {
     if (engineReady) void loadEngine(false);
-  }, [engineReady, loadEngine]);
+    else void loadCompany();
+  }, [engineReady, loadEngine, loadCompany]);
 
   // While a sign-in page is open in the browser, watch for the connection to land; then connect the
   // MCP servers again so the connector's own tools replace its connect tool. Coming back to the
   // window checks at once. Gives up after five minutes (the sign-in link has expired by then).
   useEffect(() => {
-    if (!engineReady || opened.length === 0) return;
+    if (!companyOn || !engineReady || opened.length === 0) return;
     let stopped = false;
     const until = Date.now() + 5 * 60_000;
     const check = async () => {
-      if (stopped) return;
+      if (stopped || operation.current) return;
       if (Date.now() > until) {
         setOpened([]);
         return;
@@ -174,21 +202,21 @@ export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd
       window.clearInterval(timer);
       window.removeEventListener('focus', onFocus);
     };
-  }, [engineReady, opened, loadEngine]);
+  }, [companyOn, engineReady, opened, loadEngine]);
 
   const needle = query.trim().toLowerCase();
   const yoursServers = useMemo(
     () =>
-      servers.filter(
-        server => !needle || [server.name, server.origin].some(part => part?.toLowerCase().includes(needle)),
-      ),
-    [servers, needle],
+      servers.filter(server => matchesQuery(needle, server.name, server.origin, server.auth, statusLabels[server.status]) && mcpMatches(server.status, filter)),
+    [servers, needle, filter],
   );
   const yoursApps = useMemo(
     () => apps.filter(app => !needle || [app.name, app.description].some(part => part?.toLowerCase().includes(needle))),
     [apps, needle],
   );
 
+  const visibleCompany = companyList.filter(item => matchesQuery(needle, item.name, item.account, item.auth));
+  const connected = servers.filter(server => server.status === 'connected').length;
   return (
     <ScrollArea className="flex-1">
       <div className="mx-auto w-full max-w-4xl space-y-6 p-6 lg:p-10">
@@ -233,8 +261,9 @@ export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd
               </div>
               <Button hidden={tab === 'plugins'} variant="outline" size="sm" disabled={!engineReady || busy} onClick={() => void loadEngine(true)}>
                 <RefreshCw aria-hidden="true" />
-                Reload
+                Reload MCP
               </Button>
+              <Button hidden={tab === 'plugins'} variant="outline" size="sm" disabled={!engineReady || busy} onClick={() => void loadEngine(false)}>Check status</Button>
             </div>
           </div>
         </header>
@@ -247,9 +276,11 @@ export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd
 
         {tab === 'yours' ? (
           <>
+            <div className="flex flex-wrap items-center gap-3 rounded-lg border px-3 py-2 text-xs text-muted-foreground"><span>{connected}/{servers.length} MCP servers connected</span><span>{!engineReady ? 'Engine disconnected · last known status' : busy ? 'Checking…' : checkedAt ? `Checked ${new Date(checkedAt).toLocaleTimeString()}` : 'Not checked yet'}</span></div>
+            {appError && <p role="alert" className="text-xs text-destructive">App discovery failed: {appError}</p>}
             {companyOn && (
-              <Section title="Company connectors" count={companyList.length}>
-                {companyList.map(c => (
+              <Section title="Company connectors" count={visibleCompany.length}>
+                {visibleCompany.map(c => (
                   <Card
                     key={c.name}
                     icon={
@@ -268,9 +299,9 @@ export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd
                     by="company gateway"
                     action={
                       c.auth === 'shared' ? (
-                        <Badge variant="secondary">Ready</Badge>
+                        <Badge variant="secondary">Shared account</Badge>
                       ) : c.connected ? (
-                        <Button variant="outline" size="sm" disabled={busy} onClick={() => void disconnect(c.name)}>
+                        <Button variant="outline" size="sm" disabled={busy} onClick={() => setDisconnectName(c.name)}>
                           Disconnect
                         </Button>
                       ) : (
@@ -293,6 +324,7 @@ export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd
                 The company has not given your account any connectors yet.
               </p>
             )}
+            <div role="group" aria-label="MCP status filter" className="flex flex-wrap gap-1">{(['all', 'connected', 'attention', 'inactive'] as const).map(value => <button key={value} type="button" aria-pressed={filter === value} onClick={() => setFilter(value)} className={`rounded-md border px-2 py-1 text-xs capitalize ${filter === value ? 'bg-muted font-medium' : ''}`}>{value}</button>)}</div>
             <Section title="MCP servers" count={yoursServers.length}>
               {yoursServers.map(server => (
                 <Card
@@ -304,7 +336,7 @@ export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd
                     />
                   }
                   name={server.name}
-                  description={[server.origin, `${server.toolCount} tools`].filter(Boolean).join(' · ')}
+                  description={[server.origin, `${server.toolCount} tools`, `Auth: ${server.auth}`].filter(Boolean).join(' · ')}
                   by="MCP"
                   note={server.error}
                   action={
@@ -320,7 +352,7 @@ export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd
             ) : (
               yoursServers.length === 0 && (
                 <p className="text-sm text-muted-foreground">
-                  No MCP servers yet. Add them in the engine config file, then press Reload.
+                  {servers.length ? 'No servers match the search or status filter.' : busy ? 'Checking MCP servers…' : 'No MCP servers reported. Reload after updating permitted configuration.'}
                 </p>
               )
             )}
@@ -357,6 +389,7 @@ export function ConnectorsPage({ engineReady, cwd }: { engineReady: boolean; cwd
         ) : (
           <LocalPlugins cwd={cwd} query={query} />
         )}
+        {disconnectName && <Dialog open onOpenChange={open => { if (!open && !busy) setDisconnectName(null); }}><DialogContent><DialogHeader><DialogTitle>Disconnect {disconnectName}?</DialogTitle><DialogDescription>Your personal connector account will be disconnected from the company gateway. You can reconnect it later.</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" disabled={busy} onClick={() => setDisconnectName(null)}>Cancel</Button><Button variant="destructive" disabled={busy || !companyOn} onClick={() => void disconnect(disconnectName)}>Disconnect</Button></DialogFooter></DialogContent></Dialog>}
       </div>
     </ScrollArea>
   );

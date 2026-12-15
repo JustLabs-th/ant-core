@@ -304,16 +304,18 @@ export function App() {
     { name: 'clear', description: 'Start a new session in this project', kind: 'app' },
     ...(activeWorker ? [] : [{ name: 'compact', description: 'Summarize the session so far to free context', kind: 'app' } as const]),
   ];
-  const [engineCommands, setEngineCommands] = useState<SlashCommand[]>([]);
+  const [commandCatalog, setCommandCatalog] = useState<{ path: string; commands: SlashCommand[] } | null>(null);
+  const [skillRevision, setSkillRevision] = useState(0);
   const projectPath = activeWorker ? '' : activeProject?.path || '';
   useEffect(() => {
-    if (!projectPath || engine.status !== 'ready') return setEngineCommands([]);
+    if (!projectPath || engine.status !== 'ready') { setCommandCatalog(null); return; }
     let live = true;
-    codex.commands(projectPath).then(list => live && setEngineCommands(list), () => live && setEngineCommands([]));
+    codex.commands(projectPath).then(list => live && setCommandCatalog({ path: projectPath, commands: list }), () => live && setCommandCatalog(null));
     return () => {
       live = false;
     };
-  }, [projectPath, engine.status, activeSessionId]);
+  }, [projectPath, engine.status, activeSessionId, skillRevision]);
+  const engineCommands = projectPath && engine.status === 'ready' && commandCatalog?.path === projectPath ? commandCatalog.commands : [];
   const slashCommands = [...appCommands, ...engineCommands.filter(c => !appCommands.some(a => a.name === c.name))];
 
   /** Runs an app command; false when `text` is not one. */
@@ -570,7 +572,7 @@ export function App() {
             draft={skillDraft}
             projectName={activeProject.name}
             projectPath={activeProject.path || null}
-            onClose={() => setSkillDraft(null)}
+            onClose={() => { setSkillDraft(null); setSkillRevision(n => n + 1); }}
           />
         )}
         <SearchDialog
@@ -584,17 +586,18 @@ export function App() {
         />
         <SettingsDialog
           open={settingsOpen}
-          onOpenChange={setSettingsOpen}
+          onOpenChange={open => { setSettingsOpen(open); if (!open) setSkillRevision(n => n + 1); }}
           theme={theme.mode}
           onSetTheme={theme.choose}
           engineVersion={engineVersion}
           onEngineChanged={() => void codex.restart().catch(codex.report)}
           projectPath={activeProject?.path || undefined}
           project={activeProject}
-          onDraft={text => {
+          onDraft={!activeWorker && activeProject && nav.page === 'home' && !sessionRunning ? text => {
             setDraft({ text, key: Date.now() });
+            setSkillRevision(n => n + 1);
             setSettingsOpen(false);
-          }}
+          } : undefined}
         />
         <NewProjectDialog open={newProjectOpen} onOpenChange={setNewProjectOpen} onCreate={createProject} existingProjects={projects} />
         <ConfirmDeleteDialog target={pendingDelete} onCancel={() => setPendingDelete(null)} onConfirm={confirmDelete} />

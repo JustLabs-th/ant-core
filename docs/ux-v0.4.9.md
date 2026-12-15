@@ -1,0 +1,7 @@
+# UX v0.4.9 — Skills & connectors
+
+Composer exposes a searchable picker for engine-reported skills with paths. Choosing a skill inserts a leading slash command and retains the draft's remaining text; it does not send or execute. Slash suggestions include descriptions and prefix ranking. Project-scoped command catalogs cannot be reused for another project or remote worker; they refresh after closing skill or settings dialogs. Skills settings displays load and read errors, refresh, search and an optional Use action for the current local chat.
+
+Connectors adds a read-only status check (existing MCP status/app list RPCs), explicit MCP reload, last-check timestamp, status filter, auth state, company search and personal-account disconnect confirmation. Failed app discovery is reported instead of silently appearing empty. Duplicate connector/plugin actions are guarded. Existing company gateway, local-plugin policy and native skill write behavior are unchanged. No test tool calls, new auth scopes, or arbitrary MCP config editing are introduced. Worker skill discovery is not supported by the current client.
+
+QA: picker insertion with existing draft, search by description, project switch, create/edit skill and refresh, disconnected engine, empty/failed MCP status, connector OAuth, disconnect confirmation and local plugin policy. Unit tests cover search, draft insertion and status classification; native runtime and live connector tests remain separate.

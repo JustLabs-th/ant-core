@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
-import { ArrowUpIcon, FileIcon, PlusIcon, SquareIcon, XIcon } from 'lucide-react';
+import { ArrowUpIcon, FileIcon, PlusIcon, SquareIcon, XIcon, SparklesIcon } from 'lucide-react';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from '@/components/ui/input-group';
 import type { SlashCommand } from '@/lib/codex';
 import { mergeAttachments } from '@/lib/chat-input';
+import { SkillPicker } from '@/components/chat/skill-picker';
+import { commandMatches, insertSkill } from '@/lib/integration-ux';
 
 interface PromptInputProps {
   onSend: (text: string, files: File[]) => void | boolean | Promise<boolean | void>;
@@ -64,15 +66,14 @@ export function PromptInput({
   const [submitting, setSubmitting] = useState(false);
   const [highlight, setHighlight] = useState(0);
   const [menuClosed, setMenuClosed] = useState(false);
+  const [skillOpen, setSkillOpen] = useState(false);
+  const skills = commands.filter(command => command.kind === 'skill' && !!command.path);
   // The menu shows while the first word is a `/name` being typed.
   const typed = /^\/([^\s/]*)$/.exec(text)?.[1];
   const matches =
     typed === undefined || menuClosed
       ? []
-      : commands
-          .filter(c => c.name.toLowerCase().includes(typed.toLowerCase()))
-          .sort((a, b) => Number(!a.name.startsWith(typed)) - Number(!b.name.startsWith(typed)))
-          .slice(0, 8);
+      : commandMatches(commands, typed).slice(0, 8);
   const active = Math.min(highlight, Math.max(0, matches.length - 1));
   const choose = (command: SlashCommand) => {
     setText(`/${command.name} `);
@@ -277,6 +278,7 @@ export function PromptInput({
           >
             <PlusIcon aria-hidden="true" />
           </InputGroupButton>
+          {skills.length > 0 && <InputGroupButton type="button" size="xs" variant="ghost" disabled={disabled || running || submitting} aria-label="Browse skills" onClick={() => setSkillOpen(true)}><SparklesIcon aria-hidden="true" />Skills</InputGroupButton>}
           {controls}
           {running ? (
             <InputGroupButton
@@ -303,6 +305,7 @@ export function PromptInput({
           )}
         </InputGroupAddon>
       </InputGroup>
+      {skillOpen && <SkillPicker skills={skills} open={skillOpen} onOpenChange={setSkillOpen} onSelect={skill => { setText(current => insertSkill(current, skill.name)); setMenuClosed(true); setSkillOpen(false); }} />}
       {attachmentNotice && <p role="status" className="mt-1 break-words text-xs text-destructive">{attachmentNotice}</p>}
       {submitError && <p role="alert" className="mt-1 break-words text-xs text-destructive">{submitError}</p>}
       <p className="mt-1 text-center text-[11px] text-muted-foreground">Enter to send · Shift+Enter for a new line</p>
