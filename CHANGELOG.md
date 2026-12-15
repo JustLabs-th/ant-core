@@ -16,4 +16,7 @@
 - 0.4.12: cached turn projections and progressive history/output rendering.
 - Consolidation: JSX regression fix, expired approval handling and independent native/manual integration checks.
 
-Not released. Pending native and cross-repository verification.
+- R2–R6: connection lifecycle hardening, native policy boundaries, real Codex contract tests, desktop IPC smoke, performance baselines.
+- R7: native model catalog filtering, truthful managed reasoning controls, bundled-frontend desktop smoke and release preflight.
+
+Not released. Candidate remains blocked until desktop smoke, managed live QA and cross-repository verification pass.

@@ -16,7 +16,6 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::company;
 
 use crate::codex_gateway::{CompanyGateway, LOCAL_KEY};
-use ant_codex::provider::PROVIDER;
 use ant_codex::policy::Policy;
 use crate::{home, skills};
 
@@ -262,13 +261,10 @@ impl Codex {
             match method {
                 "account/read" => return Ok(json!({"account": {"type": "company"}})),
                 "model/list" => {
+                    let connection = self.active().await?;
                     let (models, default) = company::models();
-                    let data: Vec<_> = models.iter().map(|model| json!({
-                        "id": model, "model": model, "displayName": model, "provider": PROVIDER,
-                        "isDefault": default.as_deref() == Some(model.as_str()),
-                        "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [],
-                    })).collect();
-                    return Ok(json!({"data": data, "nextCursor": null}));
+                    let page = connection.server.request(method, params).await?;
+                    return ant_codex::catalog::managed_model_page(page, Some(&models), default.as_deref());
                 }
                 _ => {}
             }

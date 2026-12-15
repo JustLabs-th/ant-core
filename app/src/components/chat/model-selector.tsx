@@ -116,7 +116,7 @@ export function ModelSelector({
           </DropdownMenuRadioGroup>
         </DropdownMenuContent>
       </DropdownMenu>
-      ) : <span className="px-1 text-[11px] text-muted-foreground" title="This model does not advertise adjustable thinking effort">Thinking: Model default</span>}
+      ) : <span className="px-1 text-[11px] text-muted-foreground" title="The engine or provider does not advertise adjustable thinking effort. Managed providers may control it server-side.">Thinking: Provider default</span>}
     </div>
   );
 }

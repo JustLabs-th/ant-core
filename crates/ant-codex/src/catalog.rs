@@ -85,6 +85,28 @@ fn entry(profile: &Value, name: &str, info: &ModelInfo) -> Value {
     entry
 }
 
+/// Queen's current Responses translator accepts but ignores reasoning.effort.
+/// Native model entries can inherit reasoning levels from their bundled template.
+/// Expose only real catalog entries and don't advertise an ineffective control.
+/// An optional allowlist is used by the desktop, where Queen's aliases can change
+/// while the engine still has the catalog it was launched with.
+pub fn managed_model_page(mut page: Value, allowed: Option<&[String]>, default: Option<&str>) -> Result<Value, String> {
+    let data = page.get_mut("data").and_then(Value::as_array_mut).ok_or("Codex returned an invalid model catalog.")?;
+    data.retain_mut(|entry| {
+        let Some(alias) = entry["model"].as_str().or_else(|| entry["id"].as_str()).map(str::to_owned) else { return false };
+        if allowed.is_some_and(|names| !names.contains(&alias)) || !entry.is_object() { return false; }
+        entry["id"] = json!(alias);
+        entry["model"] = json!(alias);
+        entry["provider"] = json!(crate::provider::PROVIDER);
+        entry["supportedReasoningEfforts"] = json!([]);
+        if allowed.is_some() {
+            entry["isDefault"] = json!(default == Some(alias.as_str()));
+        }
+        true
+    });
+    Ok(page)
+}
+
 const INSTRUCTIONS: &str = include_str!("codex_instructions.md");
 
 #[cfg(test)]
@@ -129,6 +151,26 @@ mod tests {
         let catalog = queen_catalog(&bundled(), &[("m".into(), ModelInfo::default())]).unwrap();
         assert_eq!(catalog["models"][0]["input_modalities"], json!(["text", "image"]));
         assert_eq!(catalog["models"][0]["context_window"], 272000);
+    }
+
+    #[test]
+    fn managed_catalog_exposes_native_allowed_aliases_without_inherited_effort_controls() {
+        let native = json!({"data":[
+            {"id":"native-id","model":"allowed","displayName":"Native name","defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},
+            {"id":"revoked","model":"revoked","isDefault":true},
+            {"id":"unlisted","model":"unlisted"}
+        ],"nextCursor":"page-2"});
+        let page = managed_model_page(native.clone(), Some(&["allowed".into()]), Some("allowed")).unwrap();
+        assert_eq!(page["data"].as_array().unwrap().len(), 1);
+        assert_eq!(page["data"][0]["id"], "allowed");
+        assert_eq!(page["data"][0]["displayName"], "Native name");
+        assert_eq!(page["data"][0]["supportedReasoningEfforts"], json!([]));
+        assert_eq!(page["data"][0]["isDefault"], true);
+        assert_eq!(page["nextCursor"], "page-2");
+        let worker = managed_model_page(native, None, None).unwrap();
+        assert_eq!(worker["data"].as_array().unwrap().len(), 3);
+        assert_eq!(worker["data"][0]["supportedReasoningEfforts"], json!([]));
+        assert!(managed_model_page(json!({}), None, None).is_err());
     }
 
     #[test]

@@ -183,7 +183,10 @@ impl Sessions {
                     let result = match (codex, policy::check_worker_method(&method)) {
                         (Err(why), _) | (Ok(_), Err(why)) => Err(why),
                         (Ok(running), Ok(())) => {
-                            policy::request(&running.codex, Some(&running.policy), &method, params).await
+                            let result = policy::request(&running.codex, Some(&running.policy), &method, params).await;
+                            if method == "model/list" {
+                                result.and_then(|page| ant_codex::catalog::managed_model_page(page, None, None))
+                            } else { result }
                         }
                     };
                     this.say(&frame.s, kind::RESPONSE, &frame.id, answer(result));
