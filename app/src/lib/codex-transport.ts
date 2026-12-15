@@ -73,7 +73,8 @@ export function localTransport(): CodexTransport {
     },
     request: <T>(method: string, params: unknown = {}) => invoke<T>('codex_request', { method, params }),
     respond: async (id, decision, answer) => {
-      await invoke('codex_respond', { id, decision, answer });
+      if (current === undefined) throw new Error('The Codex connection has ended.');
+      await invoke('codex_respond', { connectionId: current, id, decision, answer });
     },
     pending: () => invoke<RpcMessage[]>('codex_pending'),
     listen: async listener =>

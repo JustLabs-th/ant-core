@@ -57,6 +57,7 @@ impl Drop for CompanyGateway {
 struct Gateway {
     home: PathBuf,
     config: company::Config,
+    identity: (String, String, String, String),
     key: String,
     client: reqwest::Client,
     active: Arc<AtomicBool>,
@@ -67,6 +68,7 @@ impl CompanyGateway {
         company::discover().await?;
         let config = company::Config::load()?;
         company::access_token(&home).await?;
+        let identity = sign_in_identity(&home).ok_or("Sign in with your company account to use Codex.")?;
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|error| error.to_string())?;
@@ -77,6 +79,7 @@ impl CompanyGateway {
             active: active.clone(),
             home,
             config,
+            identity,
             key: format!("Bearer {key}"),
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
@@ -125,6 +128,11 @@ async fn mcp(State(state): State<Arc<Gateway>>, method: Method, headers: HeaderM
     state.forward(method, &headers, "mcp", body).await
 }
 
+fn sign_in_identity(home: &std::path::Path) -> Option<(String, String, String, String)> {
+    let saved = company::current(home)?;
+    Some((saved.issuer, saved.client_id, saved.subject, saved.signed_in_at))
+}
+
 impl Gateway {
     async fn forward(&self, method: Method, headers: &HeaderMap, route: &str, body: Bytes) -> Response {
         if !self.active.load(Ordering::Acquire)
@@ -139,7 +147,7 @@ impl Gateway {
                 "The Codex connection is no longer authorized.",
             );
         }
-        if company::current(&self.home).is_none() {
+        if sign_in_identity(&self.home).as_ref() != Some(&self.identity) {
             return failure(
                 StatusCode::UNAUTHORIZED,
                 "Sign in with your company account to use Codex.",
@@ -149,6 +157,9 @@ impl Gateway {
             Ok(token) => token,
             Err(message) => return failure(StatusCode::UNAUTHORIZED, &message),
         };
+        if !self.active.load(Ordering::Acquire) || sign_in_identity(&self.home).as_ref() != Some(&self.identity) {
+            return failure(StatusCode::UNAUTHORIZED, "The Codex connection belongs to a previous sign-in.");
+        }
         let url = format!("{}/{route}", self.config.gateway.trim_end_matches('/'));
         let mut request = self.client.request(method, url).bearer_auth(token).body(body);
         for name in REQUEST_HEADERS {
