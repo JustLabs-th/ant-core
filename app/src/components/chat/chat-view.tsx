@@ -188,7 +188,8 @@ const MessageRow = memo(function MessageRow({message}: {message: Message}) {
                     {message.steps && message.steps.length > 0 && <ChainOfThought steps={message.steps} />}
                     {message.errors?.map((stack, index) => (
                       <StackTrace key={index} stack={stack} defaultOpen />
-                            {message.images && message.images.length > 0 && (
+                    ))}
+                    {message.images && message.images.length > 0 && (
                       <div className="mb-2 flex flex-wrap gap-1.5">
                         {message.images.map((url, index) => (
                           <a key={index} href={url} target="_blank" rel="noreferrer" aria-label={`Image ${index + 1}`}>
@@ -241,7 +242,6 @@ const MessageRow = memo(function MessageRow({message}: {message: Message}) {
                   </div>
                 </div>
               </div>
-            ))}
   );
 });
 
