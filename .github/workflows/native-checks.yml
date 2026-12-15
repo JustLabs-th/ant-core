@@ -52,3 +52,24 @@ jobs:
       - run: cargo test --locked -p ant-app
       - run: cargo build --locked -p ant-app
 
+  codex-contract:
+    name: Real Codex app-server contract (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable
+      - run: rustup default stable
+      - name: Stage the pinned installer Codex package
+        shell: pwsh
+        run: ./scripts/fetch-codex.ps1
+      - name: Verify native app-server contract without model calls
+        shell: pwsh
+        run: |
+          $env:ANT_CODEX_SMOKE_BIN = (Resolve-Path app/src-tauri/codex/bin/codex.exe).Path
+          & $env:ANT_CODEX_SMOKE_BIN --version
+          if ($LASTEXITCODE -ne 0) { throw "Codex binary failed to start" }
+          cargo test --locked -p ant-codex policy::tests::a_v1_policy_opens_a_real_codex_thread -- --ignored --exact --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "Native Codex contract failed" }

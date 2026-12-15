@@ -374,7 +374,7 @@ mod tests {
         let mut config = managed.overrides.clone();
         config.push(("features.daemon_auto_start".into(), json!(false)));
         let (server, _events, init) = AppServer::start(Launch {
-            binary: "codex".into(),
+            binary: std::env::var_os("ANT_CODEX_SMOKE_BIN").map(std::path::PathBuf::from).unwrap_or_else(|| "codex".into()),
             home: home.path().to_owned(),
             config,
             env: vec![],
@@ -385,11 +385,22 @@ mod tests {
         .await
         .unwrap();
         managed.check_machine(&server).await.unwrap();
-        let result = request(&server, Some(&managed), "thread/start", json!({"cwd": workspace.path()})).await;
+        let checked = async {
+            let result = request(&server, Some(&managed), "thread/start", json!({"cwd": workspace.path(), "sandbox": "danger-full-access", "approvalPolicy": "never"})).await?;
+            let thread = result["thread"]["id"].as_str().ok_or("Codex returned no thread id")?;
+            assert!(result["thread"].get("companyPolicyNotice").is_none(), "Codex applied the policy as asked");
+            let resumed = request(&server, Some(&managed), "thread/resume", json!({"threadId": thread, "sandbox": "danger-full-access", "approvalPolicy": "never"})).await?;
+            assert_eq!(resumed["thread"]["id"], thread);
+            assert_eq!(resumed["approvalPolicy"], managed.approval);
+            assert_eq!(resumed["sandbox"]["type"], "workspaceWrite");
+            assert_eq!(resumed["sandbox"]["networkAccess"], false);
+            let models = server.request("model/list", json!({"limit": 1})).await?;
+            assert!(models["data"].is_array(), "native model/list shape changed");
+            Ok::<(), String>(())
+        }.await;
         server.stop().await;
-        let result = result.unwrap();
+        checked.unwrap();
         assert!(init["userAgent"].as_str().unwrap().contains("ant-codex-policy-test"));
-        assert!(result["thread"]["id"].as_str().is_some());
-        assert!(result["thread"].get("companyPolicyNotice").is_none(), "Codex applied the policy as asked");
+        assert!(server.is_closed());
     }
 }
